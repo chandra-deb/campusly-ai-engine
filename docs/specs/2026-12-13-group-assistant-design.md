@@ -83,10 +83,11 @@ Earlier in the design conversation a different product shape was also weighed: A
 
 ### 5.1 Groups, leaders and activities
 
-- **Groups are generic** (owner). Anyone with the group's invitation link joins. Groups are not created per activity, and membership is not tied to registrations.
+- **Groups are generic** (owner). Anyone with the group's invitation link joins; membership is not tied to registrations.
+- **A group per activity by default** (owner): creating an activity also creates a group that covers it, unless the creator turns that off at creation. Its leaders are the creator and the organization's president (carried over from the earlier design). Until the activity is published, the assistant has no public details for it and answers only from the group's knowledge (designer's call). Organizations that prefer one group for several activities turn the default off and link the activity to an existing group instead.
 - **Leaders** are the group's managers. Existing leaders can add or remove leaders (owner). Because only a Messaging service principal can change roles, leader changes go through Core, and **Core's group registry is the authoritative list of a group's leaders** (designer's call).
 - **Lifetime** (owner): a group stays open until its admins delete it. Deleting a group deletes its assistant, knowledge, escalations and runs.
-- **Linked activities:** a group covers zero or more activities; an activity may be covered by more than one group. Leaders link and unlink activities in the leader panel (§5.7). **Linking requires the leader to also hold edit rights on that activity in Core** (designer's call), so a group cannot present itself as an activity's organizers without the organizers' rights.
+- **Linked activities:** a group covers zero or more activities; an activity may be covered by more than one group. Besides the default group, leaders link and unlink activities in the leader panel (§5.8). **Linking requires the leader to also hold edit rights on that activity in Core** (owner confirmed), so a group cannot present itself as an activity's organizers without the organizers' rights.
 - **The assistant:** every group gets its own assistant identity when it is created, on by default. Leaders can turn it off or pause it ("@assistant pause for 1 hour"). The group shows that an assistant reads and answers questions there; its messages carry an agent badge.
 
 ### 5.2 What triggers it
@@ -272,7 +273,7 @@ IDs reuse the earlier change lists where the item is the same.
 | ID | Change |
 |---|---|
 | C1 | Messaging integration: credentials for logged-in users; a Core service principal for provisioning |
-| C2 | Group registry: `conversation_id`, `agent_sub`, `agent_joined_seq`, leaders, linked activities. On group creation, add the group's assistant as a member and register it with the AI Engine. Leader add/remove goes through Core (sets the Messaging role, records the leader). Link/unlink activities (caller must be a group leader **and** hold edit rights on the activity). Group deletion removes the assistant and tells the AI Engine |
+| C2 | Group registry: `conversation_id`, `agent_sub`, `agent_joined_seq`, leaders, linked activities. Activity creation creates a linked group by default (creator + president as leaders; a "create group" option the creator can turn off; keyed provisioning so retries are safe). On any group creation, add the group's assistant as a member and register it with the AI Engine. Leader add/remove goes through Core (sets the Messaging role, records the leader). Link/unlink activities (caller must be a group leader **and** hold edit rights on the activity). Group deletion removes the assistant and tells the AI Engine |
 | C3 | Mint agent Messaging credentials for agent subjects in the registry |
 | C4 | Service authentication both ways (§7.4) |
 | C5 | Public activity view for the AI: field allowlist over **published** activities (title, description, category, sessions with dates/times/venues, registration open/close, capacity, remaining spots, waitlist, team mode and size, stamp-rule descriptions); lookup of published activities by name; plus the asker's own registration, waitlist position and check-in. Excludes reviewer emails, questionnaires and answers, other students' data, drafts, internal settings |
@@ -280,11 +281,11 @@ IDs reuse the earlier change lists where the item is the same.
 | C10 | Proxy endpoints for H5: Draft reply, leader panel (Core checks the caller is a leader of the group, or leads any group for Draft reply, then calls the AI API) |
 | C11 | User names: map Messaging subjects to `users.name` |
 
-Not needed in v1 (from the earlier list): creating a group per activity on publish, the permission-service refactor (C6), approval receipts (C7), the full event feed (C8), idempotent activity creation, principal directory, activity essentials.
+Not needed in v1 (from the earlier list): the permission-service refactor (C6), approval receipts (C7), the full event feed (C8), idempotent activity creation, principal directory, activity essentials.
 
 ### 8.3 H5
 
-Prerequisites (chat itself, not AI work, owner confirmed): generic groups with invitation links, leaders and deletion; one-to-one conversations; notifications for replies and mentions. AI-specific: reply and mention rendering; agent badge; "an assistant answers questions here" notice; leader panel (§5.8) including linked activities; long-press **Draft reply** in one-to-one conversations; push deep link into the question. Voice transcription is the owner's separate work and arrives as text.
+Prerequisites (chat itself, not AI work, owner confirmed): generic groups with invitation links, leaders and deletion; a "create group" option (on by default) in activity creation; one-to-one conversations; notifications for replies and mentions. AI-specific: reply and mention rendering; agent badge; "an assistant answers questions here" notice; leader panel (§5.8) including linked activities; long-press **Draft reply** in one-to-one conversations; push deep link into the question. Voice transcription is the owner's separate work and arrives as text.
 
 ---
 
@@ -328,7 +329,9 @@ Prerequisites (chat itself, not AI work, owner confirmed): generic groups with i
 - Approach A: separate service, one assistant identity per group.
 - Earlier in-Core chat and assistant branches are abandoned. Group messages are in English. Answer quality is tested manually by the owner once connected to the UI.
 - Groups are generic: invitation-link membership, not one per activity; a group may serve several activities; students may ask about other activities.
+- Creating an activity creates a group for it by default; the creator can turn that off.
 - Leaders can add/remove leaders. Groups stay open until their admins delete them.
+- Runs, knowledge and escalation history are kept while the group exists.
 - Leader statements become knowledge automatically. Leader panel as described.
 - Repeat questions are answered again, nicely.
 - Names are just the user name.
@@ -340,15 +343,14 @@ Prerequisites (chat itself, not AI work, owner confirmed): generic groups with i
 ### Designer's calls (owner may override)
 
 - Core's group registry is the authoritative list of leaders; leader changes go through Core.
-- Linking an activity to a group requires group leadership **and** edit rights on the activity.
-- Every group gets an assistant on creation, on by default; it only handles questions about activities and the group's knowledge.
+- Owner confirmed: linking requires group leadership **and** edit rights on the activity; every group gets an assistant on creation, on by default, handling only questions about activities and the group's knowledge; a repeat of an open escalated question gets a friendly reply but no second push; Draft reply is offered to anyone who leads at least one group.
+- Before publication, the assistant answers about the activity only from the group's knowledge.
 - Questions about activities a group doesn't cover are answered from public details only, never escalated to this group's leaders, and never use another group's knowledge.
-- A repeat of an open escalated question gets a friendly reply but no second push.
 - Escalations are delivered as push notifications that open the question.
 - One "Answered by" reply links a leader's later answer to the original question.
 - All of a group's knowledge goes into each run; no retrieval step.
 - Polling transport until F8 is available.
-- Draft reply is offered to users who lead at least one group, in one-to-one conversations only.
+- Draft reply is offered in one-to-one conversations only.
 - The AI Engine follows the CAMS engineering rules (`CAMS/AGENTS.md` and its linked constitution).
 
 ---
@@ -357,4 +359,4 @@ Prerequisites (chat itself, not AI work, owner confirmed): generic groups with i
 
 Exact question-detection rules and the small model; coalescing window length; recent-message window size; token budgets and rate limits; retry/backoff values; topic matching for knowledge and repeat questions; activity-name matching; wording of assistant messages; Draft reply transport (synchronous with timeout, or polling); internal module boundaries; how Core tells the engine about new and deleted groups (call on provisioning plus a reconcile listing is acceptable).
 
-Owner call still open (does not block planning): retention of runs and escalation history while a group lives.
+No owner calls remain open.
