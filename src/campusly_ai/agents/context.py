@@ -1,0 +1,74 @@
+"""Trusted context dataclasses passed into model runs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from campusly_ai.core.models import PublicActivity
+from campusly_ai.messaging.models import ChatMessage
+
+
+@dataclass(frozen=True)
+class KnowledgeView:
+    """Active knowledge item hydrated with author display name and origin group."""
+
+    id: int
+    group_id: str
+    group_name: str | None
+    activity_id: int | None
+    topic: str
+    statement: str
+    status: str  # 'answer' | 'pending'
+    source_message_id: UUID
+    author_name: str
+    stated_at: datetime
+
+
+@dataclass(frozen=True)
+class EscalationView:
+    """Open question or conflict escalation visible inside a run."""
+
+    id: int
+    kind: str  # 'question' | 'conflict'
+    topic: str
+    message_id: UUID
+    message_seq: int
+    activity_id: int | None
+    knowledge_item_ids: list[int]
+    conflict_details: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class QuestionContext:
+    """Trusted context assembled for a question run."""
+
+    org_id: str
+    group_id: str
+    asker_sub: str
+    asker_name: str
+    question: list[ChatMessage]
+    recent: list[ChatMessage]
+    covered: list[PublicActivity]
+    unpublished_ids: list[int]
+    knowledge: list[KnowledgeView]
+    org_knowledge: list[KnowledgeView]
+    open_questions: list[EscalationView]
+    open_conflicts: list[EscalationView]
+
+
+@dataclass(frozen=True)
+class LeaderStatementContext:
+    """Trusted context assembled for a leader-statement run."""
+
+    org_id: str
+    group_id: str
+    message: ChatMessage
+    author_name: str
+    covered: list[PublicActivity]
+    knowledge: list[KnowledgeView]
+    open_questions: list[EscalationView]
+    open_conflicts: list[EscalationView]
+    recent: list[ChatMessage]

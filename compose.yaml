@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-campusly_ai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-campusly_ai}
+      POSTGRES_DB: ${POSTGRES_DB:-campusly_ai}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - campusly_ai_pgdata:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U campusly_ai -d campusly_ai"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  campusly_ai_pgdata:

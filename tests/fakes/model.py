@@ -1,0 +1,75 @@
+"""Deterministic scripted ModelGateway fake for automated tests."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Sequence
+
+from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
+from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
+from campusly_ai.agents.gateway import ModelError
+from campusly_ai.core.models import PublicActivity
+
+
+class FakeGateway:
+    """Pops scripted responses in order and records every received context."""
+
+    def __init__(
+        self,
+        *,
+        answers: Sequence[AnswerDecision | Exception] = (),
+        knowledge: Sequence[KnowledgeDecision | Exception] = (),
+        detect: Sequence[bool | Exception] = (),
+        lookup_queries: Sequence[str | None] = (),
+    ) -> None:
+        self._answers: list[AnswerDecision | Exception] = list(answers)
+        self._knowledge: list[KnowledgeDecision | Exception] = list(knowledge)
+        self._detect: list[bool | Exception] = list(detect)
+        self._lookup_queries: list[str | None] = list(lookup_queries)
+        self.received_detects: list[tuple[str, list[str], list[str]]] = []
+        self.received_questions: list[QuestionContext] = []
+        self.received_leader_statements: list[LeaderStatementContext] = []
+
+    async def is_activity_question(
+        self,
+        text: str,
+        *,
+        titles: Sequence[str],
+        topics: Sequence[str],
+    ) -> bool:
+        self.received_detects.append((text, list(titles), list(topics)))
+        if not self._detect:
+            return True
+        item = self._detect.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def answer(
+        self,
+        ctx: QuestionContext,
+        *,
+        lookup: Callable[[str], Awaitable[list[PublicActivity]]],
+    ) -> AnswerDecision:
+        self.received_questions.append(ctx)
+        if self._lookup_queries:
+            q = self._lookup_queries.pop(0)
+            if q is not None:
+                await lookup(q)
+        if not self._answers:
+            raise ModelError("no scripted answer left")
+        item = self._answers.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def extract_knowledge(
+        self,
+        ctx: LeaderStatementContext,
+    ) -> KnowledgeDecision:
+        self.received_leader_statements.append(ctx)
+        if not self._knowledge:
+            return KnowledgeDecision()
+        item = self._knowledge.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
