@@ -1,7 +1,7 @@
 # Group Assistant — Design (AI Engine v1)
 
-**Date:** 13 December 2026 (revised 14 December 2026)
-**Status:** Draft for owner review (updated after UX & architecture review)
+**Date:** 13 December 2026 (revised 22 December 2026 — frozen Schema v6 F8 contract)
+**Status:** Active design (aligned to frozen Messaging Schema v6 / F8 contract)
 **Supersedes for v1:** [Campusly AI Engine — Product and System Design](2026-12-13-campusly-ai-engine-design.md) and its [Core change list](2026-12-13-core-changes.md). Those documents stay as the long-range picture; where they conflict with this one, this one wins for v1.
 
 ---
@@ -59,11 +59,11 @@ The detail page is deliberately **not** the place for everything. It holds pre-a
 ## 3. Constraints
 
 - **Core** owns users, organizations, activities, registrations, attendance, stamps, certificates. Facts Core owns (dates, times, venues, deadlines, capacity, counts, registration status) are always read live from Core, never stored as knowledge.
-- **Messaging** (`campusly-messaging`) owns conversations, membership, leader (`manager`) roles and messages (with optional structured JSON `metadata`). An AI agent is an ordinary principal (`kind=agent`) subject to the same membership checks as a human. Only a Messaging service principal can change roles.
+- **Messaging** (`campusly-messaging`, frozen Schema v6 / F8) owns conversations, membership, leader (`manager`) roles, messages (with `created_at`, same-room `reply_to_seq`, validated `mentions`, optional bounded JSON `metadata`, and 30-second sender self-recall tombstones), and durable member-scoped event subscriptions (`/v1/subscriptions*`). An AI agent is an ordinary principal (`kind=agent`) subject to the same membership checks as a human. Only a Messaging service principal can change roles.
 - **The AI Engine** is a separate service. It never gets Core's database access.
 - AI outages never block messaging or Core.
-- Model output and message content are untrusted. Identity, organization, group, activity and asker always come from trusted run context, never from the model.
-- Messaging's durable event delivery (**F8**) is the primary intake transport (§7.2); a cursor-polling fallback stays behind the same intake interface for local tests or degraded environments.
+- Model output and message content are untrusted. Identity, organization, group, activity and asker always come from trusted run context (resolved from Messaging's trusted `LeasedDelivery.conversation_id`), never from the model.
+- Messaging's durable event delivery (**F8**, Schema v6 `/v1/subscriptions*`, scope `events:consume`, `kind == "agent"`) is the primary intake transport (§7.2); a cursor-polling fallback stays behind the same intake interface for local tests or degraded environments.
 - Earlier chat and assistant work in Core and H5 (`feature/activity-messaging-m1`, `feature/group-messaging`, `feature/campusly-assistant-*`, `feature/personal-assistant-*`, `feature/ai-integration*`, `feature/ai_qna_evaluation`, H5 `feat/local-activity-messaging-l4`, `feat/president-ai-voice-chat`) is **abandoned** (owner). Nothing is ported and there is no chat data to migrate; chat is built on `campusly-messaging`.
 - Group messages are in **English** (owner), so rules-first question detection is viable.
 - The model is reached through an **OpenAI-compatible API** the owner provides (base URL, key and model name are configuration).
@@ -74,8 +74,8 @@ The detail page is deliberately **not** the place for everything. It holds pre-a
 
 | | Approach | Trade-off | Verdict |
 |---|---|---|---|
-| **A** | Separate AI Engine service; **one assistant identity per group** | Messaging membership enforces isolation between groups; later cross-group features build on it. Costs one credential and one event subscription per group (Core mints agent credentials through the same path it uses for students) | **Chosen by owner** |
-| B | Separate service; **one shared assistant identity** in every group | Simpler operations. Isolation rests only on our code: a bug or an injected tool argument could read the wrong conversation and Messaging would not stop it | Rejected: cross-group leaks are an anti-goal |
+| **A (v6 F8)** | Separate AI Engine service; **multi-room `agent` principal** (one per org in production, or one shared agent principal in dev) with one F8 member-scoped subscription covering all groups it joins | Matches frozen Schema v6 `UNIQUE (app, principal) WHERE scope_kind = 'member'`: one consumer loop per `agent_sub` covers every joined group with strict per-conversation FIFO and engine-enforced `members.joined_seq`. With one `agent` principal per org (`agent:org-<org_id>`), Messaging enforces cross-org isolation while AI Engine enforces per-group isolation strictly from trusted `conversation_id` | **Chosen (updated for frozen Schema v6 F8)** |
+| A-old | Separate AI Engine service; one `agent` principal + polling loop per group | Does not fit F8 multi-room durable consumption (would create one subscription and consumer loop per group instead of leveraging Schema v6 multi-room `member` subscriptions) | Superseded by A (v6 F8) |
 | C | Assistant logic inside Core | An agent with Core's database access is the worst prompt-injection blast radius; LLM load shares Core's process | Rejected (as in the earlier design) |
 | D | Assistant logic inside Messaging | Messaging is a generic engine by design | Rejected |
 
@@ -92,7 +92,7 @@ Earlier in the design conversation a different product shape was also weighed: A
 - **Leaders** are the group's managers. Existing leaders can add or remove leaders (owner). Because only a Messaging service principal can change roles, leader changes go through Core, and **Core's group registry is the authoritative list of a group's leaders** (designer's call).
 - **Lifetime** (owner): a group stays open until its admins delete it. Deleting a group deletes its assistant, knowledge, escalations and runs.
 - **Linked activities:** a group covers zero or more activities; an activity may be covered by more than one group. Besides the default group, leaders link and unlink activities in the leader panel (§5.8). **Linking requires the leader to also hold edit rights on that activity in Core** (owner confirmed), so a group cannot present itself as an activity's organizers without the organizers' rights.
-- **The assistant:** every group gets its own assistant identity when it is created. Each group has an explicit mode: **`auto`** (default for groups covering activities), **`mention_only`** (default for general/social groups with no linked activities), or **`off`**, plus temporary pause (`"@assistant pause for 1 hour"` or from settings). The group header shows the assistant status; abnormal states (paused, off, or no activities linked) show an inline notice, and assistant messages carry an agent badge.
+- **The assistant:** every group has its organization's multi-room assistant principal (`agent_sub`, e.g. `org-<org_id>`, or a shared `campusly-assistant` principal in local dev) added as a member when the group is created. Each group has an explicit mode: **`auto`** (default for groups covering activities), **`mention_only`** (default for general/social groups with no linked activities), or **`off`**, plus temporary pause (`"@assistant pause for 1 hour"` or from settings). The group header shows the assistant status; abnormal states (paused, off, or no activities linked) show an inline notice, and assistant messages carry an agent badge.
 
 ### 5.2 What triggers it
 
@@ -100,7 +100,7 @@ For every new message in the group:
 
 1. **Ignore** messages from any agent, including itself.
 2. **Pause / resume commands:** a leader mentioning `@assistant pause ...` or `@assistant resume` updates `paused_until`.
-3. **Chatter filter (before leader extraction):** `"same"`, `"+1"`, `"thanks"`, `"ok"`, `"lol"`, emoji-only and social acknowledgements are ignored — **except** when a leader's message is a direct `reply_to` an open escalation (where `"Yes"` or `"No"` is a real answer).
+3. **Chatter & tombstone filter (before leader extraction):** redacted tombstones (`redacted_at` set) and social chatter (`"same"`, `"+1"`, `"thanks"`, `"ok"`, `"lol"`, emoji-only and social acknowledgements) are ignored — **except** when a leader's message is a direct `reply_to_seq` to an open escalation (where `"Yes"` or `"No"` is a real answer). When `message.redacted.v1` arrives for an earlier leader message, any knowledge item sourced from that recalled message is soft-removed.
 4. **Mode gate:** if the group is `off` or paused, enqueue no question runs. In `mention_only` mode, only `@assistant` mentions trigger question runs.
 5. **Mentioned** (`@assistant`): always handled as a question (when not `off`/paused).
 6. **Not mentioned (`auto` mode):** ignore messages that `@mention` a non-leader human peer (e.g. `"@Tom are you coming?"`). Otherwise a cheap rule check decides whether the message is a question about an activity (`?`, question starter, leader mention + question, activity name). For clear questions in a single-activity group, go straight to the main answer run (which can return `silent`) instead of spending an extra detector LLM round-trip; use a small detector model only when uncertain.
@@ -152,8 +152,8 @@ Rules:
 - **Repeat questions are answered again**, nicely, every time, as if for the first time (owner).
 - **Audience rule:** Anyone with the link can be in a group, so in a group the assistant discloses only public activity details and matching same-org knowledge. Personal registration/waitlist/check-in status is **never** posted publicly in a group — the assistant directs the asker to the room's top activity status header (which H5 loads privately for the viewer). Anything about another student, or non-public data, is declined in place.
 - It never reveals other organizations or raw messages from other groups.
-- **Structured metadata:** The AI Engine validates the model's typed `AnswerDecision` in deterministic code and attaches a strictly-typed JSON `metadata` object (`outcome`, `activity_id`, validated `sources`, optional `suggestions`) alongside the required plain `text` fallback when sending through Messaging. H5 renders rich outcomes and clickable sources from `metadata` and falls back cleanly to `text`.
-- Answers are short and are posted as replies to the question.
+- **Structured metadata:** The AI Engine validates the model's typed `AnswerDecision` in deterministic code and attaches a strictly-typed JSON `metadata` object aligned with `cams-h5` (`v: 1`, `outcome` in `answer | undecided | passed-on | already-escalated | confirming | public-only | choose-activity | personal-status | decline`, `headline`, `body`, validated `sources`, `suggestions`, optional `topic`/`activityId`, obeying Messaging's strict `metadata` bounds: `<= 4096` canonical UTF-8 bytes, depth `<= 6`, `<= 64` keys, key length `1..64`, array length `<= 64`, `<= 128` nodes, strict safe integers `|n| <= 2^53 - 1`, no floats) alongside the required plain `text` fallback when sending through Messaging. H5 renders rich outcomes and clickable sources from `metadata` and falls back cleanly to `text`.
+- Answers are short and are posted as same-room replies (`reply_to_seq`) to the question.
 
 ### 5.6 Conflicts
 
@@ -232,7 +232,7 @@ flowchart LR
   AIIN --> AIDB
   AIDB --> W[AI workers]
   W -- "AI→Core JWT: public activity view,\nnotify leaders, names" --> Core
-  W -- "agent credential per group\n(minted by Core)" --> MSG
+  W -- "agent credential per agent_sub\n(minted by Core)" --> MSG
   W --> LLM[OpenAI-compatible API]
 ```
 
@@ -249,13 +249,13 @@ flowchart LR
 | Component | Responsibility |
 |---|---|
 | `api` | Internal HTTP API called by Core only: register/delete a group's assistant, linked-activity changes, draft reply, leader panel reads and actions, health/metrics |
-| `intake` | Receives new-message events per assistant identity; **Messaging F8 durable consumption** is the primary transport, with cursor polling (`GET /v1/conversations/{id}/messages?after=<cursor>`) kept behind the same interface for local tests/fallback. Dedupe by message id; chatter-first trigger rules (§5.2); smart coalescing; enqueue runs |
+| `intake` | Consumes durable events per `agent_sub` via **Messaging F8** (`/v1/subscriptions*`, scope `events:consume`, `kind == "agent"`), with cursor polling (`GET /v1/conversations/{id}/messages?after=<cursor>`) kept behind the same `IntakeTransport` interface for local tests/fallback. Deduplicates transactionally by `(subscription_id, event_id)`; handles all 5 versioned `event_type`s (`message.created.v1`, `message.redacted.v1`, `member.added.v1`, `member.removed.v1`, `conversation.deleted.v1`) and ignores unknown `event_type`s; handles `410 cursor_expired` via drain → history resync → explicit `reset`; resolves `group_id`/`org_id` strictly from trusted `conversation_id`; runs chatter-first trigger rules (§5.2), smart coalescing, and atomic run enqueue before immediately `ack`ing Messaging |
 | `execution` | PostgreSQL-backed run queue (`FOR UPDATE SKIP LOCKED`, leases with fencing, bounded retries, crash recovery, per-group serialization). No transaction open during model or tool calls |
 | `agents` | The question run and the leader-statement run; per-run limits (wall clock, model requests, tokens) |
-| `tools` | Read-only tools: public activity view and activity lookup by name (Core); group history above the history floor (Messaging); this group's knowledge plus same-org activity knowledge (AI DB). Organization, group, covered activities and asker come from run context |
-| `knowledge` | Knowledge items (org-scoped), supersession, pending topics, conflicts (with structured conflict details), escalations |
-| `delivery` | Builds strictly-typed JSON `metadata` from the validated decision and posts replies (`text` + `metadata`) as the group's assistant with a Messaging idempotency key derived from the triggering message id and outcome |
-| `credentials` | Obtains short-lived agent credentials per group from Core; signs AI→Core JWTs |
+| `tools` | Read-only tools: public activity view and activity lookup by name (Core); group history above the history floor (Messaging, strictly using the group's `conversation_id` from trusted run context); this group's knowledge plus same-org activity knowledge (AI DB). Organization, group, covered activities and asker come from run context |
+| `knowledge` | Knowledge items (org-scoped, `stated_at` from `Message.created_at`), supersession, pending topics, redaction retraction, conflicts (with structured conflict details), escalations |
+| `delivery` | Builds strictly-typed bounded JSON `metadata` aligned with `cams-h5` from the validated decision and posts replies (`text` + `reply_to_seq` + `metadata`) as the group's `agent_sub` with a Messaging idempotency key derived from the triggering message id and outcome |
+| `credentials` | Caches short-lived `agent` credentials keyed by `agent_sub` (minted by Core or dev Ed25519 minter locally); signs AI→Core JWTs |
 
 **Context per question run:** system instructions; trusted run context (organization, group, covered activities, asker); live public details of the relevant activity; all active knowledge items of this group **plus** matching same-org activity knowledge items from other groups of the same org; a bounded window of recent group messages; open escalations and conflicts.
 
@@ -271,7 +271,7 @@ Carried over from the earlier design: Python, FastAPI, Pydantic / Pydantic AI, H
 | H5 → Messaging | Messaging credential issued by Core |
 | Core → AI | Ed25519 JWT signed by Core, `aud campusly-ai-v1`, `actor_id`, scopes, ≤ 10 min |
 | AI → Core | Ed25519 JWT signed by the AI Engine, `aud campusly-core-ai-tools-v1`, narrow scopes |
-| AI → Messaging | Short-lived `messaging+jwt` for each group's `kind=agent` principal, minted by Core only for agent subjects in its registry |
+| AI → Messaging | Short-lived `messaging+jwt` (`<= 600s`) for each multi-room `kind=agent` principal (`agent_sub`, carrying `events:consume`, `history`, `send`, `members:read`), minted by Core (or dev Ed25519 minter locally) |
 
 Keys come from configuration; `kid` rotation; tokens never logged. Messaging credentials never authorize AI endpoints and vice versa.
 
@@ -281,14 +281,14 @@ Keys come from configuration; `kid` rotation; tokens never logged. Messaging cre
 
 IDs reuse the earlier change lists where the item is the same.
 
-### 8.1 Messaging
+### 8.1 Messaging (Implemented in Frozen Schema v6 / F8)
 
 | ID | Change |
 |---|---|
-| M1-lite | Optional JSON `metadata` field (`jsonb` in Postgres) on messages for validated assistant outcome/source annotations; `text` stays required as the plain fallback |
-| M2 | `reply_to` on messages (same app, same conversation, validated) — answers are replies |
-| M3 | Mentions with validated targets, including agent principals — `@assistant` and `@Chandra …` detection |
-| F8 | Durable event consumption (primary intake transport) |
+| M1-lite | Optional bounded JSON `metadata` field (`jsonb` in Postgres) on messages; `text` required as plain fallback (Schema v5/v6) |
+| M2 | `reply_to_seq` (`int64`, same-room strictly earlier seq; redacted target allowed) — answers are replies (Schema v5/v6) |
+| M3 | `mentions` (`[{"kind", "sub"}]` on send, sorted `["kind:sub"]` on read, 0..32 distinct current members including `agent` principals) (Schema v5/v6) |
+| F8 | Durable member-scoped `agent` event consumption (11 `/v1/subscriptions*` routes, `events:consume`, 5 versioned event types, engine-enforced `members.joined_seq`, 7-day retention & fail-closed `410 cursor_expired`) (Schema v6) |
 
 ### 8.2 Core
 
@@ -374,6 +374,12 @@ Prerequisites (chat itself, not AI work, owner confirmed): generic groups with i
 - **Conflicts separated from clean knowledge** with 1-tap resolution actions, and Group Info split into **Group** / **Assistant** tabs for leaders.
 - **Explicit group mode:** `auto`, `mention_only`, `off` (in addition to temporary pause).
 - **Keep leader escalation notifications as-is for v1** (no delay/backup routing tiers).
+
+### Owner revisions (22 December 2026 — Frozen Schema v6 F8 & Vertical Milestones)
+
+- **Multi-room `agent` principal (Schema v6 F8):** Replace per-group agent polling with multi-room `agent` principals (`agent_sub`, defaulting to one per organization `org-<org_id>` or a shared `campusly-assistant` in dev) using Schema v6's single member-scoped subscription per `(app, principal)` (`events:consume`, `kind == "agent"`). Key `AgentTokenCache` and F8 consumer loops by `agent_sub`, resolve `(group_id, org_id)` strictly from trusted `LeasedDelivery.conversation_id`, and deduplicate transactionally by `(subscription_id, event_id)`.
+- **Schema v5/v6 message alignment:** Use `reply_to_seq` (`int64`), `Message.created_at` for `stated_at`, wrapped `HistoryResponse {"messages", "last_seq"}`, redacted tombstones (`text: str | None`, `redacted_at`), `mentions` send/read shapes, and bounded `metadata` aligned with `cams-h5` (`outcome` kebab-case enum + `headline`/`body`/`sources`/`suggestions`).
+- **Vertical UX-visible milestones:** Structure delivery into M1 (Engine core + live question loop + H5 metadata/`@Assistant` wiring), M2 (Leader auto-learning + redaction retraction + conflicts + same-org sharing + inline `Remembered · Undo`), M3 (Real `CAMS` Core integration + Leader Assistant tab + push), and M4 (DM `Draft reply` + activity-edit conflict re-check + hardening), testing live against OpenCode Go (`deepseek-v4.1-flash`).
 
 ### Designer's calls (owner may override)
 
