@@ -315,7 +315,9 @@ NOT_DECIDED = "Not decided yet — the organizers will post it here."
 PASSED_ON = "I've passed this to the organizers."
 ALREADY_ESCALATED = "The organizers have this question and will answer here."
 CONFIRMING = "The organizers are confirming this."
-PERSONAL_STATUS = "Tap the activity bar at the top to check your own registration and check-in status."
+PERSONAL_STATUS = (
+    "Tap the activity bar at the top to check your own registration and check-in status."
+)
 DECLINE = "I can't share that here — please ask an organizer."
 PUBLIC_ONLY_SUFFIX = "For anything else, ask its organizers."
 PUBLIC_UNKNOWN = "I don't have that for {title}. For anything else, ask its organizers."

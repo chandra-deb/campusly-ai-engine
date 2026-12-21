@@ -1,0 +1,166 @@
+"""Pydantic AI implementation of ModelGateway targeting OpenAI-compatible APIs."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+
+from pydantic import BaseModel
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models import Model
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import UsageLimits
+
+from campusly_ai import __version__
+from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
+from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
+from campusly_ai.agents.gateway import ModelError
+from campusly_ai.agents.prompts import (
+    ANSWER_SYSTEM_PROMPT,
+    DETECT_SYSTEM_PROMPT,
+    LEADER_SYSTEM_PROMPT,
+    render_detect_prompt,
+    render_leader_prompt,
+    render_question_prompt,
+)
+from campusly_ai.core.models import PublicActivity
+from campusly_ai.settings import Settings
+
+
+class _DetectDecision(BaseModel):
+    is_question: bool
+
+
+@dataclass
+class _AnswerDeps:
+    lookup: Callable[[str], Awaitable[list[PublicActivity]]]
+
+
+class PydanticAIGateway:
+    """OpenAI-compatible ModelGateway built on Pydantic AI (tested on DeepSeek V4.1 Flash)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        model_override: Model | None = None,
+        detect_model_override: Model | None = None,
+    ) -> None:
+        self._settings = settings
+        self._use_opencode_session = "opencode.ai/inference/go" in settings.llm_base_url.lower()
+        if model_override is not None:
+            main_model: Model = model_override
+        else:
+            provider = OpenAIProvider(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key.get_secret_value(),
+            )
+            main_model = OpenAIChatModel(settings.llm_model, provider=provider)
+
+        if detect_model_override is not None:
+            detect_model: Model = detect_model_override
+        elif model_override is not None:
+            detect_model = model_override
+        else:
+            detect_provider = OpenAIProvider(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key.get_secret_value(),
+            )
+            detect_model = OpenAIChatModel(
+                settings.llm_detect_model or settings.llm_model,
+                provider=detect_provider,
+            )
+
+        self._detect_agent: Agent[None, _DetectDecision] = Agent(
+            model=detect_model,
+            output_type=_DetectDecision,
+            instructions=DETECT_SYSTEM_PROMPT,
+            retries=1,
+        )
+
+        self._answer_agent: Agent[_AnswerDeps, AnswerDecision] = Agent(
+            model=main_model,
+            deps_type=_AnswerDeps,
+            output_type=AnswerDecision,
+            instructions=ANSWER_SYSTEM_PROMPT,
+            retries=2,
+        )
+
+        @self._answer_agent.tool
+        async def lookup_activity(
+            ctx: RunContext[_AnswerDeps],
+            name: str,
+        ) -> list[dict[str, object]]:
+            """Look up published Campusly activities by name when a student names another event."""
+            activities = await ctx.deps.lookup(name)
+            return [act.model_dump(mode="json") for act in activities]
+
+        self._leader_agent: Agent[None, KnowledgeDecision] = Agent(
+            model=main_model,
+            output_type=KnowledgeDecision,
+            instructions=LEADER_SYSTEM_PROMPT,
+            retries=2,
+        )
+
+    def _model_settings(self, session_key: str) -> ModelSettings:
+        headers: dict[str, str] = {"User-Agent": f"campusly-ai-engine/{__version__}"}
+        if self._use_opencode_session:
+            headers["x-opencode-session"] = session_key
+        return ModelSettings(extra_headers=headers)
+
+    async def is_activity_question(
+        self,
+        text: str,
+        *,
+        titles: Sequence[str],
+        topics: Sequence[str],
+    ) -> bool:
+        prompt = render_detect_prompt(text, titles=titles, topics=topics)
+        try:
+            async with asyncio.timeout(self._settings.run_wall_clock_seconds):
+                result = await self._detect_agent.run(
+                    prompt,
+                    model_settings=self._model_settings("campusly-detect"),
+                    usage_limits=UsageLimits(request_limit=2),
+                )
+            return result.output.is_question
+        except Exception as exc:
+            raise ModelError(f"detect model failure: {type(exc).__name__}") from exc
+
+    async def answer(
+        self,
+        ctx: QuestionContext,
+        *,
+        lookup: Callable[[str], Awaitable[list[PublicActivity]]],
+    ) -> AnswerDecision:
+        prompt = render_question_prompt(ctx)
+        try:
+            async with asyncio.timeout(self._settings.run_wall_clock_seconds):
+                result = await self._answer_agent.run(
+                    prompt,
+                    deps=_AnswerDeps(lookup=lookup),
+                    model_settings=self._model_settings(f"campusly-group-{ctx.group_id}"),
+                    usage_limits=UsageLimits(request_limit=4),
+                )
+            return result.output
+        except Exception as exc:
+            raise ModelError(f"answer model failure: {type(exc).__name__}") from exc
+
+    async def extract_knowledge(
+        self,
+        ctx: LeaderStatementContext,
+    ) -> KnowledgeDecision:
+        prompt = render_leader_prompt(ctx)
+        try:
+            async with asyncio.timeout(self._settings.run_wall_clock_seconds):
+                result = await self._leader_agent.run(
+                    prompt,
+                    model_settings=self._model_settings(f"campusly-group-{ctx.group_id}"),
+                    usage_limits=UsageLimits(request_limit=3),
+                )
+            return result.output
+        except Exception as exc:
+            raise ModelError(f"leader model failure: {type(exc).__name__}") from exc

@@ -1,0 +1,66 @@
+[project]
+name = "campusly-ai"
+version = "0.1.0"
+description = "Campusly AI Engine — durable group assistant on Messaging Schema v6 (F8)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic==1.20.1",
+    "asyncpg==0.32.0",
+    "cryptography==51.0.1",
+    "fastapi==0.168.4",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "pydantic-ai-slim[openai]==2.83.0",
+    "pydantic-settings==2.16.4",
+    "pyjwt==2.15.1",
+    "sqlalchemy[asyncio]==2.1.10",
+    "uvicorn==0.58.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/campusly_ai"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S107", "S311"]
+"migrations/**" = ["E501"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src"]
+exclude = ["tests", "migrations"]
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+addopts = ["--import-mode=importlib"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+markers = [
+    "live: marks tests calling external live LLM or Messaging services (opt-in)",
+]
+
+[dependency-groups]
+dev = [
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.8",
+]

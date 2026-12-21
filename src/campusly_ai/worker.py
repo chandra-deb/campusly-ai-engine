@@ -1,0 +1,151 @@
+"""Worker loop combining F8 durable intake (or poll fallback) with leased run execution."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, datetime
+
+import httpx
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from campusly_ai.agents.gateway import ModelError
+from campusly_ai.agents.leader_run import run_leader_statement
+from campusly_ai.agents.pydantic_ai_gateway import PydanticAIGateway
+from campusly_ai.agents.question_run import run_question
+from campusly_ai.auth.ai_tokens import load_ed25519_private_key, sign_ai_token
+from campusly_ai.auth.dev_messaging_tokens import DevMessagingTokenMinter
+from campusly_ai.core.client import CoreClient, CoreUnavailable
+from campusly_ai.core.credentials import AgentTokenCache, dev_minter_provider
+from campusly_ai.db.session import make_engine, make_session_factory
+from campusly_ai.deps import Deps
+from campusly_ai.execution.queue import claim_next, complete, fail
+from campusly_ai.intake.f8_consumer import F8Consumer
+from campusly_ai.intake.poller import poll_all
+from campusly_ai.messaging.client import MessagingRetryable
+from campusly_ai.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+def build_deps(settings: Settings) -> tuple[Deps, AsyncEngine]:
+    """Construct live production or dev runtime dependencies from Settings."""
+    engine = make_engine(settings.database_url)
+    session_factory = make_session_factory(engine)
+    http = httpx.AsyncClient(follow_redirects=False, timeout=15.0)
+
+    ai_private_key = load_ed25519_private_key(settings.ai_jwt_private_key_path)
+
+    def _sign_core_token(scopes: frozenset[str]) -> str:
+        return sign_ai_token(
+            private_key=ai_private_key,
+            kid=settings.ai_jwt_kid,
+            issuer=settings.ai_jwt_issuer,
+            scopes=scopes,
+            now=datetime.now(UTC),
+        )
+
+    core = CoreClient(http, settings.core_base_url, _sign_core_token)
+
+    if settings.dev_messaging_signing_key_path is not None:
+        dev_key = load_ed25519_private_key(settings.dev_messaging_signing_key_path)
+        minter = DevMessagingTokenMinter(
+            private_key=dev_key,
+            kid=settings.dev_messaging_signing_kid,
+            app_id=settings.dev_messaging_app_id,
+            issuer=settings.dev_messaging_issuer,
+            ttl_seconds=settings.dev_messaging_token_ttl_seconds,
+        )
+        tokens = AgentTokenCache(dev_minter_provider(minter))
+    else:
+        tokens = AgentTokenCache(core.agent_credential)
+
+    gateway = PydanticAIGateway(settings)
+    deps = Deps(
+        settings=settings,
+        session_factory=session_factory,
+        core=core,
+        tokens=tokens,
+        http=http,
+        gateway=gateway,
+    )
+    return deps, engine
+
+
+async def _execute_one(deps: Deps, *, now: datetime) -> bool:
+    """Claim and run a single pending/reclaimed run. Returns False when queue is empty."""
+    lease = await claim_next(
+        deps.session_factory,
+        now=now,
+        lease_seconds=deps.settings.lease_seconds,
+    )
+    if lease is None:
+        return False
+
+    category: str | None = None
+    try:
+        async with asyncio.timeout(deps.settings.run_wall_clock_seconds):
+            if lease.kind == "question":
+                await run_question(lease, deps, now=now)
+            else:
+                await run_leader_statement(lease, deps, now=now)
+    except CoreUnavailable:
+        category = "core_unavailable"
+    except MessagingRetryable:
+        category = "messaging_unavailable"
+    except ModelError:
+        category = "model_error"
+    except TimeoutError:
+        category = "timeout"
+    except ValidationError:
+        category = "invalid_model_output"
+
+    async with deps.session_factory() as session:
+        async with session.begin():
+            if category is None:
+                await complete(session, lease, now=now)
+            else:
+                logger.warning("run_failed kind=%s category=%s", lease.kind, category)
+                await fail(
+                    session,
+                    lease,
+                    category=category,
+                    now=now,
+                    max_attempts=deps.settings.max_attempts,
+                )
+    return True
+
+
+async def tick(
+    deps: Deps,
+    *,
+    now: datetime,
+    f8_consumer: F8Consumer | None = None,
+) -> int:
+    """Run one intake cycle (F8 primary or poll fallback) then drain all claimable runs."""
+    if deps.settings.intake_transport == "f8":
+        consumer = f8_consumer or F8Consumer()
+        await consumer.consume_all(deps, now=now)
+    else:
+        await poll_all(deps, now=now)
+
+    executed = 0
+    while await _execute_one(deps, now=now):
+        executed += 1
+    return executed
+
+
+async def run_worker(deps: Deps, stop: asyncio.Event) -> None:
+    """Continuously run intake + execution ticks until `stop` is set."""
+    consumer = F8Consumer()
+    while not stop.is_set():
+        now = deps.clock()
+        try:
+            await tick(deps, now=now, f8_consumer=consumer)
+        except Exception:
+            logger.exception("worker_tick_error")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=deps.settings.poll_interval_seconds)
+        except TimeoutError:
+            continue
