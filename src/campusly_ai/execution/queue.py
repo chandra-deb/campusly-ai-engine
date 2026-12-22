@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from campusly_ai.db.models import Run
+from campusly_ai.db.models import Group, Run
 from campusly_ai.messaging.models import ChatMessage
 
-RunKind = Literal["question", "leader_statement"]
+RunKind = Literal["question", "leader_statement", "activity_recheck"]
+
+
+class GroupResyncInProgressError(Exception):
+    """Raised when a run cannot execute safely while its group is undergoing F8 history resync."""
+
+    def __init__(self, group_id: str) -> None:
+        super().__init__(f"group {group_id} is resyncing")
+        self.group_id = group_id
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,8 @@ class Lease:
     messages: list[ChatMessage]
     maybe: bool
     attempts: int
+    activity_id: int | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
 
 
 def _serialize_message(message: ChatMessage) -> dict[str, Any]:
@@ -146,6 +156,56 @@ async def enqueue_leader_statement(
     return int(run_id) if run_id is not None else None
 
 
+async def enqueue_activity_recheck(
+    session: AsyncSession,
+    group_id: str,
+    activity_id: int,
+    *,
+    reason: str,
+    activity_version: str | None,
+    now: datetime,
+    coalesce_seconds: float,
+) -> int:
+    """Enqueue or coalesce a pending activity-edit conflict recheck for `(group_id, activity_id)`.
+
+    Rapid edits while a recheck is `pending` coalesce via `uq_runs_pending_activity_recheck`.
+    Edits arriving while an earlier recheck is `running` or terminal (`done`/`failed`) insert
+    a fresh pending run with a distinct `dedupe_key` so no update is ever silently dropped.
+    """
+    not_before = now + timedelta(seconds=coalesce_seconds)
+    payload: dict[str, Any] = {
+        "messages": [],
+        "maybe": False,
+        "activity_id": activity_id,
+        "reason": reason,
+        "activity_version": activity_version,
+    }
+    insert_stmt = pg_insert(Run).values(
+        group_id=group_id,
+        kind="activity_recheck",
+        activity_id=activity_id,
+        dedupe_key=f"activity_recheck:{group_id}:{activity_id}:{uuid4()}",
+        sender="core",
+        payload=payload,
+        status="pending",
+        not_before=not_before,
+        attempts=0,
+        created_at=now,
+        updated_at=now,
+    )
+    upsert_stmt = insert_stmt.on_conflict_do_update(
+        index_elements=[Run.group_id, Run.activity_id],
+        index_where=text("kind = 'activity_recheck' AND status = 'pending'"),
+        set_={
+            "payload": insert_stmt.excluded.payload,
+            "not_before": insert_stmt.excluded.not_before,
+            "updated_at": now,
+        },
+    ).returning(Run.id)
+    run_id = (await session.execute(upsert_stmt)).scalar_one()
+    return int(run_id)
+
+
 async def cancel_pending_message(
     session: AsyncSession,
     group_id: str,
@@ -201,6 +261,9 @@ async def claim_next(
                 )
                 .scalar_subquery()
             )
+            resyncing_groups = (
+                select(Group.id).where(Group.needs_resync.is_(True)).scalar_subquery()
+            )
             eligible = or_(
                 and_(Run.status == "pending", Run.not_before <= now),
                 and_(
@@ -211,7 +274,11 @@ async def claim_next(
             )
             stmt = (
                 select(Run)
-                .where(eligible, Run.group_id.not_in(busy_groups))
+                .where(
+                    eligible,
+                    Run.group_id.not_in(busy_groups),
+                    Run.group_id.not_in(resyncing_groups),
+                )
                 .order_by(Run.not_before.asc(), Run.id.asc())
                 .limit(1)
                 .with_for_update(skip_locked=True)
@@ -228,7 +295,13 @@ async def claim_next(
             run.updated_at = now
             await session.flush()
 
-            kind: RunKind = "question" if run.kind == "question" else "leader_statement"
+            kind: RunKind
+            if run.kind == "question":
+                kind = "question"
+            elif run.kind == "activity_recheck":
+                kind = "activity_recheck"
+            else:
+                kind = "leader_statement"
             return Lease(
                 run_id=run.id,
                 token=token,
@@ -237,6 +310,8 @@ async def claim_next(
                 messages=_deserialize_messages(run.payload),
                 maybe=bool(run.payload.get("maybe", False)),
                 attempts=run.attempts,
+                activity_id=run.activity_id,
+                payload=dict(run.payload),
             )
 
 
@@ -266,14 +341,45 @@ async def fail(
     now: datetime,
     max_attempts: int,
 ) -> bool:
-    """Fail or schedule a backoff retry for a leased run, fenced by (run_id, lease_token)."""
+    """Fail or schedule a backoff retry for a leased run, fenced by (run_id, lease_token).
+
+    For `activity_recheck`, if a newer `pending` recheck already exists for the same
+    `(group_id, activity_id)`, coalesce this failed older run cleanly into `done` instead
+    of violating `uq_runs_pending_activity_recheck`.
+    """
     if lease.attempts >= max_attempts:
         next_status = "failed"
         next_not_before = now
+        error_note = category
     else:
         backoff_seconds = min(60, 2 * (2 ** max(0, lease.attempts - 1)))
         next_status = "pending"
         next_not_before = now + timedelta(seconds=backoff_seconds)
+        error_note = category
+
+    if (
+        lease.kind == "activity_recheck"
+        and next_status == "pending"
+        and lease.activity_id is not None
+    ):
+        newer_pending = (
+            await session.execute(
+                select(Run.id)
+                .where(
+                    Run.group_id == lease.group_id,
+                    Run.kind == "activity_recheck",
+                    Run.activity_id == lease.activity_id,
+                    Run.status == "pending",
+                    Run.id != lease.run_id,
+                )
+                .limit(1)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if newer_pending is not None:
+            next_status = "done"
+            next_not_before = now
+            error_note = f"{category}:coalesced"
 
     stmt = (
         update(Run)
@@ -283,7 +389,62 @@ async def fail(
             not_before=next_not_before,
             lease_token=None,
             leased_until=None,
-            last_error=category,
+            last_error=error_note,
+            updated_at=now,
+        )
+        .returning(Run.id)
+    )
+    updated_id = (await session.execute(stmt)).scalar_one_or_none()
+    return updated_id is not None
+
+
+async def defer_for_resync(
+    session: AsyncSession,
+    lease: Lease,
+    *,
+    now: datetime,
+    delay_seconds: int = 5,
+) -> bool:
+    """Release a leased run back to pending without burning retry attempts while resync runs.
+
+    For `activity_recheck`, if a newer `pending` recheck already exists for the same
+    `(group_id, activity_id)`, coalesce this older run cleanly into `done` instead of
+    violating `uq_runs_pending_activity_recheck`.
+    """
+    next_status = "pending"
+    next_not_before = now + timedelta(seconds=delay_seconds)
+    error_note = "resync_in_progress"
+
+    if lease.kind == "activity_recheck" and lease.activity_id is not None:
+        newer_pending = (
+            await session.execute(
+                select(Run.id)
+                .where(
+                    Run.group_id == lease.group_id,
+                    Run.kind == "activity_recheck",
+                    Run.activity_id == lease.activity_id,
+                    Run.status == "pending",
+                    Run.id != lease.run_id,
+                )
+                .limit(1)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if newer_pending is not None:
+            next_status = "done"
+            next_not_before = now
+            error_note = "resync_in_progress:coalesced"
+
+    stmt = (
+        update(Run)
+        .where(Run.id == lease.run_id, Run.lease_token == lease.token)
+        .values(
+            status=next_status,
+            not_before=next_not_before,
+            lease_token=None,
+            leased_until=None,
+            attempts=max(0, lease.attempts - 1),
+            last_error=error_note,
             updated_at=now,
         )
         .returning(Run.id)

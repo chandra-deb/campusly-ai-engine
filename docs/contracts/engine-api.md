@@ -1,6 +1,6 @@
 # AI Engine HTTP API & Messaging Metadata Contract
 
-**Status:** Frozen for M1–M2 (`Core -> AI` group lifecycle, Leader Panel knowledge/escalations/conflicts/settings APIs, and `AI -> Messaging` metadata v1). M4 (`POST /v1/draft-reply`) remains `PROPOSED`.
+**Status:** Frozen for M1–M2 + M4a (`Core -> AI` group lifecycle, Leader Panel knowledge/escalations/conflicts/settings APIs, M4a DM `POST /v1/draft-reply`, M4a `POST /v1/activities/{activity_id}/recheck-conflicts`, `/readyz`, `/metrics`, and `AI -> Messaging` metadata v1).
 
 Companion contract: [Core AI-Tools HTTP Contract (`AI -> Core`)](core-ai-tools.md).
 
@@ -41,6 +41,8 @@ Standard error responses use `{"error": "<code>"}`:
 | `/v1/groups/{group_id}/escalations` | `GET` | `escalations:read` |
 | `/v1/groups/{group_id}/escalations/{escalation_id}/dismiss` | `POST` | `escalations:write` |
 | `/v1/groups/{group_id}/conflicts/{conflict_id}/resolve` | `POST` | `escalations:write` |
+| `/v1/draft-reply` | `POST` | `drafts:write` (non-empty `actor_id` required) |
+| `/v1/activities/{activity_id}/recheck-conflicts` | `POST` | `activities:recheck` |
 
 ---
 
@@ -270,6 +272,80 @@ Every non-silent student question reply posted via `POST /v1/conversations/{conv
 
 ---
 
-## 4. Proposed Endpoints (M4 — Not Yet Implemented)
+## 4. Implemented Endpoints (M4a — Backend-Only)
 
-- **M4 (DM Draft Reply):** `POST /v1/draft-reply` (scoped to organizations/groups the authenticated leader manages; never accesses Messaging DMs).
+### `GET /readyz` & `GET /metrics`
+- **`GET /readyz`** (no auth): executes `SELECT 1` against PostgreSQL; returns `200 {"status": "ready"}` or `503 {"status": "not_ready"}`.
+- **`GET /metrics`** (no auth): Prometheus text (`text/plain; version=0.0.4`) exposing low-cardinality monotonic counters (`campusly_ai_runs_completed_total`, `campusly_ai_runs_failed_total`, `campusly_ai_draft_replies_total`, `campusly_ai_activity_rechecks_enqueued_total`, `campusly_ai_f8_cursor_expired_total`, `campusly_ai_retention_processed_events_deleted_total`, `campusly_ai_retention_terminal_runs_deleted_total`) with zero user, group, or conversation labels.
+
+### `POST /v1/draft-reply`
+- **Scope:** `drafts:write` **and** mandatory non-empty JWT `actor_id` (`401 {"error": "unauthorized"}` if omitted or blank).
+- **Headers:** all responses (`200` and errors) carry `Cache-Control: no-store`.
+- **Privacy & Trust Invariants:**
+  - Synchronous bounded call (`draft_reply_timeout_seconds <= 22s`, strictly below Core's `25s` read timeout).
+  - Never calls Messaging (never joins, reads, or posts in DMs), never creates `runs` rows, never persists or logs DM text, and never holds a DB transaction open across Core/LLM I/O.
+  - Verifies every claimed `led_groups` entry against local `groups` (rejecting any org mismatch with `409 {"error": "org_mismatch"}`, any unsynced group with `409 {"error": "group_not_synced"}`, and failing closed with `503 {"error": "draft_unavailable"}` whenever any claimed led group or same-org group has `needs_resync=True`, re-checked inside every knowledge-read session so stale/recalled knowledge cannot be served mid-F8 recovery).
+  - Loads local active knowledge for `led_groups` plus verified same-org sibling activity knowledge (`activity_id IS NOT NULL` only; sibling group-wide `activity_id IS NULL` items are never loaded).
+  - Strips `source_message_id` and `author_sub` everywhere; strips sibling author/group identifiers from both prompt context (`group_id=""`) and returned sources (`"Organizer note · <Activity>"`, `group_id: null`), and strips non-led sibling `conflict_details`.
+- **Body (`DraftReplyInput`, `extra="forbid"`):**
+```json
+{
+  "message_text": "Can we submit in Java for Code Sprint?",
+  "recent_messages": [
+    {"sender_role": "student", "text": "Hi! Quick question about Code Sprint"}
+  ],
+  "led_groups": [
+    {
+      "group_id": "550e8400-e29b-41d4-a716-446655440000",
+      "org_id": "org-12",
+      "name": "Code Sprint 2026",
+      "activity_ids": [101]
+    }
+  ],
+  "activity_id": 101
+}
+```
+  - Bounds: `message_text` `1..2000` trimmed chars, `recent_messages` `0..10` turns (`1..1000` trimmed chars each), `led_groups` `1..50` unique `group_id`s (`activity_ids` `0..20` positive ints each), optional `activity_id >= 1` (resolved strictly via Core public view — no draft oracle).
+- **Response `200 OK` (`DraftReplyOut`):**
+```json
+{
+  "outcome": "answer",
+  "draft_text": "Yes — Java submissions are fine for Code Sprint 2026.",
+  "note": null,
+  "source_label": "Chandra · 13 Dec · Code Sprint 2026",
+  "sources": [
+    {
+      "kind": "knowledge",
+      "label": "Chandra · 13 Dec · Code Sprint 2026",
+      "activity_id": 101,
+      "group_id": "550e8400-e29b-41d4-a716-446655440000"
+    }
+  ],
+  "topic": "submission language",
+  "activity_id": 101,
+  "can_save_to_knowledge": false
+}
+```
+  - `outcome`: `"answer" | "undecided" | "confirming" | "public-only" | "ambiguous" | "unanswered" | "decline"`.
+  - `can_save_to_knowledge`: `true` when `outcome` is `"unanswered"`, `"ambiguous"`, or `"undecided"`; `false` otherwise.
+- **Errors:** `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}`, `409 {"error": "org_mismatch" | "group_not_synced"}`, `422`, `429 {"error": "rate_limited"}`, `503 {"error": "assistant_busy" | "draft_unavailable"}` (`draft_unavailable` includes fail-closed rejection while any participating or same-org group has `needs_resync=True`).
+
+### `POST /v1/activities/{activity_id}/recheck-conflicts`
+- **Scope:** `activities:recheck`.
+- **Body (`RecheckActivityInput`, `extra="forbid"`):**
+```json
+{
+  "org_id": "org-12",
+  "group_ids": ["550e8400-e29b-41d4-a716-446655440000"],
+  "reason": "session_updated",
+  "activity_version": "pub-a1b2c3d4e5f60718"
+}
+```
+- **Behavior:** Discovers the union of registered non-`off` groups in `org_id` matching `group_ids` plus any registered non-`off` group in `org_id` holding active `knowledge_items` or open `conflict` `escalations` for `activity_id`. Enqueues/coalesces one `kind="activity_recheck"` run per target group via partial unique index `uq_runs_pending_activity_recheck` (`not_before = now + recheck_coalesce_seconds`) and returns immediately without calling the LLM on Core's HTTP path. While a target group has `needs_resync=True`, `claim_next` holds the queued run pending and `run_activity_recheck` fails closed (`GroupResyncInProgressError`, deferred by the worker without burning attempts or mutating escalations) until F8 history/redaction catch-up clears `needs_resync=False`.
+- **Response `202 Accepted` (`RecheckActivityOut`):**
+```json
+{
+  "activity_id": 101,
+  "enqueued_group_ids": ["550e8400-e29b-41d4-a716-446655440000"]
+}
+```

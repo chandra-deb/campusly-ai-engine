@@ -49,11 +49,24 @@ class Settings(BaseSettings):
     # Queue & run budgets
     coalesce_complete_seconds: float = Field(default=0.8, ge=0)
     coalesce_seconds: float = Field(default=4.0, ge=0)
+    recheck_coalesce_seconds: float = Field(default=2.0, ge=0)
     lease_seconds: int = Field(default=60, ge=5)
     max_attempts: int = Field(default=5, ge=1)
     recent_messages: int = Field(default=30, ge=1, le=100)
     run_wall_clock_seconds: int = Field(default=45, ge=5)
     question_runs_per_hour: int = Field(default=120, ge=1)
+    resync_question_max_age_seconds: int = Field(default=900, ge=60)
+
+    # Synchronous DM Draft Reply limits & timeouts (strictly < Core's 25s read timeout)
+    draft_reply_timeout_seconds: int = Field(default=20, ge=5, le=22)
+    draft_reply_max_concurrency: int = Field(default=4, ge=1, le=32)
+    draft_reply_per_minute: int = Field(default=10, ge=1, le=120)
+
+    # Retention / housekeeping sweeps (strictly > Messaging's 7-day F8 event retention)
+    processed_events_retention_days: int = Field(default=14, ge=8)
+    terminal_runs_retention_days: int = Field(default=14, ge=8)
+    retention_sweep_interval_seconds: int = Field(default=3600, ge=60)
+    retention_batch_size: int = Field(default=500, ge=10, le=5000)
 
     # FastAPI server
     port: int = Field(default=8095, ge=1, le=65535)

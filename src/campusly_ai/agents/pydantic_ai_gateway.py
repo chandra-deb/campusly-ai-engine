@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from uuid import uuid4
 
 from pydantic import BaseModel
 from pydantic_ai import Agent, RunContext
@@ -15,14 +16,28 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
 from campusly_ai import __version__
-from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
-from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
+from campusly_ai.agents.context import (
+    ActivityRecheckContext,
+    DraftReplyContext,
+    LeaderStatementContext,
+    QuestionContext,
+)
+from campusly_ai.agents.decisions import (
+    ActivityRecheckDecision,
+    AnswerDecision,
+    DraftReplyDecision,
+    KnowledgeDecision,
+)
 from campusly_ai.agents.gateway import ActivityLookupFn, ModelError
 from campusly_ai.agents.prompts import (
+    ACTIVITY_RECHECK_SYSTEM_PROMPT,
     ANSWER_SYSTEM_PROMPT,
     DETECT_SYSTEM_PROMPT,
+    DRAFT_REPLY_SYSTEM_PROMPT,
     LEADER_SYSTEM_PROMPT,
+    render_activity_recheck_prompt,
     render_detect_prompt,
+    render_draft_reply_prompt,
     render_leader_prompt,
     render_question_prompt,
 )
@@ -133,6 +148,59 @@ class PydanticAIGateway:
             retries=2,
         )
 
+        self._draft_agent: Agent[_AnswerDeps, DraftReplyDecision] = Agent(
+            model=main_model,
+            deps_type=_AnswerDeps,
+            output_type=DraftReplyDecision,
+            instructions=DRAFT_REPLY_SYSTEM_PROMPT,
+            retries=1,
+        )
+
+        @self._draft_agent.tool
+        async def draft_lookup_activity(
+            ctx: RunContext[_AnswerDeps],
+            name: str,
+        ) -> list[dict[str, object]]:
+            """Look up published Campusly activities by name (plus allowed same-org knowledge)."""
+            results = await ctx.deps.lookup(name)
+            payload: list[dict[str, object]] = []
+            for res in results:
+                entry: dict[str, object] = {
+                    "activity": res.activity.model_dump(mode="json"),
+                }
+                if res.same_org_knowledge:
+                    entry["same_org_knowledge"] = [
+                        {
+                            "id": item.id,
+                            "activity_id": item.activity_id,
+                            "topic": item.topic,
+                            "statement": item.statement,
+                            "status": item.status,
+                            "author_name": item.author_name,
+                            "stated_at": item.stated_at.strftime("%d %b %Y"),
+                        }
+                        for item in res.same_org_knowledge
+                    ]
+                if res.open_conflicts:
+                    entry["open_conflicts"] = [
+                        {
+                            "id": conf.id,
+                            "topic": conf.topic,
+                            "activity_id": conf.activity_id,
+                            "knowledge_item_ids": conf.knowledge_item_ids,
+                        }
+                        for conf in res.open_conflicts
+                    ]
+                payload.append(entry)
+            return payload
+
+        self._recheck_agent: Agent[None, ActivityRecheckDecision] = Agent(
+            model=main_model,
+            output_type=ActivityRecheckDecision,
+            instructions=ACTIVITY_RECHECK_SYSTEM_PROMPT,
+            retries=2,
+        )
+
     def _model_settings(self, session_key: str) -> ModelSettings:
         headers: dict[str, str] = {"User-Agent": f"campusly-ai-engine/{__version__}"}
         if self._use_opencode_session:
@@ -192,3 +260,39 @@ class PydanticAIGateway:
             return result.output
         except Exception as exc:
             raise ModelError(f"leader model failure: {type(exc).__name__}") from exc
+
+    async def draft_reply(
+        self,
+        ctx: DraftReplyContext,
+        *,
+        lookup: ActivityLookupFn,
+    ) -> DraftReplyDecision:
+        prompt = render_draft_reply_prompt(ctx)
+        try:
+            async with asyncio.timeout(self._settings.draft_reply_timeout_seconds):
+                result = await self._draft_agent.run(
+                    prompt,
+                    deps=_AnswerDeps(lookup=lookup),
+                    # Per-request opaque session id isolates leaders on OpenCode Go.
+                    model_settings=self._model_settings(f"campusly-draft-{uuid4().hex[:12]}"),
+                    usage_limits=UsageLimits(request_limit=4),
+                )
+            return result.output
+        except Exception as exc:
+            raise ModelError(f"draft_reply model failure: {type(exc).__name__}") from exc
+
+    async def recheck_activity_conflicts(
+        self,
+        ctx: ActivityRecheckContext,
+    ) -> ActivityRecheckDecision:
+        prompt = render_activity_recheck_prompt(ctx)
+        try:
+            async with asyncio.timeout(self._settings.run_wall_clock_seconds):
+                result = await self._recheck_agent.run(
+                    prompt,
+                    model_settings=self._model_settings(f"campusly-recheck-{ctx.group_id}"),
+                    usage_limits=UsageLimits(request_limit=2),
+                )
+            return result.output
+        except Exception as exc:
+            raise ModelError(f"activity_recheck model failure: {type(exc).__name__}") from exc

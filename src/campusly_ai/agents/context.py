@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from campusly_ai.core.models import PublicActivity
@@ -82,3 +82,51 @@ class LeaderStatementContext:
     open_conflicts: list[EscalationView]
     recent: list[ChatMessage]
     org_knowledge: list[KnowledgeView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DraftTurn:
+    """One bounded untrusted turn from a leader's private DM context."""
+
+    sender_role: Literal["student", "leader"]
+    text: str
+
+
+@dataclass(frozen=True)
+class LedGroupSummary:
+    """Authoritative metadata for one assistant-enabled group managed by the drafting leader."""
+
+    group_id: str
+    org_id: str
+    name: str
+    activity_ids: list[int]
+
+
+@dataclass(frozen=True)
+class DraftReplyContext:
+    """Trusted context assembled for synchronous DM Draft Reply (never persisted)."""
+
+    leader_sub: str
+    allowed_org_ids: frozenset[str]
+    led_groups: list[LedGroupSummary]
+    message_text: str
+    recent_messages: list[DraftTurn]
+    covered: list[PublicActivity]
+    hint_activity: PublicActivity | None
+    led_knowledge: list[KnowledgeView]
+    org_knowledge: list[KnowledgeView]
+    open_conflicts: list[EscalationView]
+
+
+@dataclass(frozen=True)
+class ActivityRecheckContext:
+    """Trusted context for re-checking local conflicts after a Core activity update."""
+
+    org_id: str
+    group_id: str
+    activity: PublicActivity
+    activity_version: str | None
+    reason: str
+    covers_activity: bool
+    knowledge: list[KnowledgeView]
+    open_core_conflicts: list[EscalationView]
