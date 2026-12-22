@@ -22,7 +22,7 @@ from campusly_ai.messaging.models import ChatMessage
 from campusly_ai.settings import Settings
 from tests.fakes.core import FakeCore
 from tests.fakes.model import FakeGateway
-from tests.keys import KeyPair
+from tests.keys import KeyPair, generate_keypair
 
 T0 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
 
@@ -697,3 +697,204 @@ async def test_draft_reply_partial_unsynced_pending_in_answer_and_limiter_evicti
     assert "u-ephemeral" in limiter._hits  # noqa: SLF001
     assert limiter.allow("u-other", now=T0 + timedelta(seconds=65), limit=5) is True
     assert "u-ephemeral" not in limiter._hits  # noqa: SLF001
+
+
+async def test_draft_reply_fails_closed_when_participating_or_sibling_group_needs_resync(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Fail closed with 503 draft_unavailable whenever a led group or same-org sibling group
+    has needs_resync=True (including mid-request flip), without blocking unrelated orgs."""
+    from sqlalchemy import update
+
+    pair = generate_keypair("core-k1")
+    settings = Settings(
+        database_url="postgresql+asyncpg://x:x@localhost/x",
+        ai_jwt_private_key_path=tmp_path / "ai.pem",
+        core_jwt_public_keys_dir=tmp_path,
+        draft_reply_per_minute=20,
+    )
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    Group(
+                        id="grp-led",
+                        org_id="org-1",
+                        conversation_id=uuid4(),
+                        agent_sub="org-1-assistant",
+                        mode="auto",
+                        needs_resync=True,
+                        created_at=T0,
+                    ),
+                    Group(
+                        id="grp-sibling",
+                        org_id="org-1",
+                        conversation_id=uuid4(),
+                        agent_sub="org-1-assistant",
+                        mode="auto",
+                        needs_resync=False,
+                        created_at=T0,
+                    ),
+                    Group(
+                        id="grp-other-org",
+                        org_id="org-2",
+                        conversation_id=uuid4(),
+                        agent_sub="org-2-assistant",
+                        mode="auto",
+                        needs_resync=True,
+                        created_at=T0,
+                    ),
+                ]
+            )
+            await session.flush()
+            sib_msg = ChatMessage(
+                id=uuid4(),
+                seq=5,
+                sender="human:u-other-lead",
+                text="Soon-to-be-retracted statement.",
+                created_at=T0,
+            )
+            k_sib = await add_item(
+                session,
+                "grp-sibling",
+                org_id="org-1",
+                activity_id=101,
+                topic="rule",
+                statement="Soon-to-be-retracted statement.",
+                status="answer",
+                source=sib_msg,
+                stated_at=T0,
+            )
+            k_sib_id = k_sib.id
+
+    fake_core = FakeCore(now=T0)
+    fake_core.add_activity(
+        PublicActivity(id=101, org_id="org-1", title="Code Sprint", status="PUBLISHED")
+    )
+    gateway = FakeGateway(
+        drafts=[
+            DraftReplyDecision(
+                outcome=DraftOutcome.ANSWER,
+                topic="rule",
+                activity_id=101,
+                draft_text="Grounded answer.",
+                sources=[SourceRef(kind="knowledge", ref=k_sib_id)],
+            ),
+            DraftReplyDecision(
+                outcome=DraftOutcome.ANSWER,
+                topic="rule",
+                activity_id=101,
+                draft_text="Grounded answer after resync.",
+                sources=[SourceRef(kind="knowledge", ref=k_sib_id)],
+            ),
+        ]
+    )
+    client, _ = _make_client(settings, session_factory, pair, fake_core, gateway)
+    tok = _mint_core_jwt(pair, actor_id="u-lead")
+    req_body = {
+        "message_text": "What is the rule?",
+        "led_groups": [
+            {"group_id": "grp-led", "org_id": "org-1", "name": "Led Room", "activity_ids": [101]}
+        ],
+    }
+
+    async with client:
+        # 1. Claimed led group has needs_resync=True -> 503 draft_unavailable, zero LLM calls!
+        r1 = await client.post(
+            "/v1/draft-reply",
+            json=req_body,
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r1.status_code == 503
+        assert r1.json() == {"error": "draft_unavailable"}
+        assert r1.headers.get("cache-control") == "no-store"
+        assert len(gateway.received_drafts) == 0
+
+        # 2. Led group caught up, but same-org sibling group still has needs_resync=True -> 503!
+        async with session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(Group).where(Group.id == "grp-led").values(needs_resync=False)
+                )
+                await session.execute(
+                    update(Group).where(Group.id == "grp-sibling").values(needs_resync=True)
+                )
+        r2 = await client.post(
+            "/v1/draft-reply",
+            json=req_body,
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r2.status_code == 503
+        assert r2.json() == {"error": "draft_unavailable"}
+        assert r2.headers.get("cache-control") == "no-store"
+        assert len(gateway.received_drafts) == 0
+
+        # 3. Same-org groups caught up while unrelated org-2 still has needs_resync=True -> 200 OK!
+        async with session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(Group).where(Group.id == "grp-sibling").values(needs_resync=False)
+                )
+        r3 = await client.post(
+            "/v1/draft-reply",
+            json=req_body,
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["outcome"] == "answer"
+        assert len(gateway.received_drafts) == 1
+
+    # 4. Mid-request TOCTOU: needs_resync flips to True during Core public_activity fetch -> 503!
+    class _FlippingCoreClient(CoreClient):
+        async def public_activity(self, activity_id: int) -> PublicActivity | None:
+            async with session_factory() as session:
+                async with session.begin():
+                    await session.execute(
+                        update(Group).where(Group.id == "grp-led").values(needs_resync=True)
+                    )
+            return await super().public_activity(activity_id)
+
+    flipping_core = _FlippingCoreClient(
+        httpx.AsyncClient(transport=fake_core.transport),
+        "http://core.test",
+        lambda scopes: " ".join(scopes),
+    )
+    app_toctou = create_app(
+        settings,
+        session_factory=session_factory,
+        core_keys={pair.kid: pair.public_key},
+        clock=lambda: T0,
+        core_client=flipping_core,
+        model_gateway=gateway,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_toctou), base_url="http://ai.test"
+    ) as toctou_client:
+        r4 = await toctou_client.post(
+            "/v1/draft-reply",
+            json=req_body,
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r4.status_code == 503
+        assert r4.json() == {"error": "draft_unavailable"}
+        assert r4.headers.get("cache-control") == "no-store"
+        assert len(gateway.received_drafts) == 1  # Zero extra LLM call!
+
+    # 5. Once needs_resync clears back to False, draft succeeds cleanly again!
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Group).where(Group.id == "grp-led").values(needs_resync=False)
+            )
+    client_after, _ = _make_client(settings, session_factory, pair, fake_core, gateway)
+    async with client_after:
+        r5 = await client_after.post(
+            "/v1/draft-reply",
+            json=req_body,
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r5.status_code == 200
+        assert r5.json()["outcome"] == "answer"
+        assert len(gateway.received_drafts) == 2

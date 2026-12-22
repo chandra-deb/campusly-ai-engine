@@ -11,10 +11,18 @@ from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from campusly_ai.db.models import Run
+from campusly_ai.db.models import Group, Run
 from campusly_ai.messaging.models import ChatMessage
 
 RunKind = Literal["question", "leader_statement", "activity_recheck"]
+
+
+class GroupResyncInProgressError(Exception):
+    """Raised when a run cannot execute safely while its group is undergoing F8 history resync."""
+
+    def __init__(self, group_id: str) -> None:
+        super().__init__(f"group {group_id} is resyncing")
+        self.group_id = group_id
 
 
 @dataclass(frozen=True)
@@ -253,6 +261,9 @@ async def claim_next(
                 )
                 .scalar_subquery()
             )
+            resyncing_groups = (
+                select(Group.id).where(Group.needs_resync.is_(True)).scalar_subquery()
+            )
             eligible = or_(
                 and_(Run.status == "pending", Run.not_before <= now),
                 and_(
@@ -263,7 +274,11 @@ async def claim_next(
             )
             stmt = (
                 select(Run)
-                .where(eligible, Run.group_id.not_in(busy_groups))
+                .where(
+                    eligible,
+                    Run.group_id.not_in(busy_groups),
+                    Run.group_id.not_in(resyncing_groups),
+                )
                 .order_by(Run.not_before.asc(), Run.id.asc())
                 .limit(1)
                 .with_for_update(skip_locked=True)
@@ -374,6 +389,61 @@ async def fail(
             not_before=next_not_before,
             lease_token=None,
             leased_until=None,
+            last_error=error_note,
+            updated_at=now,
+        )
+        .returning(Run.id)
+    )
+    updated_id = (await session.execute(stmt)).scalar_one_or_none()
+    return updated_id is not None
+
+
+async def defer_for_resync(
+    session: AsyncSession,
+    lease: Lease,
+    *,
+    now: datetime,
+    delay_seconds: int = 5,
+) -> bool:
+    """Release a leased run back to pending without burning retry attempts while resync runs.
+
+    For `activity_recheck`, if a newer `pending` recheck already exists for the same
+    `(group_id, activity_id)`, coalesce this older run cleanly into `done` instead of
+    violating `uq_runs_pending_activity_recheck`.
+    """
+    next_status = "pending"
+    next_not_before = now + timedelta(seconds=delay_seconds)
+    error_note = "resync_in_progress"
+
+    if lease.kind == "activity_recheck" and lease.activity_id is not None:
+        newer_pending = (
+            await session.execute(
+                select(Run.id)
+                .where(
+                    Run.group_id == lease.group_id,
+                    Run.kind == "activity_recheck",
+                    Run.activity_id == lease.activity_id,
+                    Run.status == "pending",
+                    Run.id != lease.run_id,
+                )
+                .limit(1)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if newer_pending is not None:
+            next_status = "done"
+            next_not_before = now
+            error_note = "resync_in_progress:coalesced"
+
+    stmt = (
+        update(Run)
+        .where(Run.id == lease.run_id, Run.lease_token == lease.token)
+        .values(
+            status=next_status,
+            not_before=next_not_before,
+            lease_token=None,
+            leased_until=None,
+            attempts=max(0, lease.attempts - 1),
             last_error=error_note,
             updated_at=now,
         )

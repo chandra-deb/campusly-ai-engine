@@ -21,7 +21,13 @@ from campusly_ai.core.client import CoreClient, CoreUnavailable
 from campusly_ai.core.credentials import AgentTokenCache, dev_minter_provider
 from campusly_ai.db.session import make_engine, make_session_factory
 from campusly_ai.deps import Deps
-from campusly_ai.execution.queue import claim_next, complete, fail
+from campusly_ai.execution.queue import (
+    GroupResyncInProgressError,
+    claim_next,
+    complete,
+    defer_for_resync,
+    fail,
+)
 from campusly_ai.execution.retention import sweep_retention
 from campusly_ai.intake.f8_consumer import F8Consumer
 from campusly_ai.intake.poller import poll_all
@@ -87,6 +93,7 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
         return False
 
     category: str | None = None
+    deferred_resync = False
     try:
         async with asyncio.timeout(deps.settings.run_wall_clock_seconds):
             if lease.kind == "question":
@@ -95,6 +102,8 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
                 await run_activity_recheck(lease, deps, now=now)
             else:
                 await run_leader_statement(lease, deps, now=now)
+    except GroupResyncInProgressError:
+        deferred_resync = True
     except CoreUnavailable:
         category = "core_unavailable"
     except MessagingRetryable:
@@ -108,7 +117,10 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
 
     async with deps.session_factory() as session:
         async with session.begin():
-            if category is None:
+            if deferred_resync:
+                logger.info("run_deferred_resync kind=%s group_id=%s", lease.kind, lease.group_id)
+                await defer_for_resync(session, lease, now=now)
+            elif category is None:
                 await complete(session, lease, now=now)
                 METRICS.inc("campusly_ai_runs_completed_total")
             else:

@@ -32,7 +32,7 @@ from campusly_ai.worker import tick
 from tests.fakes.core import FakeCore
 from tests.fakes.messaging import FakeMessaging
 from tests.fakes.model import FakeGateway
-from tests.keys import KeyPair
+from tests.keys import KeyPair, generate_keypair
 
 T0 = datetime(2026, 12, 22, 13, 0, 0, tzinfo=UTC)
 
@@ -571,3 +571,329 @@ async def test_recheck_fail_coalesces_with_newer_pending_run_without_integrity_e
     assert run_a.last_error == "core_unavailable:coalesced"
     assert run_b.status == "pending"
     assert run_b.payload["activity_version"] == "v2"
+
+
+async def test_activity_recheck_fails_closed_and_defers_while_group_needs_resync(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Activity recheck must fail closed when group.needs_resync=True:
+    1. claim_next/tick skips resyncing groups (0 attempts burned) while other groups proceed.
+    2. Direct run_activity_recheck raises GroupResyncInProgressError with zero LLM/Core calls.
+    3. Mid-run TOCTOU flip to needs_resync=True aborts before committing escalations and defers
+       cleanly via worker without burning attempts (or coalesces if a newer pending run exists).
+    4. Clearing needs_resync=False allows the deferred run to execute and record the conflict.
+    """
+    import pytest
+    from sqlalchemy import update
+
+    from campusly_ai.agents.activity_recheck import run_activity_recheck
+    from campusly_ai.execution.queue import (
+        GroupResyncInProgressError,
+        Lease,
+        claim_next,
+        defer_for_resync,
+        enqueue_activity_recheck,
+    )
+    from campusly_ai.worker import _execute_one
+
+    pair = generate_keypair("core-k1")
+    settings = Settings(
+        database_url="postgresql+asyncpg://x:x@localhost/x",
+        ai_jwt_private_key_path=tmp_path / "ai.pem",
+        core_jwt_public_keys_dir=tmp_path,
+        recheck_coalesce_seconds=0.0,
+    )
+    conv_resync = uuid4()
+    conv_healthy = uuid4()
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    Group(
+                        id="grp-resync",
+                        org_id="org-cess",
+                        conversation_id=conv_resync,
+                        agent_sub="org-cess-assistant",
+                        mode="auto",
+                        needs_resync=True,
+                        created_at=T0,
+                    ),
+                    Group(
+                        id="grp-healthy",
+                        org_id="org-cess",
+                        conversation_id=conv_healthy,
+                        agent_sub="org-cess-assistant",
+                        mode="auto",
+                        needs_resync=False,
+                        created_at=T0,
+                    ),
+                ]
+            )
+            await session.flush()
+            msg_resync = ChatMessage(
+                id=uuid4(),
+                seq=4,
+                sender="human:u-chandra",
+                text="Meet in Room B201.",
+                created_at=T0,
+            )
+            msg_healthy = ChatMessage(
+                id=uuid4(),
+                seq=4,
+                sender="human:u-chandra",
+                text="Meet in Room B201.",
+                created_at=T0,
+            )
+            k_resync = await add_item(
+                session,
+                "grp-resync",
+                org_id="org-cess",
+                activity_id=101,
+                topic="venue",
+                statement="Meet in Room B201.",
+                status="answer",
+                source=msg_resync,
+                stated_at=T0,
+            )
+            k_healthy = await add_item(
+                session,
+                "grp-healthy",
+                org_id="org-cess",
+                activity_id=101,
+                topic="venue",
+                statement="Meet in Room B201.",
+                status="answer",
+                source=msg_healthy,
+                stated_at=T0,
+            )
+            k_resync_id = k_resync.id
+            k_healthy_id = k_healthy.id
+
+    fake_core = FakeCore(now=T0)
+    fake_core.add_activity(
+        PublicActivity(
+            id=101,
+            org_id="org-cess",
+            title="Code Sprint",
+            status="PUBLISHED",
+            sessions=[ActivitySession(starts_at=T0 + timedelta(days=1), venue="Auditorium A101")],
+        )
+    )
+    fake_core.add_group(
+        GroupContext(
+            group_id="grp-resync",
+            org_id="org-cess",
+            conversation_id=conv_resync,
+            leaders=[Leader(sub="u-chandra", name="Chandra")],
+            activity_ids=[101],
+        )
+    )
+    fake_core.add_group(
+        GroupContext(
+            group_id="grp-healthy",
+            org_id="org-cess",
+            conversation_id=conv_healthy,
+            leaders=[Leader(sub="u-chandra", name="Chandra")],
+            activity_ids=[101],
+        )
+    )
+    fake_msg = FakeMessaging(now=T0)
+    fake_msg.add_group(conv_resync, {"human:u-chandra", "agent:org-cess-assistant"})
+    fake_msg.add_group(conv_healthy, {"human:u-chandra", "agent:org-cess-assistant"})
+
+    gateway = FakeGateway(
+        rechecks=[
+            ActivityRecheckDecision(
+                new_conflicts=[
+                    ActivityRecheckConflict(
+                        topic="venue",
+                        item_ids=[k_healthy_id],
+                        core_field="venue",
+                        core_value="Auditorium A101",
+                        description="Venue changed to Auditorium A101.",
+                    )
+                ]
+            ),
+            ActivityRecheckDecision(
+                new_conflicts=[
+                    ActivityRecheckConflict(
+                        topic="venue",
+                        item_ids=[k_resync_id],
+                        core_field="venue",
+                        core_value="Auditorium A101",
+                        description="Venue changed to Auditorium A101.",
+                    )
+                ]
+            ),
+            ActivityRecheckDecision(
+                new_conflicts=[
+                    ActivityRecheckConflict(
+                        topic="venue",
+                        item_ids=[k_resync_id],
+                        core_field="venue",
+                        core_value="Auditorium A101",
+                        description="Venue changed to Auditorium A101.",
+                    )
+                ]
+            ),
+        ]
+    )
+    deps = _make_deps(settings, session_factory, fake_core, fake_msg, gateway)
+    app = create_app(
+        settings,
+        session_factory=session_factory,
+        core_keys={pair.kid: pair.public_key},
+        clock=lambda: T0,
+    )
+    tok = _mint_core_jwt(pair)
+
+    # 1. Enqueue both groups; tick executes ONLY grp-healthy while grp-resync stays pending.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://ai.test"
+    ) as client:
+        r = await client.post(
+            "/v1/activities/101/recheck-conflicts",
+            json={
+                "org_id": "org-cess",
+                "group_ids": ["grp-resync", "grp-healthy"],
+                "reason": "session_updated",
+                "activity_version": "v1",
+            },
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r.status_code == 202
+        assert sorted(r.json()["enqueued_group_ids"]) == ["grp-healthy", "grp-resync"]
+
+    executed = await tick(deps, now=T0)
+    assert executed == 1
+
+    async with session_factory() as session:
+        resync_run = (
+            await session.execute(select(Run).where(Run.group_id == "grp-resync"))
+        ).scalar_one()
+        healthy_run = (
+            await session.execute(select(Run).where(Run.group_id == "grp-healthy"))
+        ).scalar_one()
+        resync_escs = list(
+            (await session.execute(select(Escalation).where(Escalation.group_id == "grp-resync")))
+            .scalars()
+            .all()
+        )
+    assert healthy_run.status == "done"
+    assert resync_run.status == "pending"
+    assert resync_run.attempts == 0
+    assert resync_escs == []
+    assert len(gateway.received_rechecks) == 1
+
+    # 2. Direct call to run_activity_recheck while needs_resync=True fails closed (zero LLM calls).
+    direct_lease = Lease(
+        run_id=resync_run.id,
+        token=uuid4(),
+        group_id="grp-resync",
+        kind="activity_recheck",
+        messages=[],
+        maybe=False,
+        attempts=1,
+        activity_id=101,
+        payload=dict(resync_run.payload),
+    )
+    with pytest.raises(GroupResyncInProgressError):
+        await run_activity_recheck(direct_lease, deps, now=T0)
+    assert len(gateway.received_rechecks) == 1
+
+    # 3. Mid-run TOCTOU: clear needs_resync so worker claims the run, then flip needs_resync=True
+    #    during the gateway call -> commit transaction fails closed without opening a conflict!
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Group).where(Group.id == "grp-resync").values(needs_resync=False)
+            )
+
+    orig_recheck = gateway.recheck_activity_conflicts
+
+    async def _flip_mid_llm(ctx: object) -> ActivityRecheckDecision:
+        async with session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(Group).where(Group.id == "grp-resync").values(needs_resync=True)
+                )
+        return await orig_recheck(ctx)  # type: ignore[arg-type]
+
+    gateway.recheck_activity_conflicts = _flip_mid_llm  # type: ignore[method-assign]
+    did_run = await _execute_one(deps, now=T0 + timedelta(seconds=1))
+    assert did_run is True
+    gateway.recheck_activity_conflicts = orig_recheck  # type: ignore[method-assign]
+
+    async with session_factory() as session:
+        resync_run = (
+            await session.execute(select(Run).where(Run.group_id == "grp-resync"))
+        ).scalar_one()
+        resync_escs = list(
+            (await session.execute(select(Escalation).where(Escalation.group_id == "grp-resync")))
+            .scalars()
+            .all()
+        )
+    assert resync_run.status == "pending"
+    assert resync_run.attempts == 0
+    assert resync_run.last_error == "resync_in_progress"
+    assert resync_escs == []
+    assert len(fake_core.notifications) == 1  # Only grp-healthy notified!
+
+    # 4. Once needs_resync clears back to False and backoff passes, deferred recheck succeeds!
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Group).where(Group.id == "grp-resync").values(needs_resync=False)
+            )
+    executed_after = await tick(deps, now=T0 + timedelta(seconds=10))
+    assert executed_after == 1
+
+    async with session_factory() as session:
+        resync_run = (
+            await session.execute(select(Run).where(Run.group_id == "grp-resync"))
+        ).scalar_one()
+        resync_escs = list(
+            (await session.execute(select(Escalation).where(Escalation.group_id == "grp-resync")))
+            .scalars()
+            .all()
+        )
+    assert resync_run.status == "done"
+    assert len(resync_escs) == 1
+    assert len(fake_core.notifications) == 2
+
+    # 5. defer_for_resync coalesces cleanly if a newer pending activity_recheck exists!
+    async with session_factory() as session:
+        async with session.begin():
+            run_old = await enqueue_activity_recheck(
+                session,
+                "grp-resync",
+                101,
+                reason="session_updated",
+                activity_version="v2",
+                now=T0 + timedelta(seconds=20),
+                coalesce_seconds=0.0,
+            )
+    lease_old = await claim_next(session_factory, now=T0 + timedelta(seconds=20), lease_seconds=60)
+    assert lease_old is not None and lease_old.run_id == run_old
+    async with session_factory() as session:
+        async with session.begin():
+            run_new = await enqueue_activity_recheck(
+                session,
+                "grp-resync",
+                101,
+                reason="session_updated",
+                activity_version="v3",
+                now=T0 + timedelta(seconds=21),
+                coalesce_seconds=0.0,
+            )
+            ok = await defer_for_resync(session, lease_old, now=T0 + timedelta(seconds=22))
+    assert ok is True
+    assert run_new != run_old
+    async with session_factory() as session:
+        old_row = (await session.execute(select(Run).where(Run.id == run_old))).scalar_one()
+        new_row = (await session.execute(select(Run).where(Run.id == run_new))).scalar_one()
+    assert old_row.status == "done"
+    assert old_row.last_error == "resync_in_progress:coalesced"
+    assert new_row.status == "pending"

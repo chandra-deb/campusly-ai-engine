@@ -22,7 +22,7 @@ from campusly_ai.agents.decisions import (
 from campusly_ai.core.models import PublicActivity
 from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
-from campusly_ai.execution.queue import Lease
+from campusly_ai.execution.queue import GroupResyncInProgressError, Lease
 from campusly_ai.knowledge.store import (
     active_items,
     active_org_activity_items,
@@ -135,6 +135,8 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
         ).scalar_one_or_none()
     if group is None or group.mode == "off":
         return
+    if group.needs_resync:
+        raise GroupResyncInProgressError(group.id)
 
     group_ctx = await deps.core.group_context(group.id)
     if group_ctx is None:

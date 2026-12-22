@@ -21,7 +21,7 @@ from campusly_ai.agents.copy import UNKNOWN_NAME
 from campusly_ai.agents.decisions import ActivityRecheckConflict, ActivityRecheckDecision
 from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
-from campusly_ai.execution.queue import Lease
+from campusly_ai.execution.queue import GroupResyncInProgressError, Lease
 from campusly_ai.knowledge.store import is_core_conflict
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,8 @@ async def run_activity_recheck(lease: Lease, deps: Deps, *, now: datetime) -> No
         ).scalar_one_or_none()
     if group is None or group.mode == "off":
         return
+    if group.needs_resync:
+        raise GroupResyncInProgressError(group.id)
 
     # Fetch live Core activity & group context outside any DB transaction.
     activity = await deps.core.public_activity(activity_id)
@@ -120,6 +122,14 @@ async def run_activity_recheck(lease: Lease, deps: Deps, *, now: datetime) -> No
 
     # Load local active knowledge relevant to this activity + open leader_vs_core conflicts.
     async with deps.session_factory() as session:
+        current_needs_resync = (
+            await session.execute(select(Group.needs_resync).where(Group.id == group.id))
+        ).scalar_one_or_none()
+        if current_needs_resync is None:
+            return
+        if current_needs_resync:
+            raise GroupResyncInProgressError(group.id)
+
         if covers_activity:
             k_filter = or_(
                 KnowledgeItem.activity_id == activity_id,
@@ -234,6 +244,8 @@ async def run_activity_recheck(lease: Lease, deps: Deps, *, now: datetime) -> No
             ).scalar_one_or_none()
             if locked_group is None or locked_group.mode == "off":
                 return
+            if locked_group.needs_resync:
+                raise GroupResyncInProgressError(locked_group.id)
             paused_until = locked_group.paused_until
 
             candidate_item_ids = sorted(
