@@ -1,4 +1,4 @@
-=== Cross-Repo Conformance at Campusly-Core e906cf6 + campusly-ai-engine a7f4814 ===
+=== Cross-Repo Conformance at Campusly-Core 29a80025 + campusly-ai-engine 8f1611a ===
 INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 INFO  [alembic.runtime.migration] Will assume transactional DDL.
 INFO  [alembic.runtime.migration] Running upgrade  -> c5e03ff420fe, make activity dates optional and move location to sessions
@@ -22,4 +22,11 @@ INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> 7c1f2d9e4a6b, 
 INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> c8a3f1e29b40, Add messaging groups, revocable invites, and leased invite redemptions tables.
 INFO  [alembic.runtime.migration] Running upgrade c8a3f1e29b40, 7c1f2d9e4a6b -> b149c3c131e5, Merge messaging and acting president migrations
 INFO  [alembic.runtime.migration] Running upgrade b149c3c131e5 -> d4f8a1c3e209, Add AI assistant org/activity bindings and leader notification idempotency table.
-CROSS_REPO_CONTRACT_CONFORMANCE=PASS (all 6 /ai-tools/v1/* + bidirectional Ed25519 JWTs)
+PASS [1/7] Core -> AI verify_core_token (EdDSA, kid, iss, aud, scopes, actor_id)
+PASS [2/7] GET /ai-tools/v1/groups/{id} -> strict GroupContext (draft excluded)
+PASS [3/7] POST /ai-tools/v1/agents/{sub}/credential -> AgentTokenCache + messaging+jwt verified
+PASS [4/7] GET /ai-tools/v1/activities/{id}/public -> extra='forbid' (individual/team/walk_in + 404 draft)
+PASS [5/7] GET /ai-tools/v1/activities/search -> published only, strict ActivityRef
+PASS [6/7] POST /ai-tools/v1/users/names -> active display names only
+PASS [7/7] POST /ai-tools/v1/groups/{id}/notify-leaders -> 204 idempotent
+CROSS_REPO_CONTRACT_CONFORMANCE=PASS (7/7 checks over live loopback TCP)

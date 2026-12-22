@@ -1,6 +1,6 @@
 # Core AI-Tools HTTP Contract (`AI -> Core`)
 
-**Status:** Frozen and implemented in `Campusly-Core` (`m3/core-ai-integration`, `e906cf6`; zero schema churn in `campusly-ai-engine`).
+**Status:** Frozen and implemented in `Campusly-Core` (`m3/core-ai-integration`, `29a80025`; zero schema churn in `campusly-ai-engine`).
 **Mount path:** Mounted at root `/ai-tools/v1/*` on `CAMS` FastAPI (not under `/api`, so public `/api/*` reverse proxies never expose internal AI-tools routes and `CAMPUSLY_AI_CORE_BASE_URL=http://core:8000` works verbatim).
 **Audience:** `campusly-core-ai-tools-v1`
 **Authentication:** Ed25519 JWT (`alg: EdDSA`, `kid`, `iss: campusly-ai`, `exp - iat <= 300s`, `±5s` skew, exact space-separated `scope` claim).
