@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from campusly_ai.core.client import CoreUnavailable
@@ -17,7 +17,7 @@ from campusly_ai.intake.handler import (
     handle_redaction,
     ingest_messages,
 )
-from campusly_ai.intake.poller import poll_group
+from campusly_ai.intake.poller import poll_group_detailed
 from campusly_ai.messaging.client import (
     MessagingClient,
     MessagingCursorExpired,
@@ -36,6 +36,7 @@ from campusly_ai.messaging.models import (
     LeasedDelivery,
     Subscription,
 )
+from campusly_ai.metrics import METRICS
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,56 @@ class F8Consumer:
         self._subscription_ids[agent_sub] = sub.id
         return sub
 
+    async def _set_needs_resync(self, deps: Deps, group_ids: list[str], *, value: bool) -> None:
+        if not group_ids:
+            return
+        async with deps.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(Group).where(Group.id.in_(group_ids)).values(needs_resync=value)
+                )
+
+    async def _drain_needs_resync(
+        self, agent_sub: str, deps: Deps, *, now: datetime
+    ) -> tuple[int, bool]:
+        """Finish pending post-410 history catch-up; returns `(processed, all_caught_up)`."""
+        async with deps.session_factory() as session:
+            pending_gids = list(
+                (
+                    await session.execute(
+                        select(Group.id).where(
+                            Group.agent_sub == agent_sub,
+                            Group.needs_resync.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if not pending_gids:
+            return 0, True
+
+        total = 0
+        all_caught_up = True
+        max_age = deps.settings.resync_question_max_age_seconds
+        for gid in pending_gids:
+            outcome = await poll_group_detailed(
+                gid,
+                deps,
+                now=now,
+                strict=False,
+                max_question_age_seconds=max_age,
+                reconcile_deleted=True,
+                scan_redactions=True,
+            )
+            total += outcome.processed
+            if outcome.caught_up:
+                if not outcome.removed:
+                    await self._set_needs_resync(deps, [gid], value=False)
+            else:
+                all_caught_up = False
+        return total, all_caught_up
+
     async def _resync_and_reset(
         self,
         agent_sub: str,
@@ -69,8 +120,18 @@ class F8Consumer:
         *,
         now: datetime,
     ) -> int:
-        """Fail-closed 410 cursor_expired recovery: inspect -> resync history -> explicit reset."""
+        """Fail-closed 410 cursor_expired recovery with zero tail gap:
+
+        1. Inspect subscription and persist `needs_resync=True` for all groups of `agent_sub`.
+        2. Strict pre-reset history resync (including ghost-group pruning and missed pre-outage
+           redaction scan). If Core or Messaging transiently fails here, ABORT BEFORE calling
+           `reset_subscription` so Messaging keeps returning 410 until resync succeeds.
+        3. Explicitly `POST /v1/subscriptions/{sub_id}/reset` with `start_mode="head"`.
+        4. Run a post-reset catch-up pass to close any `(poll_1, reset(head)]` race window;
+           clear `needs_resync=False` ONLY for groups that caught up cleanly.
+        """
         logger.warning("cursor_expired agent_sub=%s", agent_sub)
+        METRICS.inc("campusly_ai_f8_cursor_expired_total")
         _ = await client.get_subscription(sub_id)
         async with deps.session_factory() as session:
             group_ids = list(
@@ -78,10 +139,47 @@ class F8Consumer:
                 .scalars()
                 .all()
             )
+
+        await self._set_needs_resync(deps, group_ids, value=True)
+
+        max_age = deps.settings.resync_question_max_age_seconds
         resynced = 0
-        for gid in group_ids:
-            resynced += await poll_group(gid, deps, now=now)
-        await client.reset_subscription(sub_id, start_mode=deps.settings.f8_start_mode)
+        surviving_gids: list[str] = []
+        try:
+            for gid in group_ids:
+                outcome = await poll_group_detailed(
+                    gid,
+                    deps,
+                    now=now,
+                    strict=True,
+                    max_question_age_seconds=max_age,
+                    reconcile_deleted=True,
+                    scan_redactions=True,
+                )
+                resynced += outcome.processed
+                if not outcome.removed:
+                    surviving_gids.append(gid)
+        except (CoreUnavailable, MessagingRetryable):
+            logger.warning("cursor_expired_resync_deferred agent_sub=%s", agent_sub)
+            return resynced
+
+        await client.reset_subscription(sub_id, start_mode="head")
+
+        # Post-reset catch-up closes BOTH the (poll_1, reset(head)] message AND redaction windows.
+        for gid in surviving_gids:
+            catchup = await poll_group_detailed(
+                gid,
+                deps,
+                now=now,
+                strict=False,
+                max_question_age_seconds=max_age,
+                reconcile_deleted=True,
+                scan_redactions=True,
+            )
+            resynced += catchup.processed
+            if catchup.caught_up and not catchup.removed:
+                await self._set_needs_resync(deps, [gid], value=False)
+
         return resynced
 
     async def _record_event_once(
@@ -187,6 +285,10 @@ class F8Consumer:
             )
             return True
 
+        if group.needs_resync:
+            # Never advance cursor_seq past an unfinished history resync gap!
+            return False
+
         if etype == EVENT_MESSAGE_CREATED:
             if delivery.message is not None:
                 if delivery.message.is_redacted:
@@ -242,11 +344,14 @@ class F8Consumer:
             try:
                 sub = await self.ensure_subscription(agent_sub, deps)
                 sub_id = sub.id
-            except MessagingRetryable:
-                logger.warning("messaging_unavailable agent_sub=%s", agent_sub)
+            except (CoreUnavailable, MessagingRetryable):
+                logger.warning("messaging_or_core_unavailable agent_sub=%s", agent_sub)
                 return 0
 
-        total_handled = 0
+        total_handled, all_caught_up = await self._drain_needs_resync(agent_sub, deps, now=now)
+        if not all_caught_up:
+            # Hold leasing new F8 events until pending post-410 history catch-up completes.
+            return total_handled
         for _ in range(20):
             try:
                 leased = await client.lease(
@@ -262,23 +367,29 @@ class F8Consumer:
                 # Subscription was deleted externally; clear cache to recreate on next tick.
                 self._subscription_ids.pop(agent_sub, None)
                 return total_handled
-            except MessagingRetryable:
+            except (CoreUnavailable, MessagingRetryable):
                 # Never auto-retry an uncertain lease call.
-                logger.warning("messaging_unavailable agent_sub=%s", agent_sub)
+                logger.warning("messaging_or_core_unavailable agent_sub=%s", agent_sub)
                 return total_handled
 
             if not leased.deliveries:
                 return total_handled
 
             ack_items: list[AckItem] = []
+            failed_conversations: set[UUID] = set()
             for delivery in leased.deliveries:
-                ok = await self._process_delivery(agent_sub, sub_id, delivery, deps, now=now)
+                if delivery.conversation_id in failed_conversations:
+                    # Preserve per-conversation cursor_seq contiguity when an earlier event nacked.
+                    ok = False
+                else:
+                    ok = await self._process_delivery(agent_sub, sub_id, delivery, deps, now=now)
                 if ok:
                     ack_items.append(
                         AckItem(event_id=delivery.event_id, lease_token=delivery.lease_token)
                     )
                     total_handled += 1
                 else:
+                    failed_conversations.add(delivery.conversation_id)
                     try:
                         await client.nack(
                             sub_id,
@@ -296,7 +407,7 @@ class F8Consumer:
 
             try:
                 await client.ack(sub_id, ack_items)
-            except (MessagingRetryable, MessagingUnavailable):
+            except (CoreUnavailable, MessagingRetryable, MessagingUnavailable):
                 logger.warning("messaging_unavailable agent_sub=%s", agent_sub)
                 return total_handled
 

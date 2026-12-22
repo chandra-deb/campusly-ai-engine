@@ -1,0 +1,130 @@
+# Production-hardened Docker Compose topology for campusly-ai-engine.
+#
+# Notes:
+# - Uses Core's POST /ai-tools/v1/agents/{sub}/credential exclusively
+#   (CAMPUSLY_AI_DEV_MESSAGING_SIGNING_KEY_PATH is intentionally unset).
+# - Runs API and Worker as separate non-root containers sharing the dedicated AI Postgres DB.
+# - API binds loopback only by default; place behind internal service network / reverse proxy.
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-campusly_ai}
+    volumes:
+      - campusly_ai_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-campusly_ai}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CAMPUSLY_AI_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-campusly_ai}
+    command: ["uv", "run", "--no-sync", "alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      CAMPUSLY_AI_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-campusly_ai}
+      CAMPUSLY_AI_CORE_BASE_URL: ${CAMPUSLY_AI_CORE_BASE_URL:?required}
+      CAMPUSLY_AI_MESSAGING_BASE_URL: ${CAMPUSLY_AI_MESSAGING_BASE_URL:?required}
+      CAMPUSLY_AI_CORE_JWT_ISSUER: ${CAMPUSLY_AI_CORE_JWT_ISSUER:-campusly-core}
+      CAMPUSLY_AI_CORE_JWT_PUBLIC_KEYS_DIR: /run/secrets/core-pub
+      CAMPUSLY_AI_AI_JWT_PRIVATE_KEY_PATH: /run/secrets/ai-private.pem
+      CAMPUSLY_AI_AI_JWT_KID: ${CAMPUSLY_AI_AI_JWT_KID:?required}
+      CAMPUSLY_AI_AI_JWT_ISSUER: ${CAMPUSLY_AI_AI_JWT_ISSUER:-campusly-ai}
+      CAMPUSLY_AI_LLM_BASE_URL: ${CAMPUSLY_AI_LLM_BASE_URL:?required}
+      CAMPUSLY_AI_LLM_API_KEY: ${CAMPUSLY_AI_LLM_API_KEY:?required}
+      CAMPUSLY_AI_LLM_MODEL: ${CAMPUSLY_AI_LLM_MODEL:-deepseek-v4.1-flash}
+      CAMPUSLY_AI_PORT: "8095"
+    ports:
+      - "127.0.0.1:8095:8095"
+    volumes:
+      - ${CAMPUSLY_AI_CORE_PUB_DIR:?required}:/run/secrets/core-pub:ro
+      - ${CAMPUSLY_AI_PRIVATE_KEY_FILE:?required}:/run/secrets/ai-private.pem:ro
+    command:
+      [
+        "uv",
+        "run",
+        "--no-sync",
+        "uvicorn",
+        "campusly_ai.api.app:create_app",
+        "--factory",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8095",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/readyz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      CAMPUSLY_AI_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-campusly_ai}
+      CAMPUSLY_AI_CORE_BASE_URL: ${CAMPUSLY_AI_CORE_BASE_URL:?required}
+      CAMPUSLY_AI_MESSAGING_BASE_URL: ${CAMPUSLY_AI_MESSAGING_BASE_URL:?required}
+      CAMPUSLY_AI_CORE_JWT_ISSUER: ${CAMPUSLY_AI_CORE_JWT_ISSUER:-campusly-core}
+      CAMPUSLY_AI_CORE_JWT_PUBLIC_KEYS_DIR: /run/secrets/core-pub
+      CAMPUSLY_AI_AI_JWT_PRIVATE_KEY_PATH: /run/secrets/ai-private.pem
+      CAMPUSLY_AI_AI_JWT_KID: ${CAMPUSLY_AI_AI_JWT_KID:?required}
+      CAMPUSLY_AI_AI_JWT_ISSUER: ${CAMPUSLY_AI_AI_JWT_ISSUER:-campusly-ai}
+      CAMPUSLY_AI_LLM_BASE_URL: ${CAMPUSLY_AI_LLM_BASE_URL:?required}
+      CAMPUSLY_AI_LLM_API_KEY: ${CAMPUSLY_AI_LLM_API_KEY:?required}
+      CAMPUSLY_AI_LLM_MODEL: ${CAMPUSLY_AI_LLM_MODEL:-deepseek-v4.1-flash}
+      CAMPUSLY_AI_INTAKE_TRANSPORT: f8
+    volumes:
+      - ${CAMPUSLY_AI_CORE_PUB_DIR:?required}:/run/secrets/core-pub:ro
+      - ${CAMPUSLY_AI_PRIVATE_KEY_FILE:?required}:/run/secrets/ai-private.pem:ro
+    command: ["uv", "run", "--no-sync", "python", "-m", "campusly_ai", "worker"]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+volumes:
+  campusly_ai_prod_pgdata:

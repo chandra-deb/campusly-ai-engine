@@ -14,15 +14,19 @@ from campusly_ai.messaging.models import validate_metadata
 MAX_REPLY_CHARS = 600
 
 
-def _truncate(text: str, limit: int = MAX_REPLY_CHARS) -> str:
+def truncate_text(text: str, limit: int = MAX_REPLY_CHARS) -> str:
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: limit - 1].rstrip() + "…"
 
 
-def _format_short_date(item: KnowledgeView) -> str:
+def format_short_date(item: KnowledgeView) -> str:
     return f"{item.stated_at.day} {item.stated_at.strftime('%b')}"
+
+
+_truncate = truncate_text
+_format_short_date = format_short_date
 
 
 def validate_answer(
