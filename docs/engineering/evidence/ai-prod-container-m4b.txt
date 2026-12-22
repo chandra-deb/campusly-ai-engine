@@ -1,0 +1,71 @@
+$ docker build -t campusly-ai-engine:m4b .
+#1 DONE 0.0s
+#2 DONE 0.7s
+#3 DONE 0.0s
+#4 DONE 0.0s
+#5 DONE 0.1s
+#4 DONE 0.1s
+#9 DONE 0.1s
+#10 DONE 0.2s
+#11 DONE 8.5s
+#12 naming to docker.io/library/campusly-ai-engine:m4b done
+#12 DONE 8.8s
+
+$ docker compose -p m4b-e2e-ai ... up -d --force-recreate migrate api worker
+ Container m4b-e2e-ai-db-1 Waiting 
+ Container m4b-e2e-ai-migrate-1 Waiting 
+ Container m4b-e2e-ai-migrate-1 Waiting 
+ Container m4b-e2e-ai-db-1 Waiting 
+ Container m4b-e2e-ai-db-1 Healthy 
+ Container m4b-e2e-ai-db-1 Healthy 
+ Container m4b-e2e-ai-migrate-1 Exited 
+ Container m4b-e2e-ai-api-1 Starting 
+ Container m4b-e2e-ai-migrate-1 Exited 
+ Container m4b-e2e-ai-worker-1 Starting 
+ Container m4b-e2e-ai-api-1 Started 
+ Container m4b-e2e-ai-worker-1 Started 
+
+$ docker inspect m4b-e2e-ai-api-1 --format "User={{.Config.User}} Image={{.Config.Image}}"
+User=campusly Image=campusly-ai-engine:m4b
+
+$ docker exec m4b-e2e-ai-api-1 id
+uid=10001(campusly) gid=999(campusly) groups=999(campusly)
+
+$ docker exec m4b-e2e-ai-api-1 sh -c "env | grep CAMPUSLY_AI_DEV_MESSAGING || true"
+(unset: no dev messaging minter)
+
+$ docker exec m4b-e2e-ai-db-1 sh -c "psql -U $POSTGRES_USER -d $POSTGRES_DB -Atc \"SELECT version_num FROM alembic_version;\""
+0003_m4_recheck_retention
+
+$ curl -fsS http://127.0.0.1:8095/readyz
+{"status":"ready"}
+
+$ curl -fsS http://127.0.0.1:8095/metrics
+# TYPE campusly_ai_activity_rechecks_enqueued_total counter
+campusly_ai_activity_rechecks_enqueued_total 0
+# TYPE campusly_ai_draft_replies_total counter
+campusly_ai_draft_replies_total 0
+# TYPE campusly_ai_f8_cursor_expired_total counter
+campusly_ai_f8_cursor_expired_total 0
+# TYPE campusly_ai_retention_processed_events_deleted_total counter
+campusly_ai_retention_processed_events_deleted_total 0
+# TYPE campusly_ai_retention_terminal_runs_deleted_total counter
+campusly_ai_retention_terminal_runs_deleted_total 0
+# TYPE campusly_ai_runs_completed_total counter
+campusly_ai_runs_completed_total 0
+# TYPE campusly_ai_runs_failed_total counter
+campusly_ai_runs_failed_total 0
+
+$ docker exec cams-backend-1 python -c "import urllib.request; print(urllib.request.urlopen(\"http://ai-api:8095/readyz\", timeout=3).read())"
+b'{"status":"ready"}'
+
+$ docker ps --format "{{.Names}} {{.Status}}" (m4b-e2e-ai + messaging + CAMS)
+campusly-messaging-cams-local-api-1 Up 22 minutes
+campusly-messaging-cams-local-db-1 Up 22 minutes (healthy)
+campusly-messaging-cams-local-edge-1 Up 22 minutes
+campusly-messaging-cams-local-redis-1 Up 22 minutes (healthy)
+campusly-messaging-cams-local-worker-1 Up 22 minutes
+cams-backend-1 Up 15 minutes
+m4b-e2e-ai-api-1 Up 12 seconds (healthy)
+m4b-e2e-ai-db-1 Up 16 minutes (healthy)
+m4b-e2e-ai-worker-1 Up 12 seconds
