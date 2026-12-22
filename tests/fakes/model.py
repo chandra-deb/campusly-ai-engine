@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 
-from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
+from campusly_ai.agents.context import (
+    ActivityLookupResult,
+    LeaderStatementContext,
+    QuestionContext,
+)
 from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
-from campusly_ai.agents.gateway import ModelError
-from campusly_ai.core.models import PublicActivity
+from campusly_ai.agents.gateway import ActivityLookupFn, ModelError
 
 
 class FakeGateway:
@@ -28,6 +31,7 @@ class FakeGateway:
         self.received_detects: list[tuple[str, list[str], list[str]]] = []
         self.received_questions: list[QuestionContext] = []
         self.received_leader_statements: list[LeaderStatementContext] = []
+        self.lookup_results: list[tuple[str, list[ActivityLookupResult]]] = []
 
     async def is_activity_question(
         self,
@@ -48,13 +52,14 @@ class FakeGateway:
         self,
         ctx: QuestionContext,
         *,
-        lookup: Callable[[str], Awaitable[list[PublicActivity]]],
+        lookup: ActivityLookupFn,
     ) -> AnswerDecision:
         self.received_questions.append(ctx)
         if self._lookup_queries:
             q = self._lookup_queries.pop(0)
             if q is not None:
-                await lookup(q)
+                found = await lookup(q)
+                self.lookup_results.append((q, found))
         if not self._answers:
             raise ModelError("no scripted answer left")
         item = self._answers.pop(0)

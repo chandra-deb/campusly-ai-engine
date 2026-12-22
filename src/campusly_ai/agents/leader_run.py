@@ -20,20 +20,49 @@ from campusly_ai.agents.decisions import (
     KnowledgeDecision,
 )
 from campusly_ai.core.models import PublicActivity
-from campusly_ai.db.models import Group
+from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import Lease
 from campusly_ai.knowledge.store import (
     active_items,
+    active_org_activity_items,
     add_item,
     close_escalation,
     close_escalation_by_message_seq,
-    conflicts_touching,
     open_escalation,
     open_escalations,
+    open_org_conflicts_touching,
     resolve_pending,
     supersede,
 )
+
+
+def _to_knowledge_view(item: KnowledgeItem, names: dict[str, str]) -> KnowledgeView:
+    return KnowledgeView(
+        id=item.id,
+        group_id=item.group_id,
+        group_name=None,
+        activity_id=item.activity_id,
+        topic=item.topic,
+        statement=item.statement,
+        status=item.status,
+        source_message_id=item.source_message_id,
+        author_name=names.get(item.author_sub, UNKNOWN_NAME),
+        stated_at=item.stated_at,
+    )
+
+
+def _to_escalation_view(esc: Escalation) -> EscalationView:
+    return EscalationView(
+        id=esc.id,
+        kind=esc.kind,
+        topic=esc.topic,
+        message_id=esc.message_id,
+        message_seq=esc.message_seq,
+        activity_id=esc.activity_id,
+        knowledge_item_ids=list(esc.knowledge_item_ids),
+        conflict_details=esc.conflict_details,
+    )
 
 
 def validate_knowledge(
@@ -42,7 +71,8 @@ def validate_knowledge(
 ) -> KnowledgeDecision:
     """Drop invalid, foreign-item, or uncovered-activity mutations from model output."""
     covered_ids = {a.id for a in ctx.covered}
-    active_by_id = {k.id: k for k in ctx.knowledge}
+    local_active_by_id = {k.id: k for k in ctx.knowledge}
+    conflict_visible_ids = set(local_active_by_id) | {k.id for k in ctx.org_knowledge}
     open_q_ids = {q.id for q in ctx.open_questions}
 
     valid_changes: list[KnowledgeChange] = []
@@ -52,13 +82,13 @@ def validate_knowledge(
         if change.action == "add":
             valid_changes.append(change)
         elif change.action == "supersede":
-            if change.target_item_id is None or change.target_item_id not in active_by_id:
+            if change.target_item_id is None or change.target_item_id not in local_active_by_id:
                 continue
             valid_changes.append(change)
         elif change.action == "resolve_pending":
             if change.target_item_id is None:
                 continue
-            target = active_by_id.get(change.target_item_id)
+            target = local_active_by_id.get(change.target_item_id)
             if target is None or target.status != "pending":
                 continue
             valid_changes.append(
@@ -76,7 +106,7 @@ def validate_knowledge(
 
     valid_conflicts: list[ConflictFinding] = []
     for finding in decision.conflicts:
-        if any(item_id not in active_by_id for item_id in finding.item_ids):
+        if any(item_id not in conflict_visible_ids for item_id in finding.item_ids):
             continue
         if finding.core_activity_id is not None and finding.core_activity_id not in covered_ids:
             continue
@@ -132,7 +162,19 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
     # Assemble LeaderStatementContext outside DB tx
     async with deps.session_factory() as session:
         local_items = await active_items(session, group.id)
+        org_items = await active_org_activity_items(
+            session,
+            group.org_id,
+            group_ctx.activity_ids,
+            exclude_group_id=group.id,
+        )
         open_escs = await open_escalations(session, group.id)
+        org_conflicts = await open_org_conflicts_touching(
+            session,
+            group.org_id,
+            [k.id for k in [*local_items, *org_items]],
+            exclude_group_id=group.id,
+        )
 
     activity_results = (
         await asyncio.gather(*(deps.core.public_activity(aid) for aid in group_ctx.activity_ids))
@@ -149,52 +191,18 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
         m for m in recent_page.messages if m.seq > group.agent_joined_seq and not m.is_redacted
     ]
 
-    names = await deps.core.user_names([k.author_sub for k in local_items])
+    names = await deps.core.user_names([k.author_sub for k in [*local_items, *org_items]])
     names.update(leader_map)
 
-    knowledge_views = [
-        KnowledgeView(
-            id=item.id,
-            group_id=item.group_id,
-            group_name=None,
-            activity_id=item.activity_id,
-            topic=item.topic,
-            statement=item.statement,
-            status=item.status,
-            source_message_id=item.source_message_id,
-            author_name=names.get(item.author_sub, UNKNOWN_NAME),
-            stated_at=item.stated_at,
-        )
-        for item in local_items
-    ]
-    open_questions = [
-        EscalationView(
-            id=e.id,
-            kind=e.kind,
-            topic=e.topic,
-            message_id=e.message_id,
-            message_seq=e.message_seq,
-            activity_id=e.activity_id,
-            knowledge_item_ids=list(e.knowledge_item_ids),
-            conflict_details=e.conflict_details,
-        )
-        for e in open_escs
-        if e.kind == "question"
-    ]
-    open_conflicts = [
-        EscalationView(
-            id=e.id,
-            kind=e.kind,
-            topic=e.topic,
-            message_id=e.message_id,
-            message_seq=e.message_seq,
-            activity_id=e.activity_id,
-            knowledge_item_ids=list(e.knowledge_item_ids),
-            conflict_details=e.conflict_details,
-        )
-        for e in open_escs
-        if e.kind == "conflict"
-    ]
+    knowledge_views = [_to_knowledge_view(item, names) for item in local_items]
+    org_knowledge_views = [_to_knowledge_view(item, names) for item in org_items]
+    open_questions = [_to_escalation_view(e) for e in open_escs if e.kind == "question"]
+    open_conflicts = [_to_escalation_view(e) for e in open_escs if e.kind == "conflict"]
+    seen_conflict_ids = {c.id for c in open_conflicts}
+    for org_conf in org_conflicts:
+        if org_conf.id not in seen_conflict_ids:
+            open_conflicts.append(_to_escalation_view(org_conf))
+            seen_conflict_ids.add(org_conf.id)
 
     ctx = LeaderStatementContext(
         org_id=group.org_id,
@@ -203,6 +211,7 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
         author_name=author_name,
         covered=covered,
         knowledge=knowledge_views,
+        org_knowledge=org_knowledge_views,
         open_questions=open_questions,
         open_conflicts=open_conflicts,
         recent=recent,
@@ -212,13 +221,17 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
 
     newly_created_conflicts: list[tuple[int, str]] = []
     stated_at = msg.created_at
+    item_activity_by_id: dict[int, int | None] = {
+        k.id: k.activity_id for k in [*local_items, *org_items]
+    }
 
     async with deps.session_factory() as session:
         async with session.begin():
             superseded_ids: list[int] = []
+            added_by_topic: dict[str, list[int]] = {}
             for change in decision.changes:
                 if change.action == "add":
-                    await add_item(
+                    added = await add_item(
                         session,
                         group.id,
                         org_id=group.org_id,
@@ -229,6 +242,8 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
                         source=msg,
                         stated_at=stated_at,
                     )
+                    item_activity_by_id[added.id] = added.activity_id
+                    added_by_topic.setdefault(change.topic.strip().lower(), []).append(added.id)
                 elif change.action == "supersede" and change.target_item_id is not None:
                     await supersede(
                         session,
@@ -255,13 +270,31 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
                     superseded_ids.append(change.target_item_id)
 
             if superseded_ids:
-                touched = await conflicts_touching(session, group.id, superseded_ids)
+                touched = await open_org_conflicts_touching(session, group.org_id, superseded_ids)
                 for conflict in touched:
                     await close_escalation(
-                        session, group.id, conflict.id, reason="resolved", now=now
+                        session, conflict.group_id, conflict.id, reason="resolved", now=now
                     )
 
             for finding in decision.conflicts:
+                conflict_item_ids = list(
+                    dict.fromkeys(
+                        [
+                            *finding.item_ids,
+                            *added_by_topic.get(finding.topic.strip().lower(), []),
+                        ]
+                    )
+                )
+                conflict_activity_id = finding.core_activity_id
+                if conflict_activity_id is None and conflict_item_ids:
+                    referenced_activities = {
+                        aid
+                        for iid in conflict_item_ids
+                        if (aid := item_activity_by_id.get(iid)) is not None
+                    }
+                    if len(referenced_activities) == 1:
+                        conflict_activity_id = next(iter(referenced_activities))
+
                 details: dict[str, Any] = {
                     "summary": finding.description,
                     "leader_quote": finding.leader_quote or msg.text,
@@ -276,9 +309,9 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
                     kind="conflict",
                     message=msg,
                     topic=finding.topic,
-                    activity_id=finding.core_activity_id,
+                    activity_id=conflict_activity_id,
                     asker_sub=None,
-                    knowledge_item_ids=finding.item_ids,
+                    knowledge_item_ids=conflict_item_ids,
                     conflict_details=details,
                 )
                 if created:

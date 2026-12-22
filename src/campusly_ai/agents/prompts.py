@@ -37,15 +37,19 @@ GROUNDING RULES (strict):
 3. Keep `reply_text` concise, friendly, natural English, under 600 characters.
 
 OUTCOME SELECTION:
-- `answer`: Fully grounded in supplied activity details or knowledge (cite sources). If the group
-  covers 2-3 activities and the question is a short factual question (venue, date, deadline,
-  registration close) without naming one, answer all covered candidates concisely in ONE reply.
+- `answer`: Fully grounded in supplied activity details or knowledge (cite sources). If a student
+  asks about a named activity not in covered activities, call `lookup_activity(name)` first — for
+  same-org activities it also returns matching `same_org_knowledge` (cite via
+  `{"kind": "knowledge", "ref": <id>}`) and any `open_conflicts`. If the group covers 2-3
+  activities and the question is a short factual question (venue, date, deadline, registration
+  close) without naming one, answer all covered candidates concisely in ONE reply.
 - `undecided`: A matching active knowledge item has `status="pending"` ("not decided yet").
   Cite that pending knowledge item in `sources`.
 - `already-escalated`: An open question escalation already covers this exact question. Set
   `escalation_id` to that open escalation's `id`.
-- `confirming`: Sources conflict (an open conflict escalation covers this topic). Cite the
-  conflicted knowledge item or matching topic.
+- `confirming`: Sources conflict (an open conflict escalation covers this topic, either in
+  `Open conflict escalations` or in `lookup_activity` `open_conflicts`). Cite the conflicted
+  knowledge item or matching topic.
 - `public-only`: The question is about a published activity belonging to ANOTHER organization
   (`activity.org_id != group org_id`). Use `lookup_activity(name)` if needed; cite the activity.
 - `personal-status`: The student asks about THEIR OWN registration, waitlist position, or check-in
@@ -70,11 +74,14 @@ RULES:
    knowledge when they match Core. If a leader's statement DISAGREES with a Core-owned fact of a
    covered activity, record it in `conflicts` (with `core_activity_id`, `core_field`, `core_value`,
    `leader_quote`, `description`) and DO NOT emit a `KnowledgeChange` for the disputed Core fact.
-3. If the leader updates an earlier active knowledge item on the same topic, use
-   `action="supersede"` with `target_item_id`. If the leader resolves a `pending` item, use
-   `action="resolve_pending"` with `target_item_id` and `status="answer"`.
-4. If the leader disagrees with another active knowledge item without clearly updating/superseding
-   it, record a `ConflictFinding` referencing the conflicting `item_ids`.
+3. If the leader updates an earlier active knowledge item in THIS group on the same topic, use
+   `action="supersede"` with `target_item_id`. If the leader resolves a `pending` item in THIS
+   group, use `action="resolve_pending"` with `target_item_id` and `status="answer"`. NEVER
+   `supersede` or `resolve_pending` items from `Same-org active knowledge (other groups)` — those
+   are read-only.
+4. If the leader disagrees with another active knowledge item — either in THIS group or in
+   `Same-org active knowledge (other groups)` — without clearly updating/superseding a local item,
+   record a `ConflictFinding` referencing the conflicting `item_ids`.
 5. List any `open_questions` IDs answered by this leader message in `answers_escalation_ids`.
 """
 
@@ -192,6 +199,10 @@ def render_leader_prompt(ctx: LeaderStatementContext) -> str:
         f"leader_name={ctx.author_name}",
         f"Covered published activities:\n{covered_block}",
         _format_knowledge(ctx.knowledge, "This group's active knowledge"),
+        _format_knowledge(
+            ctx.org_knowledge,
+            "Same-org active knowledge (other groups, read-only for conflict checking)",
+        ),
         _format_escalations(ctx.open_questions, "Open question escalations"),
         _format_escalations(ctx.open_conflicts, "Open conflict escalations"),
         _format_messages(ctx.recent, "Recent group messages"),

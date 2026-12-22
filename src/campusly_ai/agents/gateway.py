@@ -5,9 +5,14 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
-from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
+from campusly_ai.agents.context import (
+    ActivityLookupResult,
+    LeaderStatementContext,
+    QuestionContext,
+)
 from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
-from campusly_ai.core.models import PublicActivity
+
+ActivityLookupFn = Callable[[str], Awaitable[list[ActivityLookupResult]]]
 
 
 class ModelError(Exception):
@@ -31,7 +36,7 @@ class ModelGateway(Protocol):
         self,
         ctx: QuestionContext,
         *,
-        lookup: Callable[[str], Awaitable[list[PublicActivity]]],
+        lookup: ActivityLookupFn,
     ) -> AnswerDecision:
         """Produce a grounded, typed AnswerDecision for a student question."""
         ...

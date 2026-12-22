@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic import BaseModel
@@ -17,7 +17,7 @@ from pydantic_ai.usage import UsageLimits
 from campusly_ai import __version__
 from campusly_ai.agents.context import LeaderStatementContext, QuestionContext
 from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
-from campusly_ai.agents.gateway import ModelError
+from campusly_ai.agents.gateway import ActivityLookupFn, ModelError
 from campusly_ai.agents.prompts import (
     ANSWER_SYSTEM_PROMPT,
     DETECT_SYSTEM_PROMPT,
@@ -26,7 +26,6 @@ from campusly_ai.agents.prompts import (
     render_leader_prompt,
     render_question_prompt,
 )
-from campusly_ai.core.models import PublicActivity
 from campusly_ai.settings import Settings
 
 
@@ -36,7 +35,7 @@ class _DetectDecision(BaseModel):
 
 @dataclass
 class _AnswerDeps:
-    lookup: Callable[[str], Awaitable[list[PublicActivity]]]
+    lookup: ActivityLookupFn
 
 
 class PydanticAIGateway:
@@ -94,9 +93,38 @@ class PydanticAIGateway:
             ctx: RunContext[_AnswerDeps],
             name: str,
         ) -> list[dict[str, object]]:
-            """Look up published Campusly activities by name when a student names another event."""
-            activities = await ctx.deps.lookup(name)
-            return [act.model_dump(mode="json") for act in activities]
+            """Look up published Campusly activities by name (plus same-org activity knowledge)."""
+            results = await ctx.deps.lookup(name)
+            payload: list[dict[str, object]] = []
+            for res in results:
+                entry: dict[str, object] = {
+                    "activity": res.activity.model_dump(mode="json"),
+                }
+                if res.same_org_knowledge:
+                    entry["same_org_knowledge"] = [
+                        {
+                            "id": item.id,
+                            "activity_id": item.activity_id,
+                            "topic": item.topic,
+                            "statement": item.statement,
+                            "status": item.status,
+                            "author_name": item.author_name,
+                            "stated_at": item.stated_at.strftime("%d %b %Y"),
+                        }
+                        for item in res.same_org_knowledge
+                    ]
+                if res.open_conflicts:
+                    entry["open_conflicts"] = [
+                        {
+                            "id": conf.id,
+                            "topic": conf.topic,
+                            "activity_id": conf.activity_id,
+                            "knowledge_item_ids": conf.knowledge_item_ids,
+                        }
+                        for conf in res.open_conflicts
+                    ]
+                payload.append(entry)
+            return payload
 
         self._leader_agent: Agent[None, KnowledgeDecision] = Agent(
             model=main_model,
@@ -134,7 +162,7 @@ class PydanticAIGateway:
         self,
         ctx: QuestionContext,
         *,
-        lookup: Callable[[str], Awaitable[list[PublicActivity]]],
+        lookup: ActivityLookupFn,
     ) -> AnswerDecision:
         prompt = render_question_prompt(ctx)
         try:
