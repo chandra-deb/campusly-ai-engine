@@ -57,6 +57,8 @@ async def ingest_messages(
     *,
     now: datetime,
     advance_cursor: bool = True,
+    skip_already_seen: bool = False,
+    max_question_age_seconds: int | None = None,
 ) -> int:
     """Classify and enqueue a batch of messages for `group_id` in one short DB transaction.
 
@@ -105,6 +107,8 @@ async def ingest_messages(
                     await remove_items_by_source_message(session, group_id, msg.id, now=now)
                     processed += 1
                     continue
+                if skip_already_seen and msg.seq <= group.cursor_seq:
+                    continue
 
                 classification = classify(
                     msg,
@@ -129,7 +133,11 @@ async def ingest_messages(
                 if not is_paused and mode != "off":
                     is_q = Trigger.QUESTION in classification.triggers
                     is_maybe = Trigger.MAYBE_QUESTION in classification.triggers
-                    if is_q or is_maybe:
+                    is_stale_question = (
+                        max_question_age_seconds is not None
+                        and (now - msg.created_at).total_seconds() > max_question_age_seconds
+                    )
+                    if (is_q or is_maybe) and not is_stale_question:
                         if recent_question_count >= deps.settings.question_runs_per_hour:
                             logger.warning("group_rate_limited group_id=%s", group_id)
                         else:

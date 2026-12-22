@@ -10,6 +10,7 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from campusly_ai.agents.activity_recheck import run_activity_recheck
 from campusly_ai.agents.gateway import ModelError
 from campusly_ai.agents.leader_run import run_leader_statement
 from campusly_ai.agents.pydantic_ai_gateway import PydanticAIGateway
@@ -21,9 +22,11 @@ from campusly_ai.core.credentials import AgentTokenCache, dev_minter_provider
 from campusly_ai.db.session import make_engine, make_session_factory
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import claim_next, complete, fail
+from campusly_ai.execution.retention import sweep_retention
 from campusly_ai.intake.f8_consumer import F8Consumer
 from campusly_ai.intake.poller import poll_all
 from campusly_ai.messaging.client import MessagingRetryable
+from campusly_ai.metrics import METRICS
 from campusly_ai.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -88,6 +91,8 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
         async with asyncio.timeout(deps.settings.run_wall_clock_seconds):
             if lease.kind == "question":
                 await run_question(lease, deps, now=now)
+            elif lease.kind == "activity_recheck":
+                await run_activity_recheck(lease, deps, now=now)
             else:
                 await run_leader_statement(lease, deps, now=now)
     except CoreUnavailable:
@@ -105,8 +110,10 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
         async with session.begin():
             if category is None:
                 await complete(session, lease, now=now)
+                METRICS.inc("campusly_ai_runs_completed_total")
             else:
                 logger.warning("run_failed kind=%s category=%s", lease.kind, category)
+                METRICS.inc("campusly_ai_runs_failed_total")
                 await fail(
                     session,
                     lease,
@@ -137,14 +144,41 @@ async def tick(
 
 
 async def run_worker(deps: Deps, stop: asyncio.Event) -> None:
-    """Continuously run intake + execution ticks until `stop` is set."""
+    """Continuously run intake + execution ticks and periodic retention sweeps until `stop`."""
     consumer = F8Consumer()
+    last_retention_sweep: datetime | None = None
     while not stop.is_set():
         now = deps.clock()
         try:
             await tick(deps, now=now, f8_consumer=consumer)
         except Exception:
             logger.exception("worker_tick_error")
+
+        if (
+            last_retention_sweep is None
+            or (now - last_retention_sweep).total_seconds()
+            >= deps.settings.retention_sweep_interval_seconds
+        ):
+            try:
+                summary = await sweep_retention(
+                    deps.session_factory,
+                    now=now,
+                    processed_events_retention_days=deps.settings.processed_events_retention_days,
+                    terminal_runs_retention_days=deps.settings.terminal_runs_retention_days,
+                    batch_size=deps.settings.retention_batch_size,
+                )
+                METRICS.inc(
+                    "campusly_ai_retention_processed_events_deleted_total",
+                    summary.processed_events_deleted,
+                )
+                METRICS.inc(
+                    "campusly_ai_retention_terminal_runs_deleted_total",
+                    summary.terminal_runs_deleted,
+                )
+                last_retention_sweep = now
+            except Exception:
+                logger.exception("retention_sweep_error")
+
         try:
             await asyncio.wait_for(stop.wait(), timeout=deps.settings.poll_interval_seconds)
         except TimeoutError:

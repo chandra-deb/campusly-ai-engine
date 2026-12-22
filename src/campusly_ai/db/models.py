@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -49,6 +50,9 @@ class Group(Base):
     cursor_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
     mode: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'auto'"))
     paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    needs_resync: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -73,7 +77,15 @@ class Run(Base):
 
     __tablename__ = "runs"
     __table_args__ = (
-        CheckConstraint("kind IN ('question', 'leader_statement')", name="ck_runs_kind"),
+        CheckConstraint(
+            "kind IN ('question', 'leader_statement', 'activity_recheck')",
+            name="ck_runs_kind",
+        ),
+        CheckConstraint(
+            "(kind = 'activity_recheck' AND activity_id IS NOT NULL) "
+            "OR (kind <> 'activity_recheck' AND activity_id IS NULL)",
+            name="ck_runs_activity_recheck_pair",
+        ),
         CheckConstraint(
             "status IN ('pending', 'running', 'done', 'failed')", name="ck_runs_status"
         ),
@@ -82,6 +94,18 @@ class Run(Base):
         ),
         Index("ix_runs_status_not_before", "status", "not_before"),
         Index("ix_runs_group_status", "group_id", "status"),
+        Index(
+            "uq_runs_pending_activity_recheck",
+            "group_id",
+            "activity_id",
+            unique=True,
+            postgresql_where=text("kind = 'activity_recheck' AND status = 'pending'"),
+        ),
+        Index(
+            "ix_runs_terminal_updated_at",
+            "updated_at",
+            postgresql_where=text("status IN ('done', 'failed')"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -89,6 +113,7 @@ class Run(Base):
         Text, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False
     )
     kind: Mapped[str] = mapped_column(Text, nullable=False)
+    activity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dedupe_key: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     sender: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -164,8 +189,21 @@ class Escalation(Base):
             "'item_removed', 'retracted')",
             name="ck_escalations_closed_reason",
         ),
+        CheckConstraint(
+            "(origin = 'chat' AND conflict_key IS NULL) "
+            "OR (origin = 'activity_recheck' AND conflict_key IS NOT NULL "
+            "AND kind = 'conflict' AND activity_id IS NOT NULL)",
+            name="ck_escalations_origin",
+        ),
         UniqueConstraint("group_id", "kind", "message_id", name="uq_escalations_group_kind_msg"),
         Index("ix_escalations_group_status", "group_id", "status"),
+        Index(
+            "uq_escalations_open_recheck",
+            "group_id",
+            "conflict_key",
+            unique=True,
+            postgresql_where=text("origin = 'activity_recheck' AND status = 'open'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -173,6 +211,8 @@ class Escalation(Base):
         Text, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False
     )
     kind: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'chat'"))
+    conflict_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     message_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
     message_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     asker_sub: Mapped[str | None] = mapped_column(Text, nullable=True)
