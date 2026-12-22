@@ -112,6 +112,12 @@ class KnowledgeItem(Base):
     __tablename__ = "knowledge_items"
     __table_args__ = (
         CheckConstraint("status IN ('answer', 'pending')", name="ck_knowledge_items_status"),
+        CheckConstraint("source_kind IN ('chat', 'manual')", name="ck_knowledge_items_source_kind"),
+        CheckConstraint(
+            "(source_kind = 'chat' AND source_message_id IS NOT NULL AND source_seq IS NOT NULL) "
+            "OR (source_kind = 'manual' AND source_message_id IS NULL AND source_seq IS NULL)",
+            name="ck_knowledge_items_source_pair",
+        ),
         Index(
             "ix_knowledge_active_org_activity",
             "org_id",
@@ -130,14 +136,16 @@ class KnowledgeItem(Base):
     topic: Mapped[str] = mapped_column(Text, nullable=False)
     statement: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
-    source_message_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
-    source_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'chat'"))
+    source_message_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    source_seq: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     author_sub: Mapped[str] = mapped_column(Text, nullable=False)
     stated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     superseded_by: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("knowledge_items.id", ondelete="SET NULL"), nullable=True
     )
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -152,7 +160,8 @@ class Escalation(Base):
         CheckConstraint("status IN ('open', 'closed')", name="ck_escalations_status"),
         CheckConstraint(
             "closed_reason IS NULL OR closed_reason IN "
-            "('leader_replied', 'answered', 'dismissed', 'resolved')",
+            "('leader_replied', 'answered', 'dismissed', 'resolved', "
+            "'item_removed', 'retracted')",
             name="ck_escalations_closed_reason",
         ),
         UniqueConstraint("group_id", "kind", "message_id", name="uq_escalations_group_kind_msg"),
@@ -175,6 +184,8 @@ class Escalation(Base):
     conflict_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'open'"))
     closed_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    closed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolution: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

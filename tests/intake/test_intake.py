@@ -12,11 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from campusly_ai.core.client import CoreClient
 from campusly_ai.core.credentials import AgentTokenCache
 from campusly_ai.core.models import GroupContext, Leader, PublicActivity
-from campusly_ai.db.models import Group, ProcessedEvent, Run
+from campusly_ai.db.models import Escalation, Group, ProcessedEvent, Run
 from campusly_ai.deps import Deps
 from campusly_ai.intake.f8_consumer import F8Consumer
 from campusly_ai.intake.poller import poll_group
-from campusly_ai.knowledge.store import active_items, add_item
+from campusly_ai.knowledge.store import active_items, add_item, open_escalation
 from campusly_ai.settings import Settings
 from tests.fakes.core import FakeCore
 from tests.fakes.messaging import FakeMessaging
@@ -349,3 +349,106 @@ async def test_poller_fallback_pages_floor_pause_off_and_rate_limit(
     # Capped at 3 question runs/hour, zero leader chatter runs!
     assert len(runs) == 3
     assert all(r.kind == "question" for r in runs)
+
+
+async def test_f8_redaction_closes_sibling_org_conflict_as_retracted(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    fake_msg = FakeMessaging(now=T0)
+    fake_core = FakeCore(now=T0)
+    conv_a, conv_b = uuid4(), uuid4()
+    agent_sub = "org-cess-assistant"
+    fake_msg.add_group(conv_a, {"human:chandra", f"agent:{agent_sub}"})
+    fake_msg.add_group(conv_b, {"human:lin", f"agent:{agent_sub}"})
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all(
+                [
+                    Group(
+                        id="grp-a",
+                        org_id="org-cess",
+                        conversation_id=conv_a,
+                        agent_sub=agent_sub,
+                    ),
+                    Group(
+                        id="grp-b",
+                        org_id="org-cess",
+                        conversation_id=conv_b,
+                        agent_sub=agent_sub,
+                    ),
+                ]
+            )
+    for gid, conv, leader in [
+        ("grp-a", conv_a, Leader(sub="chandra", name="Chandra")),
+        ("grp-b", conv_b, Leader(sub="lin", name="Lin")),
+    ]:
+        fake_core.add_group(
+            GroupContext(
+                group_id=gid,
+                org_id="org-cess",
+                conversation_id=conv,
+                leaders=[leader],
+                activity_ids=[101],
+            )
+        )
+    fake_core.add_activity(
+        PublicActivity(id=101, org_id="org-cess", title="Code Sprint", status="PUBLISHED")
+    )
+
+    deps = _make_deps(settings, session_factory, fake_core, fake_msg)
+    consumer = F8Consumer()
+    await consumer.ensure_subscription(agent_sub, deps)
+
+    msg_a = fake_msg.post(conv_a, "human:chandra", "Java is fine")
+    msg_b = fake_msg.post(conv_b, "human:lin", "Python only")
+    await consumer.consume_all(deps, now=T0)
+
+    async with session_factory() as session:
+        async with session.begin():
+            k_a = await add_item(
+                session,
+                "grp-a",
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Java is fine",
+                status="answer",
+                source=msg_a,
+                stated_at=msg_a.created_at,
+            )
+            k_b = await add_item(
+                session,
+                "grp-b",
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Python only",
+                status="answer",
+                source=msg_b,
+                stated_at=msg_b.created_at,
+            )
+            conf, _ = await open_escalation(
+                session,
+                "grp-b",
+                kind="conflict",
+                message=msg_b,
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[k_a.id, k_b.id],
+            )
+            conf_id = conf.id
+
+    fake_msg.redact(conv_a, msg_a.seq)
+    await consumer.consume_all(deps, now=T0 + timedelta(seconds=10))
+
+    async with session_factory() as session:
+        refreshed = (
+            await session.execute(select(Escalation).where(Escalation.id == conf_id))
+        ).scalar_one()
+        assert refreshed.status == "closed"
+        assert refreshed.closed_reason == "retracted"
+        assert await active_items(session, "grp-a") == []
+        assert len(await active_items(session, "grp-b")) == 1

@@ -270,7 +270,9 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
                     superseded_ids.append(change.target_item_id)
 
             if superseded_ids:
-                touched = await open_org_conflicts_touching(session, group.org_id, superseded_ids)
+                touched = await open_org_conflicts_touching(
+                    session, group.org_id, superseded_ids, for_update=True
+                )
                 for conflict in touched:
                     await close_escalation(
                         session, conflict.group_id, conflict.id, reason="resolved", now=now

@@ -243,13 +243,11 @@ def build_message_metadata(
                 if label in seen_labels:
                     continue
                 seen_labels.add(label)
-                # In-room messageId jump link ONLY for knowledge sourced in THIS group!
-                sources_wire.append(
-                    {
-                        "label": label[:80],
-                        "messageId": str(local_item.source_message_id),
-                    }
-                )
+                # In-room messageId jump link ONLY for chat-sourced knowledge in THIS group!
+                source_entry: dict[str, Any] = {"label": label[:80]}
+                if local_item.source_message_id is not None:
+                    source_entry["messageId"] = str(local_item.source_message_id)
+                sources_wire.append(source_entry)
             else:
                 org_item = org_knowledge.get(src.ref)
                 if org_item is None:

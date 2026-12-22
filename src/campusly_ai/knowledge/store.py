@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, cast, select, update
+from sqlalchemy import BigInteger, and_, cast, or_, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,22 +16,124 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.messaging.models import ChatMessage
 
+MAX_CLARIFICATION_CHARS = 600
+
 
 class KnowledgeError(Exception):
     """Raised on invalid, inactive, or cross-group knowledge mutations."""
 
 
-async def active_items(session: AsyncSession, group_id: str) -> list[KnowledgeItem]:
-    """Return all active (non-superseded, non-removed) knowledge items for one group."""
-    stmt = (
-        select(KnowledgeItem)
-        .where(
-            KnowledgeItem.group_id == group_id,
-            KnowledgeItem.superseded_by.is_(None),
-            KnowledgeItem.removed_at.is_(None),
+class KnowledgeNotFoundError(KnowledgeError):
+    """Raised when a target knowledge item does not exist in the specified group."""
+
+
+class KnowledgeInactiveError(KnowledgeError):
+    """Raised when a mutation targets a superseded or removed knowledge item."""
+
+
+class EscalationNotFoundError(KnowledgeError):
+    """Raised when a target escalation does not exist in the specified group."""
+
+
+class EscalationAlreadyClosedError(KnowledgeError):
+    """Raised when attempting to dismiss an escalation already closed for another reason."""
+
+
+class ConflictNotFoundError(KnowledgeError):
+    """Raised when a target conflict does not exist in the specified group."""
+
+
+class ConflictAlreadyClosedError(KnowledgeError):
+    """Raised when attempting to resolve a conflict that is no longer open."""
+
+
+class ConflictResolutionError(KnowledgeError):
+    """Raised when a conflict resolution request violates domain or ownership invariants."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class ResolvedConflictResult:
+    """Outcome of a DB-only 1-tap conflict resolution."""
+
+    conflict: Escalation
+    clarification_suggestion: str
+    closed_related_conflict_ids: list[int]
+
+
+def is_core_conflict(esc: Escalation) -> bool:
+    """Return True when a conflict escalation disputes a Core-owned activity fact."""
+    details = esc.conflict_details or {}
+    return bool(details.get("core_field") or details.get("core_value"))
+
+
+def _truncate_suggestion(text: str, limit: int = MAX_CLARIFICATION_CHARS) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1].rstrip() + "…"
+
+
+def build_clarification_suggestion(
+    *,
+    topic: str,
+    action: Literal["choose_item", "confirm_core"],
+    winning_statement: str | None = None,
+    core_field: Any = None,
+    core_value: Any = None,
+) -> str:
+    """Build a deterministic, editable chat clarification template (never auto-posted)."""
+    clean_topic = " ".join(topic.split()) or "this topic"
+    if action == "choose_item":
+        stmt = " ".join((winning_statement or "").split())
+        return _truncate_suggestion(f"Quick update on {clean_topic}: {stmt}")
+
+    field_str = " ".join(str(core_field).replace("_", " ").split()) if core_field else ""
+    value_str = " ".join(str(core_value).split()) if core_value else ""
+    if field_str and value_str:
+        return _truncate_suggestion(
+            f"Quick update on {clean_topic}: the activity page is correct "
+            f"({field_str}: {value_str})."
         )
-        .order_by(KnowledgeItem.id.asc())
+    if value_str:
+        return _truncate_suggestion(
+            f"Quick update on {clean_topic}: the activity page is correct ({value_str})."
+        )
+    return _truncate_suggestion(
+        f"Quick update on {clean_topic}: the details on the activity page are correct."
     )
+
+
+async def active_items(
+    session: AsyncSession,
+    group_id: str,
+    *,
+    source_message_id: UUID | None = None,
+    activity_id: int | None = None,
+    status: str | None = None,
+    cursor: int | None = None,
+    limit: int | None = None,
+) -> list[KnowledgeItem]:
+    """Return active (non-superseded, non-removed) knowledge items for one group."""
+    stmt = select(KnowledgeItem).where(
+        KnowledgeItem.group_id == group_id,
+        KnowledgeItem.superseded_by.is_(None),
+        KnowledgeItem.removed_at.is_(None),
+    )
+    if source_message_id is not None:
+        stmt = stmt.where(KnowledgeItem.source_message_id == source_message_id)
+    if activity_id is not None:
+        stmt = stmt.where(KnowledgeItem.activity_id == activity_id)
+    if status is not None:
+        stmt = stmt.where(KnowledgeItem.status == status)
+    if cursor is not None:
+        stmt = stmt.where(KnowledgeItem.id > cursor)
+    stmt = stmt.order_by(KnowledgeItem.id.asc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list((await session.execute(stmt)).scalars().all())
 
 
@@ -71,7 +174,7 @@ async def add_item(
     source: ChatMessage,
     stated_at: datetime,
 ) -> KnowledgeItem:
-    """Insert a new active knowledge item."""
+    """Insert a new active chat-sourced knowledge item."""
     if status not in ("answer", "pending"):
         raise KnowledgeError(f"invalid status {status!r}")
     item = KnowledgeItem(
@@ -81,9 +184,43 @@ async def add_item(
         topic=topic,
         statement=statement,
         status=status,
+        source_kind="chat",
         source_message_id=source.id,
         source_seq=source.seq,
         author_sub=source.sub,
+        stated_at=stated_at,
+    )
+    session.add(item)
+    await session.flush()
+    return item
+
+
+async def add_manual_item(
+    session: AsyncSession,
+    group_id: str,
+    *,
+    org_id: str,
+    activity_id: int | None,
+    topic: str,
+    statement: str,
+    status: str,
+    author_sub: str,
+    stated_at: datetime,
+) -> KnowledgeItem:
+    """Insert a new active manual knowledge item created from the Leader Panel."""
+    if status not in ("answer", "pending"):
+        raise KnowledgeError(f"invalid status {status!r}")
+    item = KnowledgeItem(
+        org_id=org_id,
+        group_id=group_id,
+        activity_id=activity_id,
+        topic=topic,
+        statement=statement,
+        status=status,
+        source_kind="manual",
+        source_message_id=None,
+        source_seq=None,
+        author_sub=author_sub,
         stated_at=stated_at,
     )
     session.add(item)
@@ -97,9 +234,9 @@ async def _load_active_for_group(
     stmt = select(KnowledgeItem).where(KnowledgeItem.id == item_id).with_for_update()
     old = (await session.execute(stmt)).scalar_one_or_none()
     if old is None or old.group_id != group_id:
-        raise KnowledgeError("knowledge item not found in this group")
+        raise KnowledgeNotFoundError("knowledge item not found in this group")
     if old.superseded_by is not None or old.removed_at is not None:
-        raise KnowledgeError("knowledge item is no longer active")
+        raise KnowledgeInactiveError("knowledge item is no longer active")
     return old
 
 
@@ -116,7 +253,7 @@ async def supersede(
     source: ChatMessage,
     stated_at: datetime,
 ) -> KnowledgeItem:
-    """Supersede an active knowledge item in this group with a newer statement."""
+    """Supersede an active knowledge item in this group with a newer chat statement."""
     old = await _load_active_for_group(session, group_id, old_id)
     new_item = await add_item(
         session,
@@ -132,6 +269,59 @@ async def supersede(
     old.superseded_by = new_item.id
     await session.flush()
     return new_item
+
+
+async def supersede_manual(
+    session: AsyncSession,
+    group_id: str,
+    old_id: int,
+    *,
+    topic: str | None = None,
+    statement: str | None = None,
+    status: str | None = None,
+    activity_id: int | None = None,
+    update_activity_id: bool = False,
+    author_sub: str | None = None,
+    now: datetime,
+    actor_id: str | None = None,
+) -> tuple[KnowledgeItem, list[int]]:
+    """Supersede an active local item with a manual Leader Panel edit and resolve org conflicts."""
+    old = await _load_active_for_group(session, group_id, old_id)
+    new_item = await add_manual_item(
+        session,
+        group_id,
+        org_id=old.org_id,
+        activity_id=activity_id if update_activity_id else old.activity_id,
+        topic=topic if topic is not None else old.topic,
+        statement=statement if statement is not None else old.statement,
+        status=status if status is not None else old.status,
+        author_sub=author_sub if author_sub is not None else old.author_sub,
+        stated_at=now,
+    )
+    old.superseded_by = new_item.id
+    await session.flush()
+
+    touched = await open_org_conflicts_touching(
+        session,
+        old.org_id,
+        [old.id],
+        for_update=True,
+    )
+    closed_ids: list[int] = []
+    for conflict in touched:
+        conflict.status = "closed"
+        conflict.closed_reason = "resolved"
+        conflict.closed_at = now
+        conflict.closed_by = actor_id
+        conflict.resolution = {
+            "action": "item_superseded",
+            "superseded_item_id": old.id,
+            "replacement_item_id": new_item.id,
+        }
+        closed_ids.append(conflict.id)
+    if closed_ids:
+        await session.flush()
+    return new_item, closed_ids
 
 
 async def resolve_pending(
@@ -163,26 +353,142 @@ async def resolve_pending(
     return new_item
 
 
+async def _close_conflicts_for_removed_items(
+    session: AsyncSession,
+    *,
+    org_id: str,
+    removed_item_ids: Sequence[int],
+    reason: Literal["item_removed", "retracted"],
+    now: datetime,
+    closed_by: str | None = None,
+    exclude_conflict_ids: Iterable[int] = (),
+) -> list[int]:
+    """Close org-wide open conflicts that no longer have enough active conflicting items."""
+    if not removed_item_ids:
+        return []
+    excluded = set(exclude_conflict_ids)
+    candidates = await open_org_conflicts_touching(
+        session,
+        org_id,
+        removed_item_ids,
+        for_update=True,
+    )
+    candidates = [c for c in candidates if c.id not in excluded]
+    if not candidates:
+        return []
+
+    all_referenced_ids = list(
+        dict.fromkeys(iid for conf in candidates for iid in conf.knowledge_item_ids)
+    )
+    active_ids: set[int] = set()
+    if all_referenced_ids:
+        active_rows = (
+            await session.execute(
+                select(KnowledgeItem.id).where(
+                    KnowledgeItem.id.in_(all_referenced_ids),
+                    KnowledgeItem.superseded_by.is_(None),
+                    KnowledgeItem.removed_at.is_(None),
+                )
+            )
+        ).scalars()
+        active_ids = set(active_rows.all())
+
+    closed_ids: list[int] = []
+    for conf in candidates:
+        remaining_active = [iid for iid in conf.knowledge_item_ids if iid in active_ids]
+        should_close = (
+            len(remaining_active) == 0 if is_core_conflict(conf) else len(remaining_active) < 2
+        )
+        if not should_close:
+            continue
+        conf.status = "closed"
+        conf.closed_reason = reason
+        conf.closed_at = now
+        conf.closed_by = closed_by
+        closed_ids.append(conf.id)
+
+    if closed_ids:
+        await session.flush()
+    return closed_ids
+
+
+async def undo_item(
+    session: AsyncSession,
+    group_id: str,
+    item_id: int,
+    *,
+    now: datetime,
+    actor_id: str | None = None,
+) -> tuple[bool, list[int]]:
+    """Soft-remove a local item (Leader Panel / inline Undo) and close orphaned org conflicts.
+
+    Returns `(removed_now, closed_conflict_ids)`. Re-deleting an already removed item is
+    idempotent and returns `(False, [])`. Superseded items raise `KnowledgeInactiveError`.
+    """
+    stmt = (
+        select(KnowledgeItem)
+        .where(KnowledgeItem.id == item_id, KnowledgeItem.group_id == group_id)
+        .with_for_update()
+    )
+    item = (await session.execute(stmt)).scalar_one_or_none()
+    if item is None:
+        raise KnowledgeNotFoundError("knowledge item not found in this group")
+    if item.removed_at is not None:
+        return False, []
+    if item.superseded_by is not None:
+        raise KnowledgeInactiveError("knowledge item was already superseded")
+
+    item.removed_at = now
+    item.removed_by = actor_id
+    await session.flush()
+
+    closed_ids = await _close_conflicts_for_removed_items(
+        session,
+        org_id=item.org_id,
+        removed_item_ids=[item.id],
+        reason="item_removed",
+        now=now,
+        closed_by=actor_id,
+    )
+    return True, closed_ids
+
+
 async def remove_item(
     session: AsyncSession,
     group_id: str,
     item_id: int,
     *,
     now: datetime,
+    removed_by: str | None = None,
 ) -> bool:
-    """Soft-remove an active knowledge item owned by `group_id` (powers inline Undo)."""
+    """Soft-remove an active knowledge item owned by `group_id` and reconcile org conflicts."""
     stmt = (
-        update(KnowledgeItem)
+        select(KnowledgeItem)
         .where(
             KnowledgeItem.id == item_id,
             KnowledgeItem.group_id == group_id,
             KnowledgeItem.removed_at.is_(None),
+            KnowledgeItem.superseded_by.is_(None),
         )
-        .values(removed_at=now)
-        .returning(KnowledgeItem.id)
+        .with_for_update()
     )
-    removed_id = (await session.execute(stmt)).scalar_one_or_none()
-    return removed_id is not None
+    item = (await session.execute(stmt)).scalar_one_or_none()
+    if item is None:
+        return False
+
+    item.removed_at = now
+    item.removed_by = removed_by
+    await session.flush()
+
+    await _close_conflicts_for_removed_items(
+        session,
+        org_id=item.org_id,
+        removed_item_ids=[item.id],
+        reason="item_removed",
+        now=now,
+        closed_by=removed_by,
+    )
+    return True
 
 
 async def remove_items_by_source_message(
@@ -192,19 +498,104 @@ async def remove_items_by_source_message(
     *,
     now: datetime,
 ) -> int:
-    """Soft-remove any active knowledge items sourced from a recalled leader message."""
-    stmt = (
-        update(KnowledgeItem)
+    """Soft-remove knowledge from a recalled message and close retracted escalations/conflicts."""
+    # Strict lock order: knowledge_items (id ASC) first, escalations (id ASC) second.
+    item_stmt = (
+        select(KnowledgeItem)
         .where(
             KnowledgeItem.group_id == group_id,
             KnowledgeItem.source_message_id == source_message_id,
             KnowledgeItem.removed_at.is_(None),
         )
-        .values(removed_at=now)
-        .returning(KnowledgeItem.id)
+        .order_by(KnowledgeItem.id.asc())
+        .with_for_update()
     )
-    ids = (await session.execute(stmt)).scalars().all()
-    return len(ids)
+    items = list((await session.execute(item_stmt)).scalars().all())
+    removed_ids: list[int] = []
+    org_id: str | None = None
+    for item in items:
+        item.removed_at = now
+        removed_ids.append(item.id)
+        org_id = item.org_id
+    if removed_ids:
+        await session.flush()
+
+    if org_id is None:
+        org_id = (
+            await session.execute(select(Group.org_id).where(Group.id == group_id))
+        ).scalar_one_or_none()
+
+    # Lock all candidate escalations (direct message escalations + org-wide conflicts
+    # touching removed_ids) in ONE ascending-id query to prevent out-of-order deadlocks.
+    direct_cond = and_(
+        Escalation.group_id == group_id,
+        Escalation.message_id == source_message_id,
+        Escalation.status == "open",
+    )
+    if org_id is not None and removed_ids:
+        org_conflict_cond = and_(
+            Group.org_id == org_id,
+            Escalation.kind == "conflict",
+            Escalation.status == "open",
+            Escalation.knowledge_item_ids.bool_op("&&")(cast(removed_ids, ARRAY(BigInteger))),
+        )
+        esc_stmt = (
+            select(Escalation)
+            .join(Group, Group.id == Escalation.group_id)
+            .where(or_(direct_cond, org_conflict_cond))
+            .order_by(Escalation.id.asc())
+            .with_for_update(of=Escalation)
+        )
+    else:
+        esc_stmt = (
+            select(Escalation).where(direct_cond).order_by(Escalation.id.asc()).with_for_update()
+        )
+
+    candidate_escalations = list((await session.execute(esc_stmt)).scalars().all())
+    indirect_conflicts: list[Escalation] = []
+    changed = False
+    for esc in candidate_escalations:
+        if esc.group_id == group_id and esc.message_id == source_message_id:
+            esc.status = "closed"
+            esc.closed_reason = "retracted"
+            esc.closed_at = now
+            changed = True
+        else:
+            indirect_conflicts.append(esc)
+
+    if indirect_conflicts:
+        all_referenced_ids = list(
+            dict.fromkeys(iid for conf in indirect_conflicts for iid in conf.knowledge_item_ids)
+        )
+        active_ids: set[int] = set()
+        if all_referenced_ids:
+            active_rows = (
+                await session.execute(
+                    select(KnowledgeItem.id).where(
+                        KnowledgeItem.id.in_(all_referenced_ids),
+                        KnowledgeItem.superseded_by.is_(None),
+                        KnowledgeItem.removed_at.is_(None),
+                    )
+                )
+            ).scalars()
+            active_ids = set(active_rows.all())
+
+        for conf in indirect_conflicts:
+            remaining_active = [iid for iid in conf.knowledge_item_ids if iid in active_ids]
+            should_close = (
+                len(remaining_active) == 0 if is_core_conflict(conf) else len(remaining_active) < 2
+            )
+            if not should_close:
+                continue
+            conf.status = "closed"
+            conf.closed_reason = "retracted"
+            conf.closed_at = now
+            changed = True
+
+    if changed:
+        await session.flush()
+
+    return len(removed_ids)
 
 
 async def open_escalation(
@@ -275,6 +666,26 @@ async def open_escalations(
     return list((await session.execute(stmt)).scalars().all())
 
 
+async def list_escalations(
+    session: AsyncSession,
+    group_id: str,
+    *,
+    status: Literal["open", "closed", "all"] = "open",
+    kind: Literal["question", "conflict"] | None = None,
+    limit: int | None = None,
+) -> list[Escalation]:
+    """List escalations for a group filtered by status and optional kind."""
+    stmt = select(Escalation).where(Escalation.group_id == group_id)
+    if status != "all":
+        stmt = stmt.where(Escalation.status == status)
+    if kind is not None:
+        stmt = stmt.where(Escalation.kind == kind)
+    stmt = stmt.order_by(Escalation.id.asc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def close_escalation(
     session: AsyncSession,
     group_id: str,
@@ -282,6 +693,7 @@ async def close_escalation(
     *,
     reason: str,
     now: datetime,
+    closed_by: str | None = None,
 ) -> bool:
     """Close an open escalation once; returns False if already closed or foreign."""
     stmt = (
@@ -291,11 +703,236 @@ async def close_escalation(
             Escalation.group_id == group_id,
             Escalation.status == "open",
         )
-        .values(status="closed", closed_reason=reason, closed_at=now)
+        .values(status="closed", closed_reason=reason, closed_at=now, closed_by=closed_by)
         .returning(Escalation.id)
     )
     closed_id = (await session.execute(stmt)).scalar_one_or_none()
     return closed_id is not None
+
+
+async def dismiss_escalation(
+    session: AsyncSession,
+    group_id: str,
+    escalation_id: int,
+    *,
+    now: datetime,
+    actor_id: str | None = None,
+) -> Escalation:
+    """Dismiss an open escalation (idempotent on already-dismissed; 409 if closed otherwise)."""
+    stmt = (
+        select(Escalation)
+        .where(Escalation.id == escalation_id, Escalation.group_id == group_id)
+        .with_for_update()
+    )
+    esc = (await session.execute(stmt)).scalar_one_or_none()
+    if esc is None:
+        raise EscalationNotFoundError("escalation not found in this group")
+    if esc.status == "closed":
+        if esc.closed_reason == "dismissed":
+            return esc
+        raise EscalationAlreadyClosedError("escalation already closed")
+
+    esc.status = "closed"
+    esc.closed_reason = "dismissed"
+    esc.closed_at = now
+    esc.closed_by = actor_id
+    await session.flush()
+    return esc
+
+
+async def resolve_conflict(
+    session: AsyncSession,
+    group_id: str,
+    conflict_id: int,
+    *,
+    org_id: str,
+    action: Literal["choose_item", "confirm_core"],
+    winning_item_id: int | None = None,
+    now: datetime,
+    actor_id: str | None = None,
+) -> ResolvedConflictResult:
+    """Atomically resolve a local conflict without ever mutating sibling-group items.
+
+    Acquires row locks in strict canonical order:
+      1. `knowledge_items` (ascending id)
+      2. `escalations` (ascending id)
+    to avoid deadlocks with concurrent Undo, redaction, edits, or conflict resolutions.
+    """
+    preview = (
+        await session.execute(
+            select(Escalation).where(
+                Escalation.id == conflict_id,
+                Escalation.group_id == group_id,
+                Escalation.kind == "conflict",
+            )
+        )
+    ).scalar_one_or_none()
+    if preview is None:
+        raise ConflictNotFoundError("conflict not found in this group")
+
+    referenced_ids = sorted(set(preview.knowledge_item_ids))
+
+    # 1. Lock referenced knowledge_items first in ascending id order.
+    items_by_id: dict[int, KnowledgeItem] = {}
+    if referenced_ids:
+        locked_items = (
+            await session.execute(
+                select(KnowledgeItem)
+                .where(KnowledgeItem.id.in_(referenced_ids))
+                .order_by(KnowledgeItem.id.asc())
+                .with_for_update()
+            )
+        ).scalars()
+        items_by_id = {item.id: item for item in locked_items.all()}
+
+    # 2. Lock target conflict plus any open org conflicts overlapping referenced_ids
+    # in one ascending-id query so secondary conflict reconciliation never locks out of order.
+    if referenced_ids:
+        esc_stmt = (
+            select(Escalation)
+            .join(Group, Group.id == Escalation.group_id)
+            .where(
+                or_(
+                    and_(Escalation.id == conflict_id, Escalation.group_id == group_id),
+                    and_(
+                        Group.org_id == org_id,
+                        Escalation.kind == "conflict",
+                        Escalation.status == "open",
+                        Escalation.knowledge_item_ids.bool_op("&&")(
+                            cast(referenced_ids, ARRAY(BigInteger))
+                        ),
+                    ),
+                )
+            )
+            .order_by(Escalation.id.asc())
+            .with_for_update(of=Escalation)
+        )
+        locked_escs = list((await session.execute(esc_stmt)).scalars().all())
+        conflict = next((e for e in locked_escs if e.id == conflict_id), None)
+    else:
+        conflict = (
+            await session.execute(
+                select(Escalation)
+                .where(
+                    Escalation.id == conflict_id,
+                    Escalation.group_id == group_id,
+                    Escalation.kind == "conflict",
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+    if conflict is None:
+        raise ConflictNotFoundError("conflict not found in this group")
+    if conflict.status != "open":
+        raise ConflictAlreadyClosedError("conflict is already closed")
+
+    superseded_item_ids: list[int] = []
+    removed_item_ids: list[int] = []
+    unchanged_foreign_item_ids: list[int] = []
+
+    if action == "choose_item":
+        if is_core_conflict(conflict):
+            raise ConflictResolutionError("core_conflict_requires_confirm_core")
+        if winning_item_id is None or winning_item_id not in referenced_ids:
+            raise ConflictResolutionError("invalid_winning_item")
+        winner = items_by_id.get(winning_item_id)
+        if winner is None or winner.org_id != org_id:
+            raise ConflictResolutionError("invalid_winning_item")
+        if winner.superseded_by is not None or winner.removed_at is not None:
+            raise ConflictResolutionError("winning_item_inactive")
+
+        for other_id in referenced_ids:
+            if other_id == winner.id:
+                continue
+            other = items_by_id.get(other_id)
+            if other is None:
+                continue
+            is_active = other.superseded_by is None and other.removed_at is None
+            if other.group_id != group_id:
+                # Strict cross-group ownership: never mutate sibling groups' knowledge_items.
+                if is_active:
+                    unchanged_foreign_item_ids.append(other.id)
+                continue
+            if not is_active:
+                continue
+            if winner.group_id == group_id:
+                other.superseded_by = winner.id
+                superseded_item_ids.append(other.id)
+            else:
+                # Winner lives in a sibling group: soft-remove local loser instead of setting
+                # a cross-group superseded_by FK that ON DELETE SET NULL could resurrect.
+                other.removed_at = now
+                other.removed_by = actor_id
+                removed_item_ids.append(other.id)
+
+        resolution: dict[str, Any] = {
+            "action": "choose_item",
+            "winning_item_id": winner.id,
+            "superseded_item_ids": superseded_item_ids,
+            "removed_item_ids": removed_item_ids,
+            "unchanged_foreign_item_ids": unchanged_foreign_item_ids,
+        }
+        suggestion = build_clarification_suggestion(
+            topic=conflict.topic,
+            action="choose_item",
+            winning_statement=winner.statement,
+        )
+    else:
+        if not is_core_conflict(conflict):
+            raise ConflictResolutionError("not_a_core_conflict")
+        for iid in referenced_ids:
+            item = items_by_id.get(iid)
+            if item is None:
+                continue
+            is_active = item.superseded_by is None and item.removed_at is None
+            if item.group_id != group_id:
+                if is_active:
+                    unchanged_foreign_item_ids.append(item.id)
+                continue
+            if is_active:
+                item.removed_at = now
+                item.removed_by = actor_id
+                removed_item_ids.append(item.id)
+
+        details = conflict.conflict_details or {}
+        resolution = {
+            "action": "confirm_core",
+            "removed_item_ids": removed_item_ids,
+            "unchanged_foreign_item_ids": unchanged_foreign_item_ids,
+        }
+        suggestion = build_clarification_suggestion(
+            topic=conflict.topic,
+            action="confirm_core",
+            core_field=details.get("core_field"),
+            core_value=details.get("core_value"),
+        )
+
+    conflict.status = "closed"
+    conflict.closed_reason = "resolved"
+    conflict.closed_at = now
+    conflict.closed_by = actor_id
+    conflict.resolution = resolution
+    await session.flush()
+
+    inactivated_local_ids = [*superseded_item_ids, *removed_item_ids]
+    closed_related_ids: list[int] = []
+    if inactivated_local_ids:
+        closed_related_ids = await _close_conflicts_for_removed_items(
+            session,
+            org_id=org_id,
+            removed_item_ids=inactivated_local_ids,
+            reason="item_removed",
+            now=now,
+            closed_by=actor_id,
+            exclude_conflict_ids=(conflict.id,),
+        )
+
+    return ResolvedConflictResult(
+        conflict=conflict,
+        clarification_suggestion=suggestion,
+        closed_related_conflict_ids=closed_related_ids,
+    )
 
 
 async def close_escalation_by_message_seq(
@@ -341,6 +978,7 @@ async def open_org_conflicts_touching(
     item_ids: Iterable[int],
     *,
     exclude_group_id: str | None = None,
+    for_update: bool = False,
 ) -> list[Escalation]:
     """Return open conflict escalations in `org_id` overlapping `item_ids`."""
     target = list(dict.fromkeys(item_ids))
@@ -359,4 +997,6 @@ async def open_org_conflicts_touching(
     )
     if exclude_group_id is not None:
         stmt = stmt.where(Escalation.group_id != exclude_group_id)
+    if for_update:
+        stmt = stmt.with_for_update(of=Escalation)
     return list((await session.execute(stmt)).scalars().all())

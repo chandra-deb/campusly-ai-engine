@@ -22,7 +22,7 @@ class KnowledgeView:
     topic: str
     statement: str
     status: str  # 'answer' | 'pending'
-    source_message_id: UUID
+    source_message_id: UUID | None
     author_name: str
     stated_at: datetime
 
