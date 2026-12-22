@@ -107,15 +107,22 @@ def _format_activity(act: PublicActivity) -> str:
         lines.append(
             f"  Registration window: open={act.registration_open}, close={act.registration_close}"
         )
-    if act.max_participants is not None or act.remaining_spots is not None:
-        lines.append(
-            f"  Capacity: max={act.max_participants}, remaining={act.remaining_spots}, "
-            f"waitlist={act.has_waitlist} (len={act.waitlist_length})"
-        )
-    if act.registration_mode != "individual":
-        lines.append(
-            f"  Mode: {act.registration_mode} (team size {act.team_size_min}..{act.team_size_max})"
-        )
+    if act.registration_mode == "team":
+        if act.max_participants is not None or act.remaining_spots is not None:
+            lines.append(
+                f"  Capacity (teams): max={act.max_participants} teams, "
+                f"remaining={act.remaining_spots} teams, "
+                f"waitlist={act.has_waitlist} (len={act.waitlist_length} teams)"
+            )
+        lines.append(f"  Mode: team (team size {act.team_size_min}..{act.team_size_max})")
+    elif act.registration_mode == "walk_in":
+        lines.append("  Mode: walk_in (open entry, no advance registration required)")
+    else:
+        if act.max_participants is not None or act.remaining_spots is not None:
+            lines.append(
+                f"  Capacity: max={act.max_participants}, remaining={act.remaining_spots}, "
+                f"waitlist={act.has_waitlist} (len={act.waitlist_length})"
+            )
     if act.stamp_rules:
         lines.append(f"  Stamp rules: {'; '.join(act.stamp_rules)}")
     return "\n".join(lines)
