@@ -35,6 +35,7 @@
 
 - **Who can enable the assistant or link/unlink activities:**
   - Active **organization president** (real or acting) of the activity's organization, **OR** the **creator of that activity** (`activity.created_by == current_user.id`).
+  - Non-president activity creators may enable the assistant only for groups that link at least one activity they created; org-wide assistant enablement without linked activities (`activity_ids: []`) requires an active organization president.
   - Mutating an existing group (`enable`, `link`, `unlink`) ALSO requires the caller to be a Messaging group **`manager`** (`isLeader === true`).
 - **Same-organization isolation:**
   - All linked activities in a group must belong to the **same `org_id`**. In the UI, once the user selects one activity in `create-group.vue` (or once `group.orgId` is set in `group-info.vue`), filter or disable activities from other organizations so users never hit `409`.
@@ -215,6 +216,8 @@ All paths are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), authenticated wit
 ```
 - `kind` values match `PersonalStatusKind` in `src/modules/chat/models/chat.types.ts` 1:1:
   - `'checked-in' | 'check-in-open' | 'registered' | 'waitlist' | 'not-registered'`
+- Multi-session / multi-window activities prioritize `'check-in-open'` whenever an active attendance window has not yet been scanned by the viewer (even if an earlier window/session was checked in), and priority activities compute waitlist ranks using the canonical priority allocation order.
+- `PENDING_APPROVAL` and `PENDING_PRIORITY` individual registrations map to `kind: 'registered'` with labels `"Pending approval"` / `"Pending allocation"`; non-student/organizer accounts return `kind: 'not-registered'` (`"Organizer / non-student account"`).
 - Only covers linked activities with visible status (`PUBLISHED`, `ACTIVE`, `COMPLETED`). Returns `404` for non-members.
 
 ### 3.7 `GET /messaging/activities/{activity_id}/groups`
@@ -261,7 +264,7 @@ All paths are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), authenticated wit
    - Extend `ChatGroup`: add `assistantEnabled?: boolean`, `orgNumericId?: number | null`, `orgName?: string | null`.
    - Add `enableAssistant(conversationId: string, input: { orgId?: number; activityIds?: number[]; mode?: AssistantMode }): Promise<void>` on `ChatRepository` (and mirror cleanly in `MockChatRepository`).
 5. **`src/modules/chat/data/api/chat.repository.api.ts`**
-   - Map `LinkedActivitySummaryResponse` and `EligibleActivityResponse` into `ChatActivity` using a small helper (`dateLabel` formatted from `start_date`/`end_date`, `venue: item.venue ?? 'TBD'`, `orgId: 'org-' + item.org_id`).
+   - Map `LinkedActivitySummaryResponse` and `EligibleActivityResponse` into `ChatActivity` using a small helper (`dateLabel` formatted from `start_date`/`end_date`, `venue: item.venue ?? 'TBD'`, `orgId: 'org-' + item.org_id`, defaulting `description: ''` when mapping `LinkedActivitySummaryResponse` which omits `description`).
    - Implement `listEditableActivities()` → `GET /messaging/assistant/eligible-activities` (gracefully returning `[]` on `404`/`503`).
    - Update `createGroup(input)` → forward `activity_ids`, `enable_assistant`, `assistant_mode` (and optional `org_id`).
    - Implement `enableAssistant(cid, input)` → `POST /messaging/groups/{cid}/assistant/enable` + emit `conversation-changed`.
@@ -280,7 +283,7 @@ All paths are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), authenticated wit
 ### Layer 3 — UI Components & Pages
 6. **`src/modules/chat/pages/create-group.vue`**
    - Lift the `if (!isMock)` early-return in `load()` (`lines 32-37`) and call `repo.listEditableActivities()` in live mode too.
-   - Lift `v-if="isMock"` (`line 152`) to `v-if="isMock || loading || activities.length > 0"` so eligible organizers see the activity picker and an **"Enable Group Assistant"** toggle (auto-enabled when ≥ 1 activity is picked; optional toggle when eligible!), while regular students (`activities.length === 0`) keep the clean casual-group form.
+   - Lift `v-if="isMock"` (`line 152`) to `v-if="isMock || loading || activities.length > 0"` so eligible organizers see the activity picker and an **"Enable Group Assistant"** toggle (auto-enabled when ≥ 1 activity is picked; note that `enable_assistant: true` requires either ≥ 1 selected activity or an explicit `org_id`, and org-wide `activity_ids: []` requires an active org president), while regular students (`activities.length === 0`) keep the clean casual-group form.
    - **Single-org selection guard:** Once 1 activity is selected, dim/disable activities from other `orgId`s with a subtle hint (`Same organization only`).
    - Update `pendingKeyFingerprint` (`line 62`) to include `selectedIds.value.join(',')`, `enableAssistant.value`, and `assistantMode.value`.
    - Pass `activityIds: selectedIds.value`, `enableAssistant: enableAssistant.value`, `assistantMode: assistantMode.value` to `repo.createGroup(...)`.
@@ -299,7 +302,7 @@ All paths are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), authenticated wit
 
 ## 5. UniApp & Verification Guardrails
 
-- Follow `Campusly-Frontend/AGENTS.md` Android V8 guardrails (no `window.*`, `document.*`, `new URL`, `AbortSignal.timeout`, or `replaceAll` in shared files).
+- Follow `cams-h5/AGENTS.md` Android V8 guardrails (no `window.*`, `document.*`, `new URL`, `AbortSignal.timeout`, or `replaceAll` in shared files).
 - Run all required checks on a clean diff before handoff:
   ```bash
   npm run type-check
@@ -318,4 +321,4 @@ All paths are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), authenticated wit
 
 ## 6. Ready-to-Use Prompt for `cams-h5` M3 Implementation
 
-> Implement the M3 assistant enablement, linked activities, private viewer status bar, and activity-group card wiring in `~/Projects/cams-h5` (branch from `grp-h5-assistant` atop the M2 Leader Panel wiring). First read `~/Projects/campusly-ai-engine/docs/guides/frontend-m3-group-assistant-guide.md` and `Campusly-Frontend/AGENTS.md`. Do not duplicate existing components or call `campusly-ai-engine` directly. Specifically: add the 6 M3 Core endpoints to `api.constants.ts`, `chat.models.ts`, `chat.api.ts`, `chat.types.ts`, and `chat.repository.api.ts` (keeping `MockChatRepository` in sync); update `create-group.vue` to load eligible activities, enforce single-org selection, pass `activity_ids`/`enable_assistant`/`assistant_mode`, and include them in `pendingKeyFingerprint`; update `group-info.vue` to lift `<LinkedActivities />` out of `isMock`, add the **"Enable Group Assistant"** card for eligible leaders on non-assistant groups, and avoid calling `/assistant/*` proxy routes on casual non-assistant groups; update `room.vue` to lift `.activity-bar` out of `isMock` backed by `GET /messaging/groups/{cid}/viewer-statuses` with graceful fallback and hide assistant banners on casual groups; wire `getActivityGroupPreview`/`openActivityGroup` for `activity-group-card.vue`. Add unit tests in `src/modules/chat/tests/api.repository.test.mjs` and verify with `npm run type-check`, `npm test`, `npm run test:push`, and `npm run build:h5`. Do not push, merge, or edit `CAMS` or `campusly-ai-engine`.
+> Implement the M3 assistant enablement, linked activities, private viewer status bar, and activity-group card wiring in `~/Projects/cams-h5` (branch from `grp-h5-assistant` atop the M2 Leader Panel wiring). First read `~/Projects/campusly-ai-engine/docs/guides/frontend-m3-group-assistant-guide.md` and `cams-h5/AGENTS.md`. Do not duplicate existing components or call `campusly-ai-engine` directly. Specifically: add the 6 M3 Core endpoints to `api.constants.ts`, `chat.models.ts`, `chat.api.ts`, `chat.types.ts`, and `chat.repository.api.ts` (keeping `MockChatRepository` in sync); update `create-group.vue` to load eligible activities, enforce single-org selection, pass `activity_ids`/`enable_assistant`/`assistant_mode`, and include them in `pendingKeyFingerprint`; update `group-info.vue` to lift `<LinkedActivities />` out of `isMock`, add the **"Enable Group Assistant"** card for eligible leaders on non-assistant groups, and avoid calling `/assistant/*` proxy routes on casual non-assistant groups; update `room.vue` to lift `.activity-bar` out of `isMock` backed by `GET /messaging/groups/{cid}/viewer-statuses` with graceful fallback and hide assistant banners on casual groups; wire `getActivityGroupPreview`/`openActivityGroup` for `activity-group-card.vue`. Add unit tests in `src/modules/chat/tests/api.repository.test.mjs` and verify with `npm run type-check`, `npm test`, `npm run test:push`, and `npm run build:h5`. Do not push, merge, or edit `CAMS` or `campusly-ai-engine`.
