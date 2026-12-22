@@ -7,11 +7,12 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import BigInteger, cast, select, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campusly_ai.db.models import Escalation, KnowledgeItem
+from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.messaging.models import ChatMessage
 
 
@@ -332,3 +333,30 @@ async def conflicts_touching(
         return []
     open_conflicts = await open_escalations(session, group_id, kind="conflict")
     return [esc for esc in open_conflicts if target.intersection(esc.knowledge_item_ids)]
+
+
+async def open_org_conflicts_touching(
+    session: AsyncSession,
+    org_id: str,
+    item_ids: Iterable[int],
+    *,
+    exclude_group_id: str | None = None,
+) -> list[Escalation]:
+    """Return open conflict escalations in `org_id` overlapping `item_ids`."""
+    target = list(dict.fromkeys(item_ids))
+    if not target:
+        return []
+    stmt = (
+        select(Escalation)
+        .join(Group, Group.id == Escalation.group_id)
+        .where(
+            Group.org_id == org_id,
+            Escalation.kind == "conflict",
+            Escalation.status == "open",
+            Escalation.knowledge_item_ids.bool_op("&&")(cast(target, ARRAY(BigInteger))),
+        )
+        .order_by(Escalation.id.asc())
+    )
+    if exclude_group_id is not None:
+        stmt = stmt.where(Escalation.group_id != exclude_group_id)
+    return list((await session.execute(stmt)).scalars().all())
