@@ -37,7 +37,19 @@ from tests.fakes.model import FakeGateway
 from tests.keys import generate_keypair
 
 T0 = datetime(2026, 12, 22, 15, 0, 0, tzinfo=UTC)
-MESSAGING_REPO = Path(__file__).resolve().parents[3] / "campusly-messaging-engine"
+
+
+def _locate_messaging_repo() -> Path | None:
+    env_path = os.environ.get("CAMPUSLY_MESSAGING_REPO")
+    candidates: list[Path] = []
+    if env_path:
+        candidates.append(Path(env_path))
+    parent = Path(__file__).resolve().parents[3]
+    candidates.extend([parent / "campusly-messaging-engine", parent / "campusly-messaging"])
+    for candidate in candidates:
+        if (candidate / "cmd" / "messaging").exists():
+            return candidate
+    return None
 
 
 def _make_deps(
@@ -424,13 +436,14 @@ def _mint_messaging_token(
     )
 
 
-def _locate_go_and_messaging() -> str | None:
+def _locate_go_and_messaging() -> tuple[str, Path] | None:
     go_bin = shutil.which("go") or (
         "/home/reefat/.local/bin/go" if Path("/home/reefat/.local/bin/go").exists() else None
     )
-    if go_bin is None or not MESSAGING_REPO.exists():
+    repo = _locate_messaging_repo()
+    if go_bin is None or repo is None:
         return None
-    return go_bin
+    return go_bin, repo
 
 
 async def test_live_real_messaging_schema_v6_410_cursor_expired_e2e(
@@ -440,15 +453,16 @@ async def test_live_real_messaging_schema_v6_410_cursor_expired_e2e(
     tmp_path: Path,
 ) -> None:
     """Real unmodified `campusly-messaging` binary E2E for F8 410 cursor_expired recovery."""
-    go_bin = await asyncio.to_thread(_locate_go_and_messaging)
-    if go_bin is None:
-        pytest.skip("go toolchain or sibling campusly-messaging-engine repo unavailable")
+    located = await asyncio.to_thread(_locate_go_and_messaging)
+    if located is None:
+        pytest.skip("go toolchain or sibling campusly-messaging repo unavailable")
+    go_bin, messaging_repo = located
 
     msg_binary = tmp_path / "messaging-bin"
     build = await asyncio.to_thread(
         subprocess.run,
         [go_bin, "build", "-o", str(msg_binary), "./cmd/messaging"],
-        cwd=str(MESSAGING_REPO),
+        cwd=str(messaging_repo),
         capture_output=True,
         text=True,
         check=False,

@@ -14,7 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.agents.context import DraftTurn, LedGroupSummary
-from campusly_ai.agents.draft_reply import DraftScopeError, generate_draft_reply
+from campusly_ai.agents.draft_reply import (
+    DraftResyncInProgressError,
+    DraftScopeError,
+    generate_draft_reply,
+)
 from campusly_ai.agents.gateway import ModelError, ModelGateway
 from campusly_ai.api.groups import AuthError, require_scope
 from campusly_ai.auth.core_tokens import CoreClaims
@@ -233,6 +237,13 @@ async def create_draft_reply(
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"error": exc.code},
+            headers=_NO_STORE_HEADERS,
+        )
+    except DraftResyncInProgressError as exc:
+        logger.warning("draft_reply_unavailable reason=%s", exc.reason)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": "draft_unavailable"},
             headers=_NO_STORE_HEADERS,
         )
     except (CoreUnavailable, ModelError, TimeoutError) as exc:

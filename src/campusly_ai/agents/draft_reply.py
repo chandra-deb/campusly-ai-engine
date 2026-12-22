@@ -62,6 +62,35 @@ class DraftScopeError(Exception):
         self.code = code
 
 
+class DraftResyncInProgressError(Exception):
+    """Raised when a participating group or same-org group is still undergoing F8 resync."""
+
+    def __init__(self, reason: str = "resync_in_progress") -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+async def _assert_no_org_resync(
+    session: AsyncSession,
+    allowed_org_ids: frozenset[str],
+) -> None:
+    """Fail closed if any group in `allowed_org_ids` currently has `needs_resync=True`."""
+    if not allowed_org_ids:
+        return
+    resyncing_gid = (
+        await session.execute(
+            select(Group.id)
+            .where(
+                Group.org_id.in_(allowed_org_ids),
+                Group.needs_resync.is_(True),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if resyncing_gid is not None:
+        raise DraftResyncInProgressError("org_resync_in_progress")
+
+
 @dataclass(frozen=True)
 class DraftSource:
     """Validated source attribution returned to Core/H5 (never exposes messageId or author_sub)."""
@@ -488,20 +517,26 @@ async def generate_draft_reply(
             .scalars()
             .all()
         )
+        db_group_by_id = {g.id: g for g in db_groups}
+        for gid, db_grp in db_group_by_id.items():
+            claimed = requested_by_id[gid]
+            if db_grp.org_id != claimed.org_id:
+                raise DraftScopeError("org_mismatch")
 
-    db_group_by_id = {g.id: g for g in db_groups}
-    for gid, db_grp in db_group_by_id.items():
-        claimed = requested_by_id[gid]
-        if db_grp.org_id != claimed.org_id:
-            raise DraftScopeError("org_mismatch")
+        # Fail closed if ANY claimed led group is absent locally so Core's 409 self-heal triggers.
+        if len(db_group_by_id) != len(requested_ids):
+            raise DraftScopeError("group_not_synced")
 
-    # Fail closed if ANY claimed led group is absent locally so Core's 409 self-heal triggers.
-    if len(db_group_by_id) != len(requested_ids):
-        raise DraftScopeError("group_not_synced")
+        verified_groups = [requested_by_id[gid] for gid in requested_ids]
+        verified_group_ids = frozenset(g.group_id for g in verified_groups)
+        allowed_org_ids = frozenset(db_group_by_id[g.group_id].org_id for g in verified_groups)
 
-    verified_groups = [requested_by_id[gid] for gid in requested_ids]
-    verified_group_ids = frozenset(g.group_id for g in verified_groups)
-    allowed_org_ids = frozenset(db_group_by_id[g.group_id].org_id for g in verified_groups)
+        # Fail closed if any claimed led group or same-org sibling group is mid-F8-resync
+        # so recalled/stale knowledge cannot be served while missed redactions are still scanning.
+        if any(db_grp.needs_resync for db_grp in db_group_by_id.values()):
+            raise DraftResyncInProgressError("led_group_resync_in_progress")
+        await _assert_no_org_resync(session, allowed_org_ids)
+
     group_names = {g.group_id: g.name for g in verified_groups}
 
     covered_activity_ids = list(
@@ -535,6 +570,7 @@ async def generate_draft_reply(
     # 3. Load local led-group knowledge + verified same-org sibling activity knowledge
     #    (activity_id IS NOT NULL only!) + touching open conflicts in one short read session.
     async with session_factory() as session:
+        await _assert_no_org_resync(session, allowed_org_ids)
         led_rows = list(
             (
                 await session.execute(
@@ -646,6 +682,7 @@ async def generate_draft_reply(
 
         if same_org_by_org:
             async with session_factory() as session:
+                await _assert_no_org_resync(session, allowed_org_ids)
                 for oid, aids in same_org_by_org.items():
                     more_items = await active_org_activity_items(
                         session,
