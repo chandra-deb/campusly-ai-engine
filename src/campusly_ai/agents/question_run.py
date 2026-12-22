@@ -20,7 +20,7 @@ from campusly_ai.agents.validation import build_message_metadata, validate_answe
 from campusly_ai.core.models import PublicActivity
 from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
-from campusly_ai.execution.queue import Lease
+from campusly_ai.execution.queue import GroupResyncInProgressError, Lease
 from campusly_ai.knowledge.store import (
     active_items,
     active_org_activity_items,
@@ -75,6 +75,8 @@ async def _load_active_group(deps: Deps, group_id: str, *, now: datetime) -> Gro
         return None
     if group.mode == "off":
         return None
+    if group.needs_resync:
+        raise GroupResyncInProgressError(group.id)
     if group.paused_until is not None and group.paused_until > now:
         return None
     return group

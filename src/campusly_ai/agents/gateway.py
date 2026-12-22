@@ -7,10 +7,17 @@ from typing import Protocol
 
 from campusly_ai.agents.context import (
     ActivityLookupResult,
+    ActivityRecheckContext,
+    DraftReplyContext,
     LeaderStatementContext,
     QuestionContext,
 )
-from campusly_ai.agents.decisions import AnswerDecision, KnowledgeDecision
+from campusly_ai.agents.decisions import (
+    ActivityRecheckDecision,
+    AnswerDecision,
+    DraftReplyDecision,
+    KnowledgeDecision,
+)
 
 ActivityLookupFn = Callable[[str], Awaitable[list[ActivityLookupResult]]]
 
@@ -46,4 +53,20 @@ class ModelGateway(Protocol):
         ctx: LeaderStatementContext,
     ) -> KnowledgeDecision:
         """Extract knowledge updates, resolved escalations, and conflicts from a leader message."""
+        ...
+
+    async def draft_reply(
+        self,
+        ctx: DraftReplyContext,
+        *,
+        lookup: ActivityLookupFn,
+    ) -> DraftReplyDecision:
+        """Draft a grounded reply for a leader answering a private student DM."""
+        ...
+
+    async def recheck_activity_conflicts(
+        self,
+        ctx: ActivityRecheckContext,
+    ) -> ActivityRecheckDecision:
+        """Compare updated live Core activity details against local knowledge & Core conflicts."""
         ...

@@ -1,0 +1,35 @@
+=== M4a Cross-Repo Conformance at Campusly-Core 76dbd481 + campusly-ai-engine 31af467 ===
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> c5e03ff420fe, make activity dates optional and move location to sessions
+INFO  [alembic.runtime.migration] Running upgrade c5e03ff420fe -> bf7eb0e170f0, add competition models and required_platform_for_competition
+INFO  [alembic.runtime.migration] Running upgrade bf7eb0e170f0 -> 10f941a8ba59, Add PlatformType enum
+INFO  [alembic.runtime.migration] Running upgrade 10f941a8ba59 -> 50e4ef1f1990, add_dual_path_registration
+INFO  [alembic.runtime.migration] Running upgrade 50e4ef1f1990 -> 888d1eb84c04, update registrationstatus enum
+INFO  [alembic.runtime.migration] Running upgrade 888d1eb84c04 -> 1bcc9df9ecaf, add questionnaire answers to waitlist
+INFO  [alembic.runtime.migration] Running upgrade 1bcc9df9ecaf -> ebef0df94f5b, Add reviewer_emails to Activity
+INFO  [alembic.runtime.migration] Running upgrade ebef0df94f5b -> a7c3d91e5b20, add student blocks (batches, blocks, activity serves)
+INFO  [alembic.runtime.migration] Running upgrade a7c3d91e5b20 -> d41c82f790ab, Shared major and academic-level deferred allocation.
+INFO  [alembic.runtime.migration] Running upgrade d41c82f790ab -> e93f1a6b2c04, Campus writing foundation.
+INFO  [alembic.runtime.migration] Running upgrade e93f1a6b2c04 -> f24a7b9c103e, Remove unused post titles.
+INFO  [alembic.runtime.migration] Running upgrade f24a7b9c103e -> b8c4f2d9a6e1, add special student checks (activity-wide)
+INFO  [alembic.runtime.migration] Running upgrade b8c4f2d9a6e1 -> c9d4e7a1b2f3, allow president special marks without a window
+INFO  [alembic.runtime.migration] Running upgrade c9d4e7a1b2f3 -> e81f0ac2d903, Add synchronous team registration, history, audit, retries and DB backstops.
+INFO  [alembic.runtime.migration] Running upgrade e81f0ac2d903 -> f271a6c84e90, Give team audit history an insertion order independent of UUID/timestamp ties.
+INFO  [alembic.runtime.migration] Running upgrade f271a6c84e90 -> b5e9f2a4c7d1, Harden team-invariant backstops on already-deployed databases.
+INFO  [alembic.runtime.migration] Running upgrade b5e9f2a4c7d1 -> 4d9ba5fe3c17, Add walk-in activity entry mode and registration source.
+INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> 7c1f2d9e4a6b, Add acting-president flag to organization roles.
+INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> c8a3f1e29b40, Add messaging groups, revocable invites, and leased invite redemptions tables.
+INFO  [alembic.runtime.migration] Running upgrade c8a3f1e29b40, 7c1f2d9e4a6b -> b149c3c131e5, Merge messaging and acting president migrations
+INFO  [alembic.runtime.migration] Running upgrade b149c3c131e5 -> d4f8a1c3e209, Add AI assistant org/activity bindings and leader notification idempotency table.
+PASS [1/9] Core sweep_unsynced_assistant_groups -> live PUT /v1/groups/{id} (204) + PATCH /settings (200) + DB synced
+PASS [2/9] Core sweep retry against real AI Engine idempotent PUT reconciles stale 'auto' -> 'off' via PATCH /settings
+PASS [3/9] GET /api/messaging/assistant/led-groups -> managed group + Cache-Control: no-store
+PASS [4/9] POST /api/messaging/assistant/draft-reply (student) -> 403 not_a_group_leader + no-store
+PASS [5/9] POST /api/messaging/assistant/draft-reply -> live bidirectional Ed25519 + extra='forbid' public activity
+WARNI [app.ai.client] AI Engine draft_reply unavailable: status=503
+PASS [6/9] Real AI Engine needs_resync=True -> Core POST /draft-reply fails closed 503 draft_unavailable + recovers on clear
+PASS [7/9] POST /api/messaging/assistant/draft-reply -> live 409 group_not_synced self-heal + retry (200)
+PASS [8/9] PATCH /api/activities/{id}/registration-close -> live POST /v1/activities/{id}/recheck-conflicts (202) + activity_recheck run queued
+PASS [9/9] GET /readyz (200 ready) & GET /metrics (draft_replies=3, rechecks_enqueued=1)
+M4A_CROSS_REPO_CONTRACT_CONFORMANCE=PASS (9/9 checks over live loopback TCP)
