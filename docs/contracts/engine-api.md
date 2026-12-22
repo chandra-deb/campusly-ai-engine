@@ -284,7 +284,7 @@ Every non-silent student question reply posted via `POST /v1/conversations/{conv
 - **Privacy & Trust Invariants:**
   - Synchronous bounded call (`draft_reply_timeout_seconds <= 22s`, strictly below Core's `25s` read timeout).
   - Never calls Messaging (never joins, reads, or posts in DMs), never creates `runs` rows, never persists or logs DM text, and never holds a DB transaction open across Core/LLM I/O.
-  - Verifies every claimed `led_groups` entry against local `groups` (rejecting any org mismatch with `409 {"error": "org_mismatch"}` and any unsynced group with `409 {"error": "group_not_synced"}`).
+  - Verifies every claimed `led_groups` entry against local `groups` (rejecting any org mismatch with `409 {"error": "org_mismatch"}`, any unsynced group with `409 {"error": "group_not_synced"}`, and failing closed with `503 {"error": "draft_unavailable"}` whenever any claimed led group or same-org group has `needs_resync=True`, re-checked inside every knowledge-read session so stale/recalled knowledge cannot be served mid-F8 recovery).
   - Loads local active knowledge for `led_groups` plus verified same-org sibling activity knowledge (`activity_id IS NOT NULL` only; sibling group-wide `activity_id IS NULL` items are never loaded).
   - Strips `source_message_id` and `author_sub` everywhere; strips sibling author/group identifiers from both prompt context (`group_id=""`) and returned sources (`"Organizer note · <Activity>"`, `group_id: null`), and strips non-led sibling `conflict_details`.
 - **Body (`DraftReplyInput`, `extra="forbid"`):**
@@ -328,7 +328,7 @@ Every non-silent student question reply posted via `POST /v1/conversations/{conv
 ```
   - `outcome`: `"answer" | "undecided" | "confirming" | "public-only" | "ambiguous" | "unanswered" | "decline"`.
   - `can_save_to_knowledge`: `true` when `outcome` is `"unanswered"`, `"ambiguous"`, or `"undecided"`; `false` otherwise.
-- **Errors:** `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}`, `409 {"error": "org_mismatch" | "group_not_synced"}`, `422`, `429 {"error": "rate_limited"}`, `503 {"error": "assistant_busy" | "draft_unavailable"}`.
+- **Errors:** `401 {"error": "unauthorized"}`, `403 {"error": "forbidden"}`, `409 {"error": "org_mismatch" | "group_not_synced"}`, `422`, `429 {"error": "rate_limited"}`, `503 {"error": "assistant_busy" | "draft_unavailable"}` (`draft_unavailable` includes fail-closed rejection while any participating or same-org group has `needs_resync=True`).
 
 ### `POST /v1/activities/{activity_id}/recheck-conflicts`
 - **Scope:** `activities:recheck`.
@@ -341,7 +341,7 @@ Every non-silent student question reply posted via `POST /v1/conversations/{conv
   "activity_version": "pub-a1b2c3d4e5f60718"
 }
 ```
-- **Behavior:** Discovers the union of registered non-`off` groups in `org_id` matching `group_ids` plus any registered non-`off` group in `org_id` holding active `knowledge_items` or open `conflict` `escalations` for `activity_id`. Enqueues/coalesces one `kind="activity_recheck"` run per target group via partial unique index `uq_runs_pending_activity_recheck` (`not_before = now + recheck_coalesce_seconds`) and returns immediately without calling the LLM on Core's HTTP path.
+- **Behavior:** Discovers the union of registered non-`off` groups in `org_id` matching `group_ids` plus any registered non-`off` group in `org_id` holding active `knowledge_items` or open `conflict` `escalations` for `activity_id`. Enqueues/coalesces one `kind="activity_recheck"` run per target group via partial unique index `uq_runs_pending_activity_recheck` (`not_before = now + recheck_coalesce_seconds`) and returns immediately without calling the LLM on Core's HTTP path. While a target group has `needs_resync=True`, `claim_next` holds the queued run pending and `run_activity_recheck` fails closed (`GroupResyncInProgressError`, deferred by the worker without burning attempts or mutating escalations) until F8 history/redaction catch-up clears `needs_resync=False`.
 - **Response `202 Accepted` (`RecheckActivityOut`):**
 ```json
 {

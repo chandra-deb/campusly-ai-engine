@@ -1,4 +1,4 @@
-=== M4a Cross-Repo Conformance at Campusly-Core bd4547b + campusly-ai-engine 83a92de ===
+=== M4a Cross-Repo Conformance at Campusly-Core 76dbd481 + campusly-ai-engine 31af467 ===
 INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
 INFO  [alembic.runtime.migration] Will assume transactional DDL.
 INFO  [alembic.runtime.migration] Running upgrade  -> c5e03ff420fe, make activity dates optional and move location to sessions
@@ -22,11 +22,14 @@ INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> 7c1f2d9e4a6b, 
 INFO  [alembic.runtime.migration] Running upgrade 4d9ba5fe3c17 -> c8a3f1e29b40, Add messaging groups, revocable invites, and leased invite redemptions tables.
 INFO  [alembic.runtime.migration] Running upgrade c8a3f1e29b40, 7c1f2d9e4a6b -> b149c3c131e5, Merge messaging and acting president migrations
 INFO  [alembic.runtime.migration] Running upgrade b149c3c131e5 -> d4f8a1c3e209, Add AI assistant org/activity bindings and leader notification idempotency table.
-PASS [1/7] Core sweep_unsynced_assistant_groups -> live PUT /v1/groups/{id} (204) + DB synced
-PASS [2/7] GET /api/messaging/assistant/led-groups -> managed group + Cache-Control: no-store
-PASS [3/7] POST /api/messaging/assistant/draft-reply (student) -> 403 not_a_group_leader + no-store
-PASS [4/7] POST /api/messaging/assistant/draft-reply -> live bidirectional Ed25519 + extra='forbid' public activity
-PASS [5/7] POST /api/messaging/assistant/draft-reply -> live 409 group_not_synced self-heal + retry (200)
-PASS [6/7] PATCH /api/activities/{id}/registration-close -> live POST /v1/activities/{id}/recheck-conflicts (202) + activity_recheck run queued
-PASS [7/7] GET /readyz (200 ready) & GET /metrics (draft_replies=2, rechecks_enqueued=1)
-M4A_CROSS_REPO_CONTRACT_CONFORMANCE=PASS (7/7 checks over live loopback TCP)
+PASS [1/9] Core sweep_unsynced_assistant_groups -> live PUT /v1/groups/{id} (204) + PATCH /settings (200) + DB synced
+PASS [2/9] Core sweep retry against real AI Engine idempotent PUT reconciles stale 'auto' -> 'off' via PATCH /settings
+PASS [3/9] GET /api/messaging/assistant/led-groups -> managed group + Cache-Control: no-store
+PASS [4/9] POST /api/messaging/assistant/draft-reply (student) -> 403 not_a_group_leader + no-store
+PASS [5/9] POST /api/messaging/assistant/draft-reply -> live bidirectional Ed25519 + extra='forbid' public activity
+WARNI [app.ai.client] AI Engine draft_reply unavailable: status=503
+PASS [6/9] Real AI Engine needs_resync=True -> Core POST /draft-reply fails closed 503 draft_unavailable + recovers on clear
+PASS [7/9] POST /api/messaging/assistant/draft-reply -> live 409 group_not_synced self-heal + retry (200)
+PASS [8/9] PATCH /api/activities/{id}/registration-close -> live POST /v1/activities/{id}/recheck-conflicts (202) + activity_recheck run queued
+PASS [9/9] GET /readyz (200 ready) & GET /metrics (draft_replies=3, rechecks_enqueued=1)
+M4A_CROSS_REPO_CONTRACT_CONFORMANCE=PASS (9/9 checks over live loopback TCP)
