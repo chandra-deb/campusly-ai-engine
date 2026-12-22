@@ -8,12 +8,17 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from campusly_ai.agents.context import EscalationView, KnowledgeView, QuestionContext
+from campusly_ai.agents.context import (
+    ActivityLookupResult,
+    EscalationView,
+    KnowledgeView,
+    QuestionContext,
+)
 from campusly_ai.agents.copy import UNKNOWN_NAME
 from campusly_ai.agents.decisions import Outcome
 from campusly_ai.agents.validation import build_message_metadata, validate_answer
 from campusly_ai.core.models import PublicActivity
-from campusly_ai.db.models import Group, KnowledgeItem
+from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import Lease
 from campusly_ai.knowledge.store import (
@@ -21,6 +26,7 @@ from campusly_ai.knowledge.store import (
     active_org_activity_items,
     open_escalation,
     open_escalations,
+    open_org_conflicts_touching,
 )
 from campusly_ai.messaging.client import MessagingConflict
 
@@ -44,6 +50,19 @@ def _to_knowledge_view(
         source_message_id=item.source_message_id,
         author_name=names.get(item.author_sub, UNKNOWN_NAME),
         stated_at=item.stated_at,
+    )
+
+
+def _to_escalation_view(esc: Escalation) -> EscalationView:
+    return EscalationView(
+        id=esc.id,
+        kind=esc.kind,
+        topic=esc.topic,
+        message_id=esc.message_id,
+        message_seq=esc.message_seq,
+        activity_id=esc.activity_id,
+        knowledge_item_ids=list(esc.knowledge_item_ids),
+        conflict_details=esc.conflict_details,
     )
 
 
@@ -79,7 +98,7 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
         return
     leader_subs = {leader.sub for leader in group_ctx.leaders}
 
-    # Load local knowledge + open escalations in a short DB transaction
+    # Load local knowledge + open escalations (including same-org conflicts touching visible items)
     async with deps.session_factory() as session:
         local_items = await active_items(session, group.id)
         org_items = await active_org_activity_items(
@@ -89,6 +108,12 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
             exclude_group_id=group.id,
         )
         open_escs = await open_escalations(session, group.id)
+        org_conflicts = await open_org_conflicts_touching(
+            session,
+            group.org_id,
+            [k.id for k in [*local_items, *org_items]],
+            exclude_group_id=group.id,
+        )
 
     # Fetch covered published activities in parallel
     activity_results = (
@@ -141,34 +166,13 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
 
     knowledge_views = [_to_knowledge_view(item, names) for item in local_items]
     org_knowledge_views = [_to_knowledge_view(item, names) for item in org_items]
-    open_questions = [
-        EscalationView(
-            id=e.id,
-            kind=e.kind,
-            topic=e.topic,
-            message_id=e.message_id,
-            message_seq=e.message_seq,
-            activity_id=e.activity_id,
-            knowledge_item_ids=list(e.knowledge_item_ids),
-            conflict_details=e.conflict_details,
-        )
-        for e in open_escs
-        if e.kind == "question"
-    ]
-    open_conflicts = [
-        EscalationView(
-            id=e.id,
-            kind=e.kind,
-            topic=e.topic,
-            message_id=e.message_id,
-            message_seq=e.message_seq,
-            activity_id=e.activity_id,
-            knowledge_item_ids=list(e.knowledge_item_ids),
-            conflict_details=e.conflict_details,
-        )
-        for e in open_escs
-        if e.kind == "conflict"
-    ]
+    open_questions = [_to_escalation_view(e) for e in open_escs if e.kind == "question"]
+    open_conflicts = [_to_escalation_view(e) for e in open_escs if e.kind == "conflict"]
+    seen_conflict_ids = {c.id for c in open_conflicts}
+    for org_conf in org_conflicts:
+        if org_conf.id not in seen_conflict_ids:
+            open_conflicts.append(_to_escalation_view(org_conf))
+            seen_conflict_ids.add(org_conf.id)
 
     ctx = QuestionContext(
         org_id=group.org_id,
@@ -187,8 +191,18 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
 
     looked_up: dict[int, PublicActivity] = {}
     extra_org_knowledge: list[KnowledgeView] = []
+    extra_open_conflicts: list[EscalationView] = []
+    known_org_knowledge_ids = {v.id for v in org_knowledge_views}
+    org_items_by_activity: dict[int, list[KnowledgeView]] = {}
+    for view in org_knowledge_views:
+        if view.activity_id is not None:
+            org_items_by_activity.setdefault(view.activity_id, []).append(view)
+    conflicts_by_item_id: dict[int, list[EscalationView]] = {}
+    for conf in open_conflicts:
+        for kid in conf.knowledge_item_ids:
+            conflicts_by_item_id.setdefault(kid, []).append(conf)
 
-    async def lookup(name: str) -> list[PublicActivity]:
+    async def lookup(name: str) -> list[ActivityLookupResult]:
         refs = await deps.core.search_activities(name, limit=5)
         if not refs:
             return []
@@ -209,18 +223,54 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
                     same_org_ids,
                     exclude_group_id=group.id,
                 )
-            if more_items:
-                extra_names = await deps.core.user_names([k.author_sub for k in more_items])
+                more_conflicts = await open_org_conflicts_touching(
+                    session,
+                    group.org_id,
+                    [k.id for k in more_items],
+                )
+            new_items = [item for item in more_items if item.id not in known_org_knowledge_ids]
+            if new_items:
+                extra_names = await deps.core.user_names([k.author_sub for k in new_items])
                 merged_names = {**names, **extra_names}
-                existing_org_ids = {v.id for v in [*org_knowledge_views, *extra_org_knowledge]}
-                for item in more_items:
-                    if item.id not in existing_org_ids:
-                        extra_org_knowledge.append(_to_knowledge_view(item, merged_names))
-        return found
+                for item in new_items:
+                    view = _to_knowledge_view(item, merged_names)
+                    known_org_knowledge_ids.add(item.id)
+                    extra_org_knowledge.append(view)
+                    if view.activity_id is not None:
+                        org_items_by_activity.setdefault(view.activity_id, []).append(view)
+            for org_conf in more_conflicts:
+                if org_conf.id not in seen_conflict_ids:
+                    conf_view = _to_escalation_view(org_conf)
+                    seen_conflict_ids.add(conf_view.id)
+                    extra_open_conflicts.append(conf_view)
+                    for kid in conf_view.knowledge_item_ids:
+                        conflicts_by_item_id.setdefault(kid, []).append(conf_view)
+
+        results: list[ActivityLookupResult] = []
+        for act in found:
+            if act.org_id != group.org_id:
+                results.append(ActivityLookupResult(activity=act))
+                continue
+            act_knowledge = list(org_items_by_activity.get(act.id, ()))
+            act_conflicts: list[EscalationView] = []
+            seen_act_conflicts: set[int] = set()
+            for item_view in act_knowledge:
+                for conf_view in conflicts_by_item_id.get(item_view.id, ()):
+                    if conf_view.id not in seen_act_conflicts:
+                        act_conflicts.append(conf_view)
+                        seen_act_conflicts.add(conf_view.id)
+            results.append(
+                ActivityLookupResult(
+                    activity=act,
+                    same_org_knowledge=act_knowledge,
+                    open_conflicts=act_conflicts,
+                )
+            )
+        return results
 
     raw_decision = await deps.gateway.answer(ctx, lookup=lookup)
 
-    # Include any same-org activity knowledge loaded via lookup_activity tool during validation
+    # Include any same-org activity knowledge & conflicts loaded via lookup_activity tool
     effective_ctx = QuestionContext(
         org_id=ctx.org_id,
         group_id=ctx.group_id,
@@ -233,7 +283,7 @@ async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
         knowledge=ctx.knowledge,
         org_knowledge=[*ctx.org_knowledge, *extra_org_knowledge],
         open_questions=ctx.open_questions,
-        open_conflicts=ctx.open_conflicts,
+        open_conflicts=[*ctx.open_conflicts, *extra_open_conflicts],
     )
     decision = validate_answer(raw_decision, effective_ctx, looked_up=looked_up)
 

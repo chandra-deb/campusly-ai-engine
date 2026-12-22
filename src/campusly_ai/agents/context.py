@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -42,6 +42,15 @@ class EscalationView:
 
 
 @dataclass(frozen=True)
+class ActivityLookupResult:
+    """One published activity returned by `lookup_activity` plus same-org context."""
+
+    activity: PublicActivity
+    same_org_knowledge: list[KnowledgeView] = field(default_factory=list)
+    open_conflicts: list[EscalationView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class QuestionContext:
     """Trusted context assembled for a question run."""
 
@@ -72,3 +81,4 @@ class LeaderStatementContext:
     open_questions: list[EscalationView]
     open_conflicts: list[EscalationView]
     recent: list[ChatMessage]
+    org_knowledge: list[KnowledgeView] = field(default_factory=list)

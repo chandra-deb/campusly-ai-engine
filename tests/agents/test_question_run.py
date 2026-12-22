@@ -19,7 +19,7 @@ from campusly_ai.core.models import GroupContext, Leader, PublicActivity
 from campusly_ai.db.models import Escalation, Group
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import Lease
-from campusly_ai.knowledge.store import add_item
+from campusly_ai.knowledge.store import add_item, open_escalation
 from campusly_ai.settings import Settings
 from tests.fakes.core import FakeCore
 from tests.fakes.messaging import FakeMessaging
@@ -286,3 +286,229 @@ async def test_unpublished_activity_uses_knowledge_only(
     assert gw.received_questions[0].covered == []
     assert gw.received_questions[0].unpublished_ids == [101]
     assert msg.messages(group.conversation_id)[-1].text == "The theme is AI for campus."
+
+
+async def test_lookup_activity_returns_same_org_knowledge_and_isolates_other_orgs(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    core, msg = FakeCore(now=T0), FakeMessaging(now=T0)
+    conv_sprint = uuid4()
+    conv_general = uuid4()
+    conv_debate = uuid4()
+    grp_sprint = Group(
+        id="grp-code-sprint",
+        org_id="org-cess",
+        conversation_id=conv_sprint,
+        agent_sub="org-cess-assistant",
+    )
+    grp_general = Group(
+        id="grp-cess-members",
+        org_id="org-cess",
+        conversation_id=conv_general,
+        agent_sub="org-cess-assistant",
+    )
+    grp_debate = Group(
+        id="grp-debate",
+        org_id="org-debate",
+        conversation_id=conv_debate,
+        agent_sub="org-debate-assistant",
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all([grp_sprint, grp_general, grp_debate])
+
+    msg.add_group(conv_sprint, {"human:chandra", "agent:org-cess-assistant"})
+    msg.add_group(conv_general, {"human:u1", "human:chandra", "agent:org-cess-assistant"})
+    msg.add_group(conv_debate, {"human:debater", "agent:org-debate-assistant"})
+
+    core.add_group(
+        GroupContext(
+            group_id=grp_general.id,
+            org_id="org-cess",
+            conversation_id=conv_general,
+            leaders=[Leader(sub="chandra", name="Chandra")],
+            activity_ids=[],  # unlinked general group
+        )
+    )
+    core.add_activity(
+        PublicActivity(id=101, org_id="org-cess", title="Code Sprint 2026", status="PUBLISHED")
+    )
+    core.add_activity(
+        PublicActivity(
+            id=201,
+            org_id="org-debate",
+            title="Debate Cup",
+            description="Open to all faculties.",
+            status="PUBLISHED",
+        )
+    )
+    core.names.update({"u1": "Aisha", "chandra": "Chandra", "debater": "Dana"})
+
+    sprint_leader_msg = msg.post(conv_sprint, "human:chandra", "Java is fine for Code Sprint")
+    debate_leader_msg = msg.post(conv_debate, "human:debater", "Judges prefer formal attire")
+    async with session_factory() as session:
+        async with session.begin():
+            cess_item = await add_item(
+                session,
+                grp_sprint.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="java",
+                statement="Java is fine for Code Sprint",
+                status="answer",
+                source=sprint_leader_msg,
+                stated_at=sprint_leader_msg.created_at,
+            )
+            await add_item(
+                session,
+                grp_debate.id,
+                org_id="org-debate",
+                activity_id=201,
+                topic="dress",
+                statement="Judges prefer formal attire",
+                status="answer",
+                source=debate_leader_msg,
+                stated_at=debate_leader_msg.created_at,
+            )
+
+    q_same_org = msg.post(conv_general, "human:u1", "Can we submit Code Sprint in Java?")
+    q_other_org = msg.post(conv_general, "human:u1", "What is the dress code for Debate Cup?")
+    gw = FakeGateway(
+        lookup_queries=["Code Sprint", "Debate Cup"],
+        answers=[
+            AnswerDecision(
+                outcome=Outcome.ANSWER,
+                topic="java",
+                activity_id=101,
+                reply_text="Java is fine for Code Sprint.",
+                sources=[SourceRef(kind="knowledge", ref=cess_item.id)],
+            ),
+            AnswerDecision(
+                outcome=Outcome.PUBLIC_ONLY,
+                topic="dress",
+                activity_id=201,
+                reply_text="Debate Cup is open to all faculties.",
+                sources=[SourceRef(kind="activity", ref=201)],
+            ),
+        ],
+    )
+    deps = _deps(settings, session_factory, core, msg, gw)
+
+    await run_question(
+        Lease(1, uuid4(), grp_general.id, "question", [q_same_org], False, 1), deps, now=T0
+    )
+    await run_question(
+        Lease(2, uuid4(), grp_general.id, "question", [q_other_org], False, 1), deps, now=T0
+    )
+
+    # Same-org lookup returned Code Sprint + its same-org knowledge item to the gateway
+    assert len(gw.lookup_results) == 2
+    q1_name, q1_res = gw.lookup_results[0]
+    assert q1_name == "Code Sprint"
+    assert len(q1_res) == 1
+    assert q1_res[0].activity.id == 101
+    assert [k.id for k in q1_res[0].same_org_knowledge] == [cess_item.id]
+    assert q1_res[0].same_org_knowledge[0].author_name == "Chandra"
+
+    # Other-org lookup returned Debate Cup with ZERO org knowledge
+    q2_name, q2_res = gw.lookup_results[1]
+    assert q2_name == "Debate Cup"
+    assert len(q2_res) == 1
+    assert q2_res[0].activity.id == 201
+    assert q2_res[0].same_org_knowledge == []
+
+    replies = [m for m in msg.messages(conv_general) if m.kind == "agent"]
+    assert len(replies) == 2
+    assert replies[0].text == "Java is fine for Code Sprint."
+    assert replies[0].metadata is not None
+    assert "messageId" not in replies[0].metadata["sources"][0]
+    assert replies[1].metadata is not None and replies[1].metadata["outcome"] == "public-only"
+
+
+async def test_lookup_activity_surfaces_open_org_conflict_and_forces_confirming(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    core, msg = FakeCore(now=T0), FakeMessaging(now=T0)
+    conv_sprint = uuid4()
+    conv_general = uuid4()
+    grp_sprint = Group(
+        id="grp-code-sprint",
+        org_id="org-cess",
+        conversation_id=conv_sprint,
+        agent_sub="org-cess-assistant",
+    )
+    grp_general = Group(
+        id="grp-cess-members",
+        org_id="org-cess",
+        conversation_id=conv_general,
+        agent_sub="org-cess-assistant",
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all([grp_sprint, grp_general])
+
+    msg.add_group(conv_sprint, {"human:chandra", "agent:org-cess-assistant"})
+    msg.add_group(conv_general, {"human:u1", "human:chandra", "agent:org-cess-assistant"})
+    core.add_group(
+        GroupContext(
+            group_id=grp_general.id,
+            org_id="org-cess",
+            conversation_id=conv_general,
+            leaders=[Leader(sub="chandra", name="Chandra")],
+            activity_ids=[],
+        )
+    )
+    core.add_activity(
+        PublicActivity(id=101, org_id="org-cess", title="Code Sprint 2026", status="PUBLISHED")
+    )
+    core.names.update({"u1": "Aisha", "chandra": "Chandra"})
+
+    l1 = msg.post(conv_sprint, "human:chandra", "Java is fine")
+    l2 = msg.post(conv_sprint, "human:chandra", "Python only")
+    async with session_factory() as session:
+        async with session.begin():
+            item = await add_item(
+                session,
+                grp_sprint.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Java is fine",
+                status="answer",
+                source=l1,
+                stated_at=l1.created_at,
+            )
+            conf, _ = await open_escalation(
+                session,
+                grp_sprint.id,
+                kind="conflict",
+                message=l2,
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[item.id],
+            )
+
+    q = msg.post(conv_general, "human:u1", "Is Java allowed for Code Sprint?")
+    # Even if the model tries to answer with the conflicted item, validate_answer forces CONFIRMING
+    gw = FakeGateway(
+        lookup_queries=["Code Sprint"],
+        answers=[
+            AnswerDecision(
+                outcome=Outcome.ANSWER,
+                topic="language",
+                activity_id=101,
+                reply_text="Java is fine.",
+                sources=[SourceRef(kind="knowledge", ref=item.id)],
+            )
+        ],
+    )
+    deps = _deps(settings, session_factory, core, msg, gw)
+    await run_question(Lease(1, uuid4(), grp_general.id, "question", [q], False, 1), deps, now=T0)
+
+    assert [c.id for c in gw.lookup_results[0][1][0].open_conflicts] == [conf.id]
+    reply = msg.messages(conv_general)[-1]
+    assert reply.text == assistant_copy.CONFIRMING
+    assert reply.metadata is not None and reply.metadata["outcome"] == "confirming"
