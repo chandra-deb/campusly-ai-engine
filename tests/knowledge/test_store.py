@@ -19,6 +19,7 @@ from campusly_ai.knowledge.store import (
     conflicts_touching,
     open_escalation,
     open_escalations,
+    open_org_conflicts_touching,
     remove_item,
     remove_items_by_source_message,
     resolve_pending,
@@ -276,3 +277,67 @@ async def test_escalations_unique_conflicts_and_close_once(
             )
             remaining = await open_escalations(session, sample_group.id)
             assert [e.id for e in remaining] == [conf.id]
+
+
+async def test_open_org_conflicts_touching_scoped_to_org_and_open_only(
+    session_factory: async_sessionmaker[AsyncSession],
+    sample_group: Group,
+) -> None:
+    sibling = Group(
+        id="grp-cess-members",
+        org_id="org-cess",
+        conversation_id=uuid4(),
+        agent_sub="org-cess-assistant",
+    )
+    other_org = Group(
+        id="grp-debate",
+        org_id="org-debate",
+        conversation_id=uuid4(),
+        agent_sub="org-debate-assistant",
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all([sibling, other_org])
+            conf_sibling, _ = await open_escalation(
+                session,
+                sibling.id,
+                kind="conflict",
+                message=_msg(1, text="Python only"),
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[10, 11],
+            )
+            conf_closed, _ = await open_escalation(
+                session,
+                sibling.id,
+                kind="conflict",
+                message=_msg(2, text="Closed conflict"),
+                topic="old",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[10],
+            )
+            await close_escalation(session, sibling.id, conf_closed.id, reason="resolved", now=T0)
+            await open_escalation(
+                session,
+                other_org.id,
+                kind="conflict",
+                message=_msg(3, text="Foreign org conflict"),
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[10],
+            )
+
+            found_all = await open_org_conflicts_touching(session, "org-cess", [10])
+            assert [c.id for c in found_all] == [conf_sibling.id]
+
+            found_excluded = await open_org_conflicts_touching(
+                session, "org-cess", [10], exclude_group_id=sibling.id
+            )
+            assert found_excluded == []
+
+            found_other_org = await open_org_conflicts_touching(session, "org-debate", [10])
+            assert len(found_other_org) == 1
+            assert found_other_org[0].group_id == other_org.id
