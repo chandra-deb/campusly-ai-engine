@@ -94,13 +94,13 @@ cd "$WORKSPACE"
 git clone git@github.com:chandra-deb/campusly-messaging-engine.git campusly-messaging
 
 # 2. CAMS Core backend
-git clone -b grp-core-assistant git@github.com:chandra-deb/CAMS.git CAMS
+git clone -b grp-core-assistant git@github.com:chandra-deb/Campusly-Core.git CAMS
 
 # 3. Campusly AI Engine
 git clone -b grp-ai-engine git@github.com:chandra-deb/campusly-ai-engine.git campusly-ai-engine
 
 # 4. CAMS H5 Frontend
-git clone -b grp-h5-assistant git@github.com:chandra-deb/cams-h5.git cams-h5
+git clone -b grp-h5-assistant git@github.com:chandra-deb/Campusly-Frontend.git cams-h5
 ```
 
 > **Using HTTPS instead of SSH?** Replace `git@github.com:chandra-deb/` with `https://github.com/chandra-deb/`.
