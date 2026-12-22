@@ -1,0 +1,578 @@
+=== Campusly-Core SHA ===
+e906cf66dd622b6347da288596b63e2759fa2e73
+## m3/core-ai-integration
+=== Migration Graph ===
+Migration graph valid: 21 revisions, head d4f8a1c3e209
+=== Pytest ===
+============================= test session starts ==============================
+platform linux -- Python 3.14.11, pytest-9.0.1, pluggy-1.6.0 -- /home/reefat/stproject/Campusly-Core/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/reefat/stproject/Campusly-Core
+configfile: pytest.ini
+plugins: Faker-40.5.1, mock-3.15.1, cov-7.0.0, anyio-4.11.0, asyncio-1.3.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 58 items
+
+tests/test_ai/test_ai_tokens_and_config.py::test_org_identifier_helpers PASSED [  1%]
+tests/test_ai/test_ai_tokens_and_config.py::test_ai_keyring_cli_generates_0600_private_and_0644_public PASSED [  3%]
+tests/test_ai/test_ai_tokens_and_config.py::test_messaging_minter_agent_token_and_forbidden_human_events_consume PASSED [  5%]
+tests/test_ai/test_ai_tokens_and_config.py::test_core_to_ai_minter_and_ai_to_core_verifier_strict_checks PASSED [  6%]
+tests/test_ai/test_ai_tokens_and_config.py::test_ai_settings_fail_closed_and_never_leak_secrets PASSED [  8%]
+tests/test_ai/test_ai_tokens_and_config.py::test_ai_tools_endpoints_fail_closed_when_disabled PASSED [ 10%]
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_auth_scope_matrix_and_agent_credential PASSED [ 12%]
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_group_context_and_notify_leaders_idempotency PASSED [ 13%]
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_public_activity_c5_allowlist_modes_search_and_user_names PASSED [ 15%]
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc PASSED [ 17%]
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete PASSED [ 18%]
+tests/test_ai/test_assistant_and_proxy_api.py::test_private_viewer_statuses_all_states_and_isolation PASSED [ 20%]
+tests/test_messaging/test_keyring_and_tokens.py::test_keyring_cli_generate_merge_and_retire PASSED [ 22%]
+tests/test_messaging/test_keyring_and_tokens.py::test_compact_jws_signature_jti_uniqueness_and_scope_invariants PASSED [ 24%]
+tests/test_messaging/test_keyring_and_tokens.py::test_fail_closed_settings_validation_and_non_ed25519_rejection PASSED [ 25%]
+tests/test_messaging/test_keyring_and_tokens.py::test_all_messaging_endpoints_fail_closed_when_disabled PASSED [ 27%]
+tests/test_messaging/test_keyring_and_tokens.py::test_lifespan_fails_closed_when_messaging_enabled_with_invalid_config PASSED [ 29%]
+tests/test_messaging/test_messaging_api.py::test_token_mint_empty_body_cache_control_and_inactive_rejection PASSED [ 31%]
+tests/test_messaging/test_messaging_api.py::test_dm_provisioning_validation_and_canonical_dedup PASSED [ 32%]
+tests/test_messaging/test_messaging_api.py::test_group_two_phase_provisioning_replay_conflict_503_and_self_heal PASSED [ 34%]
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle PASSED [ 36%]
+tests/test_messaging/test_messaging_api.py::test_ambiguous_timeout_lease_reconciliation_and_empty_group_gc PASSED [ 37%]
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping PASSED [ 39%]
+tests/test_messaging/test_messaging_api.py::test_phase2_404_delete_crash_recovery_and_redeem_edge_cases PASSED [ 41%]
+tests/test_messaging/test_messaging_api.py::test_group_replay_hides_invite_after_creator_leaves_or_demoted PASSED [ 43%]
+tests/test_messaging/test_messaging_api.py::test_ambiguous_502_504_keeps_lease_and_max_uses_upper_bound_and_president_precedence PASSED [ 44%]
+tests/test_messaging/test_redeem_concurrency.py::test_concurrent_redeemers_max_uses_one_strictly_one_wins PASSED [ 46%]
+tests/test_migration_safety.py::test_graph_cli_does_not_load_application_settings PASSED [ 48%]
+tests/test_migration_safety.py::test_rejects_invalid_release_graph[missing] PASSED [ 50%]
+tests/test_migration_safety.py::test_rejects_invalid_release_graph[multiple] PASSED [ 51%]
+tests/test_migration_safety.py::test_rejects_invalid_release_graph[duplicate] PASSED [ 53%]
+tests/test_migration_safety.py::test_rejects_invalid_release_graph[cycle] PASSED [ 55%]
+tests/test_migration_safety.py::test_rejects_invalid_release_graph[empty] PASSED [ 56%]
+tests/test_migration_safety.py::test_read_only_checks_and_missing_database_revision PASSED [ 58%]
+tests/test_migration_safety.py::test_rejects_unversioned_existing_database PASSED [ 60%]
+tests/test_migration_safety.py::test_upgrade_shares_connection_handles_autocommit_and_is_repeatable PASSED [ 62%]
+tests/test_migration_safety.py::test_upgrade_rejects_unknown_revision_before_ddl PASSED [ 63%]
+tests/test_migration_safety.py::test_concurrent_upgrade_is_rejected PASSED [ 65%]
+tests/test_migration_safety.py::test_async_runner_checks_upgrades_and_verifies_disposable_database PASSED [ 67%]
+tests/test_migration_history.py::test_blocks_rewritten_migration_files[modify] PASSED [ 68%]
+tests/test_migration_history.py::test_blocks_rewritten_migration_files[delete] PASSED [ 70%]
+tests/test_migration_history.py::test_blocks_rewritten_migration_files[rename] PASSED [ 72%]
+tests/test_migration_history.py::test_requires_committed_migrations_and_allows_new_committed_files PASSED [ 74%]
+tests/test_migration_history.py::test_shared_image_publication_requires_release_branch[main] PASSED [ 75%]
+tests/test_migration_history.py::test_shared_image_publication_requires_release_branch[staging] PASSED [ 77%]
+tests/test_migration_history.py::test_shared_image_publication_requires_release_branch[feature/experiment] PASSED [ 79%]
+tests/test_acting_president.py::test_multiple_acting_presidents_listed_sorted_and_have_full_powers PASSED [ 81%]
+tests/test_acting_president.py::test_duplicate_assignment_is_idempotent PASSED [ 82%]
+tests/test_acting_president.py::test_per_person_revoke_leaves_other_acting_president_active PASSED [ 84%]
+tests/test_acting_president.py::test_revoke_all_clears_every_acting_president PASSED [ 86%]
+tests/test_acting_president.py::test_permissions_and_validation_errors PASSED [ 87%]
+tests/test_deployment_migrations.py::test_database_checked_and_backed_up_before_service_replacement PASSED [ 89%]
+tests/test_deployment_migrations.py::test_production_uses_explicit_compose_files_and_the_same_checks PASSED [ 91%]
+tests/test_deployment_migrations.py::test_failed_preflight_backup_or_migration_never_replaces_services[failure0-expected0] PASSED [ 93%]
+tests/test_deployment_migrations.py::test_failed_preflight_backup_or_migration_never_replaces_services[failure1-expected1] PASSED [ 94%]
+tests/test_deployment_migrations.py::test_failed_preflight_backup_or_migration_never_replaces_services[failure2-expected2] PASSED [ 96%]
+tests/test_deployment_migrations.py::test_image_rollback_requires_old_image_to_verify_schema[False] PASSED [ 98%]
+tests/test_deployment_migrations.py::test_image_rollback_requires_old_image_to_verify_schema[True] PASSED [100%]
+
+=============================== warnings summary ===============================
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_group_context_and_notify_leaders_idempotency
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_group_context_and_notify_leaders_idempotency
+tests/test_ai/test_ai_tools_api.py::test_ai_tools_group_context_and_notify_leaders_idempotency
+  /home/reefat/stproject/Campusly-Core/app/services/ai_tools_service.py:442: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    inserted = (await session.execute(stmt)).scalar_one_or_none()
+
+tests/test_ai/test_assistant_and_proxy_api.py: 17 warnings
+tests/test_messaging/test_messaging_api.py: 118 warnings
+tests/test_messaging/test_redeem_concurrency.py: 28 warnings
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:202: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    result = await session.execute(sa.select(sa.func.statement_timestamp()))
+
+tests/test_ai/test_assistant_and_proxy_api.py: 5 warnings
+tests/test_messaging/test_messaging_api.py: 15 warnings
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:666: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    inserted_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_ai/test_assistant_and_proxy_api.py::test_private_viewer_statuses_all_states_and_isolation
+tests/test_ai/test_assistant_and_proxy_api.py::test_private_viewer_statuses_all_states_and_isolation
+tests/test_ai/test_assistant_and_proxy_api.py::test_private_viewer_statuses_all_states_and_isolation
+tests/test_ai/test_assistant_and_proxy_api.py::test_private_viewer_statuses_all_states_and_isolation
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:670: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_ai/test_assistant_and_proxy_api.py: 3 warnings
+tests/test_messaging/test_messaging_api.py: 18 warnings
+tests/test_messaging/test_redeem_concurrency.py: 2 warnings
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:238: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    res = await session.execute(stmt)
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+  /home/reefat/stproject/Campusly-Core/app/services/ai_assistant_service.py:315: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    result = await session.execute(sa.select(sa.func.statement_timestamp()))
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_messaging/test_messaging_api.py::test_ambiguous_timeout_lease_reconciliation_and_empty_group_gc
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:1277: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_org_assistant_creation_auth_outage_lazy_sync_and_gc
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle
+tests/test_messaging/test_messaging_api.py::test_ambiguous_timeout_lease_reconciliation_and_empty_group_gc
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:966: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+  /home/reefat/stproject/Campusly-Core/app/services/ai_assistant_service.py:598: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(stmt)
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+  /home/reefat/stproject/Campusly-Core/app/services/ai_assistant_service.py:777: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+  /home/reefat/stproject/Campusly-Core/app/services/ai_assistant_service.py:734: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(stmt)
+
+tests/test_ai/test_assistant_and_proxy_api.py::test_enable_existing_group_all_9_leader_panel_proxy_routes_and_delete
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle
+tests/test_messaging/test_messaging_api.py::test_phase2_404_delete_crash_recovery_and_redeem_edge_cases
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:1049: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_dm_provisioning_validation_and_canonical_dedup
+tests/test_messaging/test_messaging_api.py::test_dm_provisioning_validation_and_canonical_dedup
+tests/test_messaging/test_messaging_api.py::test_dm_provisioning_validation_and_canonical_dedup
+tests/test_messaging/test_messaging_api.py::test_dm_provisioning_validation_and_canonical_dedup
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_ambiguous_502_504_keeps_lease_and_max_uses_upper_bound_and_president_precedence
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:282: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    result = await session.execute(_PRINCIPAL_RESOLVE_SQL, {"ids": ordered_ids})
+
+tests/test_messaging/test_messaging_api.py: 9 warnings
+tests/test_messaging/test_redeem_concurrency.py: 2 warnings
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:1203: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle
+tests/test_messaging/test_messaging_api.py::test_group_detail_invites_redemption_roles_and_deletion_lifecycle
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:1242: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_ambiguous_timeout_lease_reconciliation_and_empty_group_gc
+  /home/reefat/stproject/Campusly-Core/tests/test_messaging/test_messaging_api.py:925: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await db_session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+tests/test_messaging/test_messaging_api.py::test_principals_resolve_lateral_org_precedence_and_search_escaping
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:318: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    result = await session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_phase2_404_delete_crash_recovery_and_redeem_edge_cases
+  /home/reefat/stproject/Campusly-Core/app/services/messaging_service.py:1010: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await session.execute(
+
+tests/test_messaging/test_messaging_api.py::test_phase2_404_delete_crash_recovery_and_redeem_edge_cases
+  /home/reefat/stproject/Campusly-Core/tests/test_messaging/test_messaging_api.py:1235: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    await db_session.execute(
+
+tests/test_messaging/test_redeem_concurrency.py::test_concurrent_redeemers_max_uses_one_strictly_one_wins
+  /home/reefat/stproject/Campusly-Core/tests/test_messaging/test_redeem_concurrency.py:398: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    db_now = (await s4.execute(text("SELECT statement_timestamp()"))).scalar_one()
+
+tests/test_messaging/test_redeem_concurrency.py::test_concurrent_redeemers_max_uses_one_strictly_one_wins
+  /home/reefat/stproject/Campusly-Core/tests/test_messaging/test_redeem_concurrency.py:433: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    exp_ts = (await s_exp.execute(text("SELECT statement_timestamp()"))).scalar_one()
+
+tests/test_acting_president.py::test_multiple_acting_presidents_listed_sorted_and_have_full_powers
+tests/test_acting_president.py::test_multiple_acting_presidents_listed_sorted_and_have_full_powers
+  /home/reefat/stproject/Campusly-Core/app/services/student_service.py:259: DeprecationWarning: 
+          🚨 You probably want to use `session.exec()` instead of `session.execute()`.
+  
+          This is the original SQLAlchemy `session.execute()` method that returns objects
+          of type `Row`, and that you have to call `scalars()` to get the model objects.
+  
+          For example:
+  
+          ```Python
+          heroes = await session.execute(select(Hero)).scalars().all()
+          ```
+  
+          instead you could use `exec()`:
+  
+          ```Python
+          heroes = await session.exec(select(Hero)).all()
+          ```
+          
+    reg_result = await session.execute(reg_stmt)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 58 passed, 268 warnings in 75.57s (0:01:15) ==================
