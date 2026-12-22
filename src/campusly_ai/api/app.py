@@ -11,8 +11,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from campusly_ai.api.escalations import router as escalations_router
 from campusly_ai.api.groups import AuthError
 from campusly_ai.api.groups import router as groups_router
+from campusly_ai.api.knowledge import router as knowledge_router
 from campusly_ai.auth.core_tokens import load_core_keys
 from campusly_ai.db.session import make_engine, make_session_factory
 from campusly_ai.settings import Settings
@@ -61,4 +63,6 @@ def create_app(
         return {"status": "ok"}
 
     app.include_router(groups_router)
+    app.include_router(knowledge_router)
+    app.include_router(escalations_router)
     return app
