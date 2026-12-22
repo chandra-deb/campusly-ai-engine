@@ -238,3 +238,36 @@ def test_other_org_activity_rules_and_fixed_outcomes() -> None:
     meta = build_message_metadata(choose_two, ctx_two, looked_up={})
     assert meta["outcome"] == "choose-activity"
     assert meta["suggestions"] == [{"label": "Code Sprint", "message": "Venue for Code Sprint?"}]
+
+
+def test_manual_local_knowledge_citation_omits_message_id() -> None:
+    manual_k = KnowledgeView(
+        id=42,
+        group_id="grp-1",
+        group_name=None,
+        activity_id=101,
+        topic="snacks",
+        statement="Lunch and snacks are included.",
+        status="answer",
+        source_message_id=None,
+        author_name="Chandra",
+        stated_at=T0,
+    )
+    ctx = _ctx(knowledge=[manual_k])
+    dec = validate_answer(
+        AnswerDecision(
+            outcome=Outcome.ANSWER,
+            topic="snacks",
+            activity_id=101,
+            reply_text="Lunch and snacks are included.",
+            sources=[SourceRef(kind="knowledge", ref=42)],
+        ),
+        ctx,
+        looked_up={},
+    )
+    assert dec.outcome == Outcome.ANSWER
+    meta = build_message_metadata(dec, ctx, looked_up={})
+    validate_metadata(meta)
+    assert len(meta["sources"]) == 1
+    assert meta["sources"][0] == {"label": "Chandra · 22 Dec"}
+    assert "messageId" not in meta["sources"][0]

@@ -6,9 +6,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from campusly_ai.db.models import Group
+from campusly_ai.db.models import Escalation, Group
 from campusly_ai.knowledge.store import (
     KnowledgeError,
     active_items,
@@ -341,3 +342,236 @@ async def test_open_org_conflicts_touching_scoped_to_org_and_open_only(
             found_other_org = await open_org_conflicts_touching(session, "org-debate", [10])
             assert len(found_other_org) == 1
             assert found_other_org[0].group_id == other_org.id
+
+
+async def test_remove_item_closes_org_wide_conflicts_with_item_removed_and_preserves_three_way(
+    session_factory: async_sessionmaker[AsyncSession],
+    sample_group: Group,
+) -> None:
+    sibling = Group(
+        id="grp-cess-members",
+        org_id="org-cess",
+        conversation_id=uuid4(),
+        agent_sub="org-cess-assistant",
+    )
+    other_org = Group(
+        id="grp-debate",
+        org_id="org-debate",
+        conversation_id=uuid4(),
+        agent_sub="org-debate-assistant",
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            session.add_all([sibling, other_org])
+            k_a = await add_item(
+                session,
+                sample_group.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Java is fine",
+                status="answer",
+                source=_msg(1),
+                stated_at=T0,
+            )
+            k_b = await add_item(
+                session,
+                sibling.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Python only",
+                status="answer",
+                source=_msg(2),
+                stated_at=T0,
+            )
+            k_c = await add_item(
+                session,
+                sample_group.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Rust only",
+                status="answer",
+                source=_msg(3),
+                stated_at=T0,
+            )
+            # 2-item cross-group conflict in sibling group
+            conf_two_way, _ = await open_escalation(
+                session,
+                sibling.id,
+                kind="conflict",
+                message=_msg(4),
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[k_a.id, k_b.id],
+            )
+            # 3-way conflict in sample_group
+            conf_three_way, _ = await open_escalation(
+                session,
+                sample_group.id,
+                kind="conflict",
+                message=_msg(5),
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[k_a.id, k_b.id, k_c.id],
+            )
+            # Unrelated org conflict should never be touched
+            conf_foreign, _ = await open_escalation(
+                session,
+                other_org.id,
+                kind="conflict",
+                message=_msg(6),
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[k_a.id, k_b.id],
+            )
+
+            # Removing k_a closes the 2-way sibling conflict (only k_b remains),
+            # keeps the 3-way conflict open (k_b and k_c still active), and ignores other_org.
+            assert (
+                await remove_item(
+                    session,
+                    sample_group.id,
+                    k_a.id,
+                    now=T0 + timedelta(minutes=1),
+                    removed_by="u-chandra",
+                )
+                is True
+            )
+
+            c2 = (
+                await session.execute(select(Escalation).where(Escalation.id == conf_two_way.id))
+            ).scalar_one()
+            c3 = (
+                await session.execute(select(Escalation).where(Escalation.id == conf_three_way.id))
+            ).scalar_one()
+            cf = (
+                await session.execute(select(Escalation).where(Escalation.id == conf_foreign.id))
+            ).scalar_one()
+            assert c2.status == "closed"
+            assert c2.closed_reason == "item_removed"
+            assert c2.closed_by == "u-chandra"
+            assert c3.status == "open"
+            assert cf.status == "open"
+
+            # Removing k_c leaves only k_b active -> 3-way conflict now closes too.
+            assert (
+                await remove_item(
+                    session,
+                    sample_group.id,
+                    k_c.id,
+                    now=T0 + timedelta(minutes=2),
+                    removed_by="u-chandra",
+                )
+                is True
+            )
+            c3_after = (
+                await session.execute(select(Escalation).where(Escalation.id == conf_three_way.id))
+            ).scalar_one()
+            assert c3_after.status == "closed"
+            assert c3_after.closed_reason == "item_removed"
+
+
+async def test_redaction_closes_org_conflicts_core_conflicts_and_retracted_questions(
+    session_factory: async_sessionmaker[AsyncSession],
+    sample_group: Group,
+) -> None:
+    sibling = Group(
+        id="grp-cess-members",
+        org_id="org-cess",
+        conversation_id=uuid4(),
+        agent_sub="org-cess-assistant",
+    )
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(sibling)
+            m_leader_a = _msg(10, text="Java is fine")
+            m_leader_b = _msg(11, text="Python only")
+            m_core_bad = _msg(12, text="Deadline is Thursday")
+            m_student_q = _msg(13, sender="human:u1", text="Secret question?")
+
+            k_a = await add_item(
+                session,
+                sample_group.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Java is fine",
+                status="answer",
+                source=m_leader_a,
+                stated_at=m_leader_a.created_at,
+            )
+            k_b = await add_item(
+                session,
+                sibling.id,
+                org_id="org-cess",
+                activity_id=101,
+                topic="language",
+                statement="Python only",
+                status="answer",
+                source=m_leader_b,
+                stated_at=m_leader_b.created_at,
+            )
+            sibling_conf, _ = await open_escalation(
+                session,
+                sibling.id,
+                kind="conflict",
+                message=m_leader_b,
+                topic="language",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[k_a.id, k_b.id],
+            )
+            core_conf, _ = await open_escalation(
+                session,
+                sample_group.id,
+                kind="conflict",
+                message=m_core_bad,
+                topic="deadline",
+                activity_id=101,
+                asker_sub=None,
+                knowledge_item_ids=[],
+                conflict_details={"core_field": "registration_close", "core_value": "Friday"},
+            )
+            q_esc, _ = await open_escalation(
+                session,
+                sample_group.id,
+                kind="question",
+                message=m_student_q,
+                topic="secret",
+                activity_id=101,
+                asker_sub="u1",
+            )
+
+            # 1. Retracting m_leader_a closes sibling_conf across groups with reason 'retracted'
+            removed = await remove_items_by_source_message(
+                session, sample_group.id, m_leader_a.id, now=T0 + timedelta(seconds=15)
+            )
+            assert removed == 1
+            sc = (
+                await session.execute(select(Escalation).where(Escalation.id == sibling_conf.id))
+            ).scalar_one()
+            assert sc.status == "closed" and sc.closed_reason == "retracted"
+
+            # 2. Retracting m_core_bad (0 knowledge_items) still closes the Core conflict!
+            removed_core = await remove_items_by_source_message(
+                session, sample_group.id, m_core_bad.id, now=T0 + timedelta(seconds=20)
+            )
+            assert removed_core == 0
+            cc = (
+                await session.execute(select(Escalation).where(Escalation.id == core_conf.id))
+            ).scalar_one()
+            assert cc.status == "closed" and cc.closed_reason == "retracted"
+
+            # 3. Retracting student question closes the open question escalation as 'retracted'
+            await remove_items_by_source_message(
+                session, sample_group.id, m_student_q.id, now=T0 + timedelta(seconds=25)
+            )
+            qe = (
+                await session.execute(select(Escalation).where(Escalation.id == q_esc.id))
+            ).scalar_one()
+            assert qe.status == "closed" and qe.closed_reason == "retracted"
