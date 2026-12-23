@@ -1,4 +1,4 @@
-"""Batched retention sweeps for `processed_events` and terminal `runs` rows."""
+"""Batched retention sweeps for `processed_events`, terminal `runs`, and closed proposals."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ class RetentionSummary:
 
     processed_events_deleted: int
     terminal_runs_deleted: int
+    proposals_deleted: int = 0
+    proposals_expired: int = 0
 
 
 async def sweep_retention(
@@ -26,21 +28,27 @@ async def sweep_retention(
     now: datetime,
     processed_events_retention_days: int,
     terminal_runs_retention_days: int,
+    proposals_retention_days: int = 30,
     batch_size: int = 500,
     max_batches: int = 20,
 ) -> RetentionSummary:
-    """Delete expired `processed_events` and terminal `runs` in short `SKIP LOCKED` batches.
+    """Delete expired `processed_events`, terminal `runs`, and closed `proposals` in short batches.
 
     Retention days MUST strictly exceed Messaging's 7-day F8 event retention window so
     replayed events never re-trigger within the active retention horizon.
     """
-    if processed_events_retention_days < 8 or terminal_runs_retention_days < 8:
+    if (
+        processed_events_retention_days < 8
+        or terminal_runs_retention_days < 8
+        or proposals_retention_days < 8
+    ):
         raise ValueError("retention days must be >= 8 (exceeding Messaging's 7-day F8 retention)")
     if batch_size < 1 or max_batches < 1:
         raise ValueError("batch_size and max_batches must be >= 1")
 
     pe_cutoff = now - timedelta(days=processed_events_retention_days)
     runs_cutoff = now - timedelta(days=terminal_runs_retention_days)
+    proposals_cutoff = now - timedelta(days=proposals_retention_days)
 
     pe_deleted = 0
     for _ in range(max_batches):
@@ -97,13 +105,90 @@ async def sweep_retention(
         if count < batch_size:
             break
 
-    if pe_deleted or runs_deleted:
+    # First mark any stale pending_approval proposals past expires_at as expired.
+    proposals_expired = 0
+    for _ in range(max_batches):
+        async with session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    text(
+                        """
+                        WITH stale AS (
+                            SELECT id, current_revision
+                            FROM proposals
+                            WHERE status = 'pending_approval'
+                              AND expires_at <= :now
+                            ORDER BY expires_at ASC
+                            LIMIT :batch_size
+                            FOR UPDATE SKIP LOCKED
+                        ),
+                        upd_proposals AS (
+                            UPDATE proposals p
+                            SET status = 'expired',
+                                updated_at = :now
+                            FROM stale s
+                            WHERE p.id = s.id
+                            RETURNING p.id, p.current_revision
+                        )
+                        UPDATE proposal_revisions pr
+                        SET status = 'expired'
+                        FROM upd_proposals up
+                        WHERE pr.proposal_id = up.id
+                          AND pr.revision = up.current_revision
+                          AND pr.status = 'pending_approval'
+                        RETURNING pr.proposal_id
+                        """
+                    ),
+                    {"now": now, "batch_size": batch_size},
+                )
+                count = len(result.all())
+        proposals_expired += count
+        if count < batch_size:
+            break
+
+    # Delete terminal/expired proposals past retention (cascades proposal_revisions).
+    proposals_deleted = 0
+    for _ in range(max_batches):
+        async with session_factory() as session:
+            async with session.begin():
+                result = await session.execute(
+                    text(
+                        """
+                        WITH doomed AS (
+                            SELECT id
+                            FROM proposals
+                            WHERE status IN (
+                                'superseded', 'executed', 'cancelled', 'failed', 'expired'
+                            )
+                              AND updated_at < :cutoff
+                            ORDER BY updated_at ASC, id ASC
+                            LIMIT :batch_size
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        DELETE FROM proposals
+                        WHERE id IN (SELECT id FROM doomed)
+                        RETURNING 1
+                        """
+                    ),
+                    {"cutoff": proposals_cutoff, "batch_size": batch_size},
+                )
+                count = len(result.all())
+        proposals_deleted += count
+        if count < batch_size:
+            break
+
+    if pe_deleted or runs_deleted or proposals_deleted or proposals_expired:
         logger.info(
-            "retention_sweep_completed processed_events_deleted=%d terminal_runs_deleted=%d",
+            "retention_sweep_completed processed_events_deleted=%d "
+            "terminal_runs_deleted=%d proposals_expired=%d proposals_deleted=%d",
             pe_deleted,
             runs_deleted,
+            proposals_expired,
+            proposals_deleted,
         )
     return RetentionSummary(
         processed_events_deleted=pe_deleted,
         terminal_runs_deleted=runs_deleted,
+        proposals_deleted=proposals_deleted,
+        proposals_expired=proposals_expired,
     )
