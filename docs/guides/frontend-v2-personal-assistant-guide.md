@@ -6,6 +6,7 @@
 - [Personal Assistant V2 Design](../specs/2026-12-23-personal-assistant-v2-design.md)
 - [Core AI-Tools & Personal Assistant V2 Contract](../contracts/core-ai-tools-v2.md)
 - [AI Engine HTTP API & Metadata v2 Contract](../contracts/engine-api.md#5-v2-personal-assistant-dm-proposals--metadata-v2-frozen-for-v2-m0)
+- [V2 Hydrated Entities Follow-Up Guide (Volunteer / Activity / Session Hydration)](frontend-v2-hydrated-entities-guide.md)
 
 ---
 
@@ -159,6 +160,36 @@ export interface ProposalErrorResponse {
     message: string;
 }
 
+export interface ProposalHydratedActivityResponse {
+    id: number;
+    title: string;
+    status: string;
+}
+
+export interface ProposalHydratedSessionResponse {
+    id: number;
+    activity_id: number;
+    session_number: number;
+    session_date: string;
+    start_time: string;
+    end_time: string;
+    location?: string | null;
+}
+
+export interface ProposalHydratedStudentResponse {
+    student_id: number;
+    university_id: string;
+    name: string;
+    department: string;
+    year?: number | null;
+}
+
+export interface ProposalHydratedEntitiesResponse {
+    activities?: ProposalHydratedActivityResponse[];
+    sessions?: ProposalHydratedSessionResponse[];
+    students?: ProposalHydratedStudentResponse[];
+}
+
 export interface ProposalDetailResponse {
     proposal_id: string;
     conversation_id: string;
@@ -179,6 +210,7 @@ export interface ProposalDetailResponse {
     created_at: string;
     updated_at: string;
     actions: Record<string, unknown>[];
+    hydrated_entities?: ProposalHydratedEntitiesResponse | null;
     decision?: {
         decision: 'approve' | 'cancel';
         variant?: ProposalVariant | null;
