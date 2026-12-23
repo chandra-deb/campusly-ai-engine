@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -45,12 +45,28 @@ from campusly_ai.metrics import METRICS
 
 logger = logging.getLogger(__name__)
 
+_PERMISSION_DENIED_BACKOFF_SECONDS = 30
+
+
+def _log_agent_label(agent_sub: str) -> str:
+    """Redact user_id embedded in `pa-<user_id>` agent principals before logging."""
+    return "personal_dm" if agent_sub.startswith("pa-") else agent_sub
+
 
 class F8Consumer:
     """Durable Schema v6 member-scoped consumer across group and Personal DM `agent_sub`s."""
 
     def __init__(self) -> None:
         self._subscription_ids: dict[str, UUID] = {}
+        self._permission_denied_until: dict[str, datetime] = {}
+
+    def _record_permission_denied(self, agent_sub: str, deps: Deps, *, now: datetime) -> None:
+        deps.tokens.invalidate(agent_sub)
+        self._subscription_ids.pop(agent_sub, None)
+        self._permission_denied_until[agent_sub] = now + timedelta(
+            seconds=_PERMISSION_DENIED_BACKOFF_SECONDS
+        )
+        logger.info("agent_permission_denied")
 
     async def ensure_subscription(self, agent_sub: str, deps: Deps) -> Subscription:
         """Create or idempotently fetch the single member-scoped subscription for `agent_sub`."""
@@ -144,15 +160,19 @@ class F8Consumer:
                 all_caught_up = False
 
         for uid in pending_dms:
-            outcome = await poll_personal_dm_detailed(
-                uid,
-                deps,
-                now=now,
-                strict=False,
-                max_age_seconds=max_age,
-                reconcile_deleted=True,
-                scan_redactions=True,
-            )
+            try:
+                outcome = await poll_personal_dm_detailed(
+                    uid,
+                    deps,
+                    now=now,
+                    strict=False,
+                    max_age_seconds=max_age,
+                    reconcile_deleted=True,
+                    scan_redactions=True,
+                )
+            except CorePermissionDenied:
+                self._record_permission_denied(agent_sub, deps, now=now)
+                return total, False
             total += outcome.processed
             if outcome.caught_up:
                 if not outcome.removed:
@@ -180,9 +200,13 @@ class F8Consumer:
         4. Run post-reset catch-up to close any `(poll_1, reset(head)]` race window; clear
            `needs_resync=False` ONLY for groups/DMs that caught up cleanly.
         """
-        logger.warning("cursor_expired agent_sub=%s", agent_sub)
+        logger.warning("cursor_expired agent=%s", _log_agent_label(agent_sub))
         METRICS.inc("campusly_ai_f8_cursor_expired_total")
-        _ = await client.get_subscription(sub_id)
+        try:
+            _ = await client.get_subscription(sub_id)
+        except CorePermissionDenied:
+            self._record_permission_denied(agent_sub, deps, now=now)
+            return 0
         async with deps.session_factory() as session:
             group_ids = list(
                 (await session.execute(select(Group.id).where(Group.agent_sub == agent_sub)))
@@ -217,6 +241,11 @@ class F8Consumer:
                     scan_redactions=True,
                 )
                 resynced += outcome.processed
+                if not outcome.caught_up:
+                    logger.warning(
+                        "cursor_expired_resync_incomplete agent=%s", _log_agent_label(agent_sub)
+                    )
+                    return resynced
                 if not outcome.removed:
                     surviving_gids.append(gid)
             for uid in dm_user_ids:
@@ -230,13 +259,25 @@ class F8Consumer:
                     scan_redactions=True,
                 )
                 resynced += outcome.processed
+                if not outcome.caught_up:
+                    logger.warning(
+                        "cursor_expired_resync_incomplete agent=%s", _log_agent_label(agent_sub)
+                    )
+                    return resynced
                 if not outcome.removed:
                     surviving_dms.append(uid)
+        except CorePermissionDenied:
+            self._record_permission_denied(agent_sub, deps, now=now)
+            return resynced
         except (CoreUnavailable, MessagingRetryable):
-            logger.warning("cursor_expired_resync_deferred agent_sub=%s", agent_sub)
+            logger.warning("cursor_expired_resync_deferred agent=%s", _log_agent_label(agent_sub))
             return resynced
 
-        await client.reset_subscription(sub_id, start_mode="head")
+        try:
+            await client.reset_subscription(sub_id, start_mode="head")
+        except CorePermissionDenied:
+            self._record_permission_denied(agent_sub, deps, now=now)
+            return resynced
 
         # Post-reset catch-up closes BOTH (poll_1, reset(head)] message and redaction windows.
         for gid in surviving_gids:
@@ -476,6 +517,12 @@ class F8Consumer:
 
     async def consume_agent(self, agent_sub: str, deps: Deps, *, now: datetime) -> int:
         """Drain ready deliveries for one `agent_sub` (group or personal DM) in FIFO rounds."""
+        denied_until = self._permission_denied_until.get(agent_sub)
+        if denied_until is not None:
+            if now < denied_until:
+                return 0
+            self._permission_denied_until.pop(agent_sub, None)
+
         client = deps.messaging_for_agent(agent_sub)
         sub_id = self._subscription_ids.get(agent_sub)
         if sub_id is None:
@@ -483,11 +530,12 @@ class F8Consumer:
                 sub = await self.ensure_subscription(agent_sub, deps)
                 sub_id = sub.id
             except CorePermissionDenied:
-                deps.tokens.invalidate(agent_sub)
-                logger.info("agent_permission_denied")
+                self._record_permission_denied(agent_sub, deps, now=now)
                 return 0
             except (CoreUnavailable, MessagingRetryable):
-                logger.warning("messaging_or_core_unavailable agent_sub=%s", agent_sub)
+                logger.warning(
+                    "messaging_or_core_unavailable agent=%s", _log_agent_label(agent_sub)
+                )
                 return 0
 
         total_handled, all_caught_up = await self._drain_needs_resync(agent_sub, deps, now=now)
@@ -502,9 +550,7 @@ class F8Consumer:
                     visibility_ms=deps.settings.f8_visibility_ms,
                 )
             except CorePermissionDenied:
-                deps.tokens.invalidate(agent_sub)
-                self._subscription_ids.pop(agent_sub, None)
-                logger.info("agent_permission_denied")
+                self._record_permission_denied(agent_sub, deps, now=now)
                 return total_handled
             except MessagingCursorExpired:
                 return total_handled + await self._resync_and_reset(
@@ -514,7 +560,9 @@ class F8Consumer:
                 self._subscription_ids.pop(agent_sub, None)
                 return total_handled
             except (CoreUnavailable, MessagingRetryable):
-                logger.warning("messaging_or_core_unavailable agent_sub=%s", agent_sub)
+                logger.warning(
+                    "messaging_or_core_unavailable agent=%s", _log_agent_label(agent_sub)
+                )
                 return total_handled
 
             if not leased.deliveries:
@@ -549,7 +597,7 @@ class F8Consumer:
                         MessagingRetryable,
                         MessagingUnavailable,
                     ):
-                        logger.warning("lease_lost agent_sub=%s", agent_sub)
+                        logger.warning("lease_lost agent=%s", _log_agent_label(agent_sub))
 
             if not ack_items:
                 return total_handled
@@ -557,11 +605,10 @@ class F8Consumer:
             try:
                 await client.ack(sub_id, ack_items)
             except CorePermissionDenied:
-                deps.tokens.invalidate(agent_sub)
-                self._subscription_ids.pop(agent_sub, None)
+                self._record_permission_denied(agent_sub, deps, now=now)
                 return total_handled
             except (CoreUnavailable, MessagingRetryable, MessagingUnavailable):
-                logger.warning("messaging_unavailable agent_sub=%s", agent_sub)
+                logger.warning("messaging_unavailable agent=%s", _log_agent_label(agent_sub))
                 return total_handled
 
         return total_handled
@@ -592,7 +639,9 @@ class F8Consumer:
         total = 0
         for agent_sub, res in zip(agent_subs, results, strict=True):
             if isinstance(res, BaseException):
-                logger.exception("f8_consume_agent_error agent_sub=%s", agent_sub, exc_info=res)
+                logger.exception(
+                    "f8_consume_agent_error agent=%s", _log_agent_label(agent_sub), exc_info=res
+                )
             else:
                 total += res
         return total

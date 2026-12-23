@@ -329,3 +329,56 @@ async def test_f8_semaphore_bounds_parallel_agent_consumption(
     total = await consumer.consume_all(deps, now=T0)
     assert total == 6
     assert 2 <= max_active <= 3
+
+
+async def test_f8_410_permission_denied_aborts_before_reset_and_backs_off(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Revoked organizer during 410 resync must NOT reset subscription, crash, or hammer Core."""
+    fake_msg = FakeMessaging(now=T0)
+    fake_core = FakeCore(now=T0)
+    dm_conv = uuid4()
+    agent_sub = "pa-u-pres-1"
+    fake_msg.add_group(dm_conv, {"human:u-pres-1", f"agent:{agent_sub}"}, kind="direct")
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                PersonalDm(
+                    user_id="u-pres-1",
+                    conversation_id=dm_conv,
+                    agent_sub=agent_sub,
+                )
+            )
+
+    deps = _make_deps(settings, session_factory, fake_core, fake_msg)
+    consumer = F8Consumer()
+    await consumer.ensure_subscription(agent_sub, deps)
+
+    # Message 1 queued, then F8 trims past scan_seq -> triggers 410 cursor_expired.
+    fake_msg.post(dm_conv, "human:u-pres-1", "Draft event")
+    assert await consumer.consume_all(deps, now=T0) == 1
+    fake_msg.trim_events(fake_msg._last_event_seq)  # noqa: SLF001
+
+    # Revoke organizer right as 410 hits (token cache invalidated so redaction scan hits 403!).
+    fake_core.revoked_users.add("u-pres-1")
+    deps.tokens.invalidate(agent_sub)
+    reset_calls_before = sum(1 for _, path in fake_msg.requests if path.endswith("/reset"))
+
+    handled = await consumer.consume_all(deps, now=T0 + timedelta(seconds=5))
+    assert handled == 0
+
+    # Subscription MUST NOT have been reset!
+    reset_calls_after = sum(1 for _, path in fake_msg.requests if path.endswith("/reset"))
+    assert reset_calls_after == reset_calls_before
+
+    # Immediate next poll within backoff window does NOT hammer Core credential endpoint!
+    cred_calls_before = sum(
+        1 for path, _ in fake_core.recorded_scopes if path.endswith("/credential")
+    )
+    assert await consumer.consume_all(deps, now=T0 + timedelta(seconds=10)) == 0
+    cred_calls_after = sum(
+        1 for path, _ in fake_core.recorded_scopes if path.endswith("/credential")
+    )
+    assert cred_calls_after == cred_calls_before

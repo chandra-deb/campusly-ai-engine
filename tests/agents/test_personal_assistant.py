@@ -162,6 +162,56 @@ def test_asia_shanghai_timezone_nlp_parsing_to_utc() -> None:
     utc_range = parse_local_time_range("today 14:00-17:00", now_utc=T0, tz_name="UTC")
     assert utc_range is not None and utc_range[1] == datetime(2026, 12, 23, 14, 0, 0, tzinfo=UTC)
 
+    # ISO dates must never fool _TIME_RANGE_RE into matching `MM-DD` as hours!
+    iso_only = resolve_local_time_phrase("2026-03-15", now_utc=T0, tz_name="Asia/Shanghai")
+    assert iso_only["resolved_kind"] == "date"
+    assert iso_only["date"] == "2026-03-15"
+
+    iso_with_range_1 = resolve_local_time_phrase(
+        "2026-03-15 14:00-17:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert iso_with_range_1["resolved_kind"] == "time_range"
+    assert iso_with_range_1["session_date"] == "2026-03-15"
+    assert iso_with_range_1["start_time_utc"] == "2026-03-15T06:00:00Z"
+    assert iso_with_range_1["end_time_utc"] == "2026-03-15T09:00:00Z"
+
+    iso_with_range_2 = resolve_local_time_phrase(
+        "2026-12-26 14:00-17:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert iso_with_range_2["resolved_kind"] == "time_range"
+    assert iso_with_range_2["session_date"] == "2026-12-26"
+    assert iso_with_range_2["start_time_utc"] == "2026-12-26T06:00:00Z"
+    assert iso_with_range_2["end_time_utc"] == "2026-12-26T09:00:00Z"
+
+    # Morning ranges ending at 12pm (noon) inherit "am" for start_h < 12!
+    noon_range_1 = resolve_local_time_phrase("10-12pm", now_utc=T0, tz_name="Asia/Shanghai")
+    assert noon_range_1["resolved_kind"] == "time_range"
+    assert noon_range_1["start_time_utc"] == "2026-12-23T02:00:00Z"
+    assert noon_range_1["end_time_utc"] == "2026-12-23T04:00:00Z"
+
+    noon_range_2 = resolve_local_time_phrase(
+        "Saturday 10:00-12:00pm", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert noon_range_2["resolved_kind"] == "time_range"
+    assert noon_range_2["session_date"] == "2026-12-26"
+    assert noon_range_2["start_time_utc"] == "2026-12-26T02:00:00Z"
+    assert noon_range_2["end_time_utc"] == "2026-12-26T04:00:00Z"
+
+    midday_range = resolve_local_time_phrase("12-2pm", now_utc=T0, tz_name="Asia/Shanghai")
+    assert midday_range["resolved_kind"] == "time_range"
+    assert midday_range["start_time_utc"] == "2026-12-23T04:00:00Z"
+    assert midday_range["end_time_utc"] == "2026-12-23T06:00:00Z"
+
+    cross_noon = resolve_local_time_phrase("11-2pm", now_utc=T0, tz_name="Asia/Shanghai")
+    assert cross_noon["resolved_kind"] == "time_range"
+    assert cross_noon["start_time_utc"] == "2026-12-23T03:00:00Z"
+    assert cross_noon["end_time_utc"] == "2026-12-23T06:00:00Z"
+
+    # Multi-space "next  week friday" still resolves to Friday of next week (2027-01-01)
+    nw = resolve_local_time_phrase("next  week friday", now_utc=T0, tz_name="Asia/Shanghai")
+    assert nw["resolved_kind"] == "date"
+    assert nw["date"] == "2027-01-01"
+
 
 async def test_multi_turn_create_side_question_refine_text_approval_and_topic_switch(
     settings: Settings,
@@ -857,3 +907,248 @@ async def test_chat_cancel_and_edit_session_window_volunteer_actions(
         prop = (await session.execute(select(Proposal))).scalar_one()
     assert prop.status == "cancelled"
     assert prop.decision == "cancel"
+
+
+async def test_proposal_retry_idempotency_clone_title_preservation_and_cross_org_403(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify Messaging retry does not supersede/duplicate proposal, clone title stays, and
+    cross-org 403 does not claim organizer account revocation."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+    fake_core.add_organizer_activity(
+        OrganizerActivityDetail(
+            id=88,
+            org_id=12,
+            org_name="CESS",
+            title="Code Sprint 2025",
+            category="Competition",
+            type="COMPETITION",
+            status="COMPLETED",
+            entry_mode="REGISTERED",
+            registration_mode="INDIVIDUAL",
+            max_participants=100,
+            has_waitlist=True,
+            requires_approval=False,
+            updated_at=T0,
+            registered_count=94,
+            waitlist_count=0,
+            pending_approval_count=0,
+            version="act-old88",
+            sessions=[],
+        )
+    )
+    # Seed a foreign-org activity (org 99) so Core returns 403 permission_denied on inspect
+    fake_core.add_organizer_activity(
+        OrganizerActivityDetail(
+            id=999,
+            org_id=99,
+            org_name="Other Club",
+            title="Secret Event",
+            type="GENERAL",
+            status="DRAFT",
+            entry_mode="REGISTERED",
+            registration_mode="INDIVIDUAL",
+            has_waitlist=False,
+            requires_approval=False,
+            updated_at=T0,
+            registered_count=0,
+            waitlist_count=0,
+            pending_approval_count=0,
+            version="act-999",
+            sessions=[],
+        )
+    )
+
+    llm_calls = 0
+    clone_r1 = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Code Sprint 2026",
+        activity_type="COMPETITION",
+        max_participants=120,
+        cloned_from_activity_id=88,
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 26),
+                start_time=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 26, 9, 0, tzinfo=UTC),
+            )
+        ],
+    )
+    clone_r2 = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Code Sprint 2026",
+        activity_type="COMPETITION",
+        max_participants=150,
+        cloned_from_activity_id=88,
+        sessions=clone_r1.sessions,
+    )
+
+    async def _turn1_clone(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        nonlocal llm_calls
+        llm_calls += 1
+        await tools.get_activity_detail(88)
+        return PersonalAssistantDecision(
+            mode="propose",
+            reply_text="Drafted Code Sprint 2026 based on Code Sprint 2025.",
+            actions=[clone_r1],
+        )
+
+    async def _turn2_revise_without_title(
+        _ctx: PersonalDmContext, _tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        nonlocal llm_calls
+        llm_calls += 1
+        # Deliberately does NOT re-fetch activity 88 or repeat cloned_from_title!
+        return PersonalAssistantDecision(
+            mode="revise_proposal",
+            reply_text="Updated seats to 150.",
+            actions=[clone_r2],
+        )
+
+    async def _turn3_foreign_org_lookup(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        nonlocal llm_calls
+        llm_calls += 1
+        detail = await tools.get_activity_detail(999)
+        assert detail is None  # Foreign org 403 -> None (NOT account revocation!)
+        return PersonalAssistantDecision(
+            mode="reply",
+            headline="Activity unavailable",
+            reply_text="I couldn't find activity 999 in your organizations.",
+        )
+
+    gateway = FakeGateway(
+        personal=[_turn1_clone, _turn2_revise_without_title, _turn3_foreign_org_lookup]
+    )
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Intercept the first POST /messages to fail with 503 AFTER proposal DB commit!
+    send_attempts = 0
+    orig_handle = fake_msg._handle  # noqa: SLF001
+
+    def _flaky_handle(request: httpx.Request) -> httpx.Response:
+        nonlocal send_attempts
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            send_attempts += 1
+            if send_attempts == 1:
+                return httpx.Response(503, json={"error": "storage_unavailable"})
+        return orig_handle(request)
+
+    deps = Deps(
+        settings=deps.settings,
+        session_factory=deps.session_factory,
+        core=deps.core,
+        tokens=deps.tokens,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(_flaky_handle)),
+        gateway=deps.gateway,
+        clock=deps.clock,
+    )
+
+    # Turn 1 attempt 1: proposal commits in DB, Messaging send fails 503 -> run retries!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Clone Code Sprint for 120 people.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    assert llm_calls == 1
+    assert len(fake_msg.messages(dm.conversation_id)) == 1  # only user's message so far
+
+    # Turn 1 attempt 2 (after backoff): re-posts exact proposal WITHOUT calling LLM again!
+    assert await tick(deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    assert llm_calls == 1  # ZERO duplicate LLM calls!
+    async with session_factory() as session:
+        props = list((await session.execute(select(Proposal))).scalars().all())
+        revs = list((await session.execute(select(ProposalRevision))).scalars().all())
+    assert len(props) == 1
+    assert props[0].status == "pending_approval"
+    assert props[0].cloned_from_title == "Code Sprint 2025"
+    assert len(revs) == 1
+    assert revs[0].posted_message_id is not None
+
+    # Turn 2: Revise clone -> cloned_from_title MUST remain "Code Sprint 2025" (not wiped!)
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Make it 150 seats.")
+    assert await tick(deps, now=T0 + timedelta(seconds=20), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        prop_after = (await session.execute(select(Proposal))).scalar_one()
+    assert prop_after.current_revision == 2
+    assert prop_after.cloned_from_activity_id == 88
+    assert prop_after.cloned_from_title == "Code Sprint 2025"
+
+    # Turn 3: Querying foreign-org activity 999 returns polite reply, NOT "Access inactive"!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Check activity 999.")
+    assert await tick(deps, now=T0 + timedelta(seconds=30), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Activity unavailable"
+
+
+def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
+    """'Rahim' vs 'Rahim Ahmed' must stay ambiguous when organizer only typed 'assign Rahim'."""
+    from campusly_ai.agents.personal_validation import check_ambiguous_volunteer_selection
+    from campusly_ai.messaging.models import ChatMessage
+
+    candidates = [
+        StudentSearchItem(
+            student_id=88,
+            university_id="STU-2023-0001",
+            name="Rahim",
+            department="CST",
+            year=2,
+        ),
+        StudentSearchItem(
+            student_id=91,
+            university_id="STU-2023-0002",
+            name="Rahim Ahmed",
+            department="AI",
+            year=3,
+        ),
+    ]
+    action = AssignSessionVolunteersAction(
+        type="assign_session_volunteers",
+        activity_id=101,
+        session_id=501,
+        student_ids=[88],
+    )
+    msg = ChatMessage(
+        id=uuid4(),
+        seq=1,
+        sender="human:u-pres-1",
+        text="Assign Rahim as volunteer",
+        created_at=T0,
+    )
+    blocked = check_ambiguous_volunteer_selection(
+        [action],
+        search_results_by_query={"Rahim": candidates},
+        user_messages=[msg],
+        recent_messages=[],
+    )
+    assert blocked is not None
+    _, chips = blocked
+    assert len(chips) == 2
+
+    # Explicitly naming "Rahim Ahmed" uniquely disambiguates student 91!
+    msg_full = ChatMessage(
+        id=uuid4(),
+        seq=2,
+        sender="human:u-pres-1",
+        text="Assign Rahim Ahmed as volunteer",
+        created_at=T0,
+    )
+    action_full = AssignSessionVolunteersAction(
+        type="assign_session_volunteers",
+        activity_id=101,
+        session_id=501,
+        student_ids=[91],
+    )
+    assert (
+        check_ambiguous_volunteer_selection(
+            [action_full],
+            search_results_by_query={"Rahim": candidates},
+            user_messages=[msg_full],
+            recent_messages=[],
+        )
+        is None
+    )

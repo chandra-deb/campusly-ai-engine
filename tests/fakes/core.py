@@ -384,6 +384,14 @@ class FakeCore:
             detail = self.activity_details.get(int(m.group(1)))
             if detail is None:
                 return httpx.Response(404, json={"error": "activity_not_found"})
+            actor_ctx = self.organizer_contexts.get(actor)
+            if actor_ctx is not None and detail.org_id not in {
+                o.org_id for o in actor_ctx.organizations
+            }:
+                return httpx.Response(
+                    403,
+                    json={"error": "permission_denied", "message": "Foreign organization activity"},
+                )
             payload = detail.model_dump(mode="json")
             payload.update(self.extra_v2_fields.get("activity_detail", {}))
             return httpx.Response(200, json=payload)
@@ -399,6 +407,14 @@ class FakeCore:
             report = self.attendance_reports.get(int(m.group(1)))
             if report is None:
                 return httpx.Response(404, json={"error": "not_found"})
+            actor_ctx = self.organizer_contexts.get(actor)
+            if actor_ctx is not None and report.org_id not in {
+                o.org_id for o in actor_ctx.organizations
+            }:
+                return httpx.Response(
+                    403,
+                    json={"error": "permission_denied", "message": "Foreign organization report"},
+                )
             payload = report.model_dump(mode="json")
             payload.update(self.extra_v2_fields.get("attendance_report", {}))
             return httpx.Response(200, json=payload)

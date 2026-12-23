@@ -250,11 +250,21 @@ async def _scan_missed_personal_dm_redactions(
     while after < dm.cursor_seq:
         try:
             page = await client.history(dm.conversation_id, after=after, limit=100)
+        except CorePermissionDenied:
+            deps.tokens.invalidate(dm.agent_sub)
+            logger.info("personal_dm_permission_revoked_during_redaction_scan")
+            if strict:
+                raise
+            return False
         except MessagingUnavailable:
             try:
                 ctx = await deps.core.user_context(dm.user_id, actor_id=dm.user_id)
             except CorePermissionDenied:
                 return True
+            except CoreUnavailable:
+                if strict:
+                    raise
+                return False
             if ctx is None or not ctx.eligible:
                 return True
             if strict:
@@ -399,7 +409,10 @@ async def poll_personal_dm_detailed(
         try:
             page = await client.history(dm.conversation_id, after=after, limit=100)
         except CorePermissionDenied:
+            deps.tokens.invalidate(dm.agent_sub)
             logger.info("personal_dm_permission_revoked_during_poll")
+            if strict:
+                raise
             return PollOutcome(processed=total, caught_up=False)
         except MessagingUnavailable:
             logger.warning("personal_dm_not_member")

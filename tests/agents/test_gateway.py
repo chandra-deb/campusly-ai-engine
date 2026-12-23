@@ -549,6 +549,45 @@ async def test_pydantic_ai_gateway_personal_assistant_tools_and_permission_propa
     with pytest.raises(CorePermissionDenied):
         await gw_403.personal_assistant(pa_ctx, tools=_StubTools(fail_403=True))
 
+    # Bad tool arguments trigger Pydantic AI ModelRetry (RetryPromptPart) instead of crashing!
+    retry_parts_seen: list[str] = []
+
+    def pa_retry_responder(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="list_org_activities",
+                        args={"org_id": 12, "session_date": "next friday"},
+                    )
+                ]
+            )
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if p.part_kind == "retry-prompt" or (
+                        isinstance(p, ToolReturnPart) and getattr(p, "outcome", None) == "retried"
+                    ):
+                        retry_parts_seen.append(str(p.content))
+        output_tool = info.output_tools[0].name
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name=output_tool,
+                    args={
+                        "mode": "reply",
+                        "headline": "Recovered",
+                        "reply_text": "Recovered cleanly after tool retry.",
+                    },
+                )
+            ]
+        )
+
+    gw_retry = PydanticAIGateway(settings, model_override=FunctionModel(pa_retry_responder))
+    dec_retry = await gw_retry.personal_assistant(pa_ctx, tools=_StubTools())
+    assert dec_retry.mode == "reply"
+    assert any("YYYY-MM-DD" in msg for msg in retry_parts_seen)
+
 
 @pytest.mark.live
 async def test_live_smoke_deepseek() -> None:
