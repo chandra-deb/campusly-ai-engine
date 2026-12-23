@@ -1,0 +1,180 @@
+"""Typed context, decision, and tool interfaces for the V2 Personal Assistant DM agent."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Literal, Protocol
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from campusly_ai.core.v2_models import (
+    ActivityAttendanceReport,
+    OrgActivitiesList,
+    OrganizerActivityDetail,
+    OrganizerOrgContext,
+    OrgAttendanceReport,
+    ProposalStatus,
+    ProposalVariant,
+    StudentSearchResult,
+    V2Action,
+    ValidateProposalResult,
+)
+from campusly_ai.messaging.models import ChatMessage
+
+
+class ReportMetric(BaseModel):
+    """Single formatted metric tile on a V2 report card (strictly strings; never floats)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=60)
+    value: str = Field(min_length=1, max_length=80)
+
+    @field_validator("label", "value")
+    @classmethod
+    def _clean(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("metric label/value must not be blank")
+        return cleaned
+
+
+class PersonalSuggestion(BaseModel):
+    """Quick-reply or disambiguation chip attached to a V2 Personal DM message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=80)
+    message: str = Field(min_length=1, max_length=240)
+
+    @field_validator("label", "message")
+    @classmethod
+    def _clean(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("suggestion label/message must not be blank")
+        return cleaned
+
+
+PersonalDecisionMode = Literal[
+    "reply",
+    "report",
+    "propose",
+    "revise_proposal",
+    "cancel_proposal",
+    "confirm_via_card",
+]
+
+
+class PersonalAssistantDecision(BaseModel):
+    """Structured output returned by the Personal Assistant agent before deterministic gating."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: PersonalDecisionMode
+    headline: str | None = Field(default=None, max_length=80)
+    reply_text: str = Field(min_length=1, max_length=1000)
+    org_id: int | None = Field(default=None, ge=1)
+    actions: list[V2Action] = Field(default_factory=list, max_length=10)
+    title: str | None = Field(default=None, max_length=120)
+    summary: str | None = Field(default=None, max_length=240)
+    preferred_variant: ProposalVariant | None = None
+    cloned_from_activity_id: int | None = Field(default=None, ge=1)
+    cloned_from_title: str | None = Field(default=None, max_length=255)
+    changes_from_previous: list[str] = Field(default_factory=list, max_length=12)
+    report_type: str | None = Field(default=None, max_length=40)
+    metrics: list[ReportMetric] = Field(default_factory=list, max_length=8)
+    activity_id: int | None = Field(default=None, ge=1)
+    suggestions: list[PersonalSuggestion] = Field(default_factory=list, max_length=4)
+
+    @field_validator("reply_text")
+    @classmethod
+    def _clean_reply(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("reply_text must not be blank")
+        return cleaned
+
+
+@dataclass(frozen=True)
+class ActiveProposalView:
+    """Trusted snapshot of the organizer's currently active proposal (if any)."""
+
+    proposal_id: UUID
+    org_id: int
+    org_name: str
+    revision: int
+    status: ProposalStatus
+    kind: str
+    title: str
+    summary: str
+    allowed_variants: list[ProposalVariant]
+    preferred_variant: ProposalVariant
+    cloned_from_activity_id: int | None = None
+    cloned_from_title: str | None = None
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    expected_versions: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PersonalDmContext:
+    """Trusted input context for one Personal Assistant DM turn."""
+
+    owner_user_id: str
+    owner_name: str
+    conversation_id: UUID
+    default_timezone: str
+    now_utc: datetime
+    organizations: list[OrganizerOrgContext]
+    messages: list[ChatMessage]
+    recent: list[ChatMessage]
+    active_proposal: ActiveProposalView | None = None
+
+
+class PersonalAssistantTools(Protocol):
+    """Read-only & dry-run validation tool surface exposed to the Personal Assistant agent."""
+
+    async def list_org_activities(
+        self,
+        org_id: int,
+        *,
+        q: str | None = None,
+        statuses: Sequence[str] | None = None,
+        session_date: date | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        upcoming_only: bool = False,
+        limit: int = 20,
+    ) -> OrgActivitiesList: ...
+
+    async def get_activity_detail(self, activity_id: int) -> OrganizerActivityDetail | None: ...
+
+    async def get_activity_attendance_report(
+        self,
+        activity_id: int,
+        *,
+        session_id: int | None = None,
+        session_date: date | None = None,
+        include_unscanned_window_id: int | None = None,
+    ) -> ActivityAttendanceReport | None: ...
+
+    async def get_org_attendance_report(
+        self,
+        org_id: int,
+        *,
+        session_date: date | None = None,
+        activity_ids: Sequence[int] | None = None,
+    ) -> OrgAttendanceReport: ...
+
+    async def search_students(self, query: str, *, limit: int = 10) -> StudentSearchResult: ...
+
+    async def validate_proposal(
+        self,
+        org_id: int,
+        actions: Sequence[dict[str, Any]],
+    ) -> ValidateProposalResult: ...
+
+    def resolve_local_time(self, phrase: str) -> dict[str, object]: ...

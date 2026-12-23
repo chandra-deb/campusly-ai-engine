@@ -1,0 +1,859 @@
+"""Tests for Personal Assistant multi-turn agent, timezone NLP, and deterministic validators."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from campusly_ai.agents.personal_models import (
+    PersonalAssistantDecision,
+    PersonalAssistantTools,
+    PersonalDmContext,
+    PersonalSuggestion,
+    ReportMetric,
+)
+from campusly_ai.agents.personal_validation import (
+    build_v2_proposal_metadata,
+    build_v2_reply_metadata,
+    build_v2_report_metadata,
+)
+from campusly_ai.core.client import CoreClient
+from campusly_ai.core.credentials import AgentTokenCache
+from campusly_ai.core.v2_models import (
+    AssignSessionVolunteersAction,
+    CreateActivityBundleAction,
+    CreateAttendanceWindowAction,
+    OrganizerActivityDetail,
+    OrganizerContext,
+    OrganizerOrgContext,
+    OrganizerSession,
+    ProposalValidationErrorItem,
+    QuestionnaireQuestion,
+    SessionSpec,
+    StudentSearchItem,
+    ValidateProposalResult,
+)
+from campusly_ai.db.models import PersonalDm, Proposal, ProposalRevision
+from campusly_ai.deps import Deps
+from campusly_ai.intake.f8_consumer import F8Consumer
+from campusly_ai.messaging.models import validate_metadata
+from campusly_ai.proposals.store import begin_proposal_decision
+from campusly_ai.proposals.time_parse import (
+    parse_local_datetime,
+    parse_local_time_range,
+    resolve_local_time_phrase,
+)
+from campusly_ai.settings import Settings
+from campusly_ai.worker import tick
+from tests.fakes.core import FakeCore
+from tests.fakes.messaging import FakeMessaging
+from tests.fakes.model import FakeGateway
+
+# Wednesday, 2026-12-23 12:00 Asia/Shanghai == 2026-12-23 04:00:00Z
+T0 = datetime(2026, 12, 23, 4, 0, 0, tzinfo=UTC)
+
+
+def _seed_organizer(fake_core: FakeCore, *, multi_org: bool = False) -> None:
+    orgs = [
+        OrganizerOrgContext(
+            org_id=12,
+            name="CESS",
+            role="PRESIDENT",
+            is_acting=False,
+            powers=[
+                "personal_assistant.use",
+                "activity.read_internal",
+                "activity.create",
+                "activity.edit",
+                "activity.publish",
+                "attendance.read_stats",
+                "attendance.manage",
+                "volunteer.manage",
+            ],
+        )
+    ]
+    if multi_org:
+        orgs.append(
+            OrganizerOrgContext(
+                org_id=19,
+                name="Robotics Club",
+                role="PRESIDENT",
+                is_acting=True,
+                powers=["personal_assistant.use", "activity.create"],
+            )
+        )
+    fake_core.add_organizer(
+        OrganizerContext(
+            user_id="u-pres-1",
+            name="Chandra",
+            eligible=True,
+            is_admin=False,
+            default_timezone="Asia/Shanghai",
+            organizations=orgs,
+        )
+    )
+
+
+async def _setup_dm(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    fake_core: FakeCore,
+    fake_msg: FakeMessaging,
+    gateway: FakeGateway,
+) -> tuple[Deps, F8Consumer, PersonalDm]:
+    dm_conv = uuid4()
+    fake_msg.add_group(dm_conv, {"human:u-pres-1", "agent:pa-u-pres-1"}, kind="direct")
+    dm = PersonalDm(user_id="u-pres-1", conversation_id=dm_conv, agent_sub="pa-u-pres-1")
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(dm)
+
+    fast_settings = settings.model_copy(
+        update={
+            "dm_coalesce_complete_seconds": 0.0,
+            "dm_coalesce_seconds": 0.0,
+            "default_timezone": "Asia/Shanghai",
+        }
+    )
+    core = CoreClient(
+        httpx.AsyncClient(transport=fake_core.transport),
+        "http://core.test",
+        lambda scopes: " ".join(scopes),
+    )
+    deps = Deps(
+        settings=fast_settings,
+        session_factory=session_factory,
+        core=core,
+        tokens=AgentTokenCache(core.agent_credential),
+        http=httpx.AsyncClient(transport=fake_msg.transport),
+        gateway=gateway,
+        clock=lambda: fake_msg.now,
+    )
+    consumer = F8Consumer()
+    await consumer.ensure_subscription("pa-u-pres-1", deps)
+    return deps, consumer, dm
+
+
+def test_asia_shanghai_timezone_nlp_parsing_to_utc() -> None:
+    # Wednesday 2026-12-23 12:00 Asia/Shanghai
+    res = parse_local_time_range("next Friday 2-5pm", now_utc=T0, tz_name="Asia/Shanghai")
+    assert res is not None
+    sdate, start_utc, end_utc = res
+    assert sdate == date(2026, 12, 25)
+    assert start_utc == datetime(2026, 12, 25, 6, 0, 0, tzinfo=UTC)
+    assert end_utc == datetime(2026, 12, 25, 9, 0, 0, tzinfo=UTC)
+
+    deadline = parse_local_datetime("Thursday midnight", now_utc=T0, tz_name="Asia/Shanghai")
+    assert deadline == datetime(2026, 12, 24, 15, 59, 59, tzinfo=UTC)
+
+    tool_out = resolve_local_time_phrase(
+        "today 2:00 to 2:30pm", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert tool_out["resolved_kind"] == "time_range"
+    assert tool_out["session_date"] == "2026-12-23"
+    assert tool_out["start_time_utc"] == "2026-12-23T06:00:00Z"
+    assert tool_out["end_time_utc"] == "2026-12-23T06:30:00Z"
+
+    # Respects configurable timezone (e.g. UTC)
+    utc_range = parse_local_time_range("today 14:00-17:00", now_utc=T0, tz_name="UTC")
+    assert utc_range is not None and utc_range[1] == datetime(2026, 12, 23, 14, 0, 0, tzinfo=UTC)
+
+
+async def test_multi_turn_create_side_question_refine_text_approval_and_topic_switch(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Exercise multi-turn state machine: r1 -> report (preserves r1) -> r2 -> text -> switch."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+
+    r1_action = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Python Workshop",
+        activity_type="WORKSHOP",
+        entry_mode="REGISTERED",
+        max_participants=60,
+        has_waitlist=True,
+        waitlist_max=20,
+        create_group=True,
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 25),
+                start_time=datetime(2026, 12, 25, 6, 0, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 25, 9, 0, 0, tzinfo=UTC),
+                location="Engineering Hall B201",
+            )
+        ],
+    )
+    r2_action = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Python Workshop",
+        activity_type="WORKSHOP",
+        entry_mode="REGISTERED",
+        max_participants=80,
+        has_waitlist=True,
+        waitlist_max=20,
+        requires_approval=True,
+        questionnaire_schema={
+            "questions": [
+                QuestionnaireQuestion(
+                    id="q1", type="text", label="Why do you want to join?", max_length=500
+                ).model_dump(mode="json"),
+                QuestionnaireQuestion(
+                    id="q2",
+                    type="single_choice",
+                    label="Track",
+                    options=["Web", "AI", "Systems"],
+                ).model_dump(mode="json"),
+            ]
+        },
+        create_group=True,
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 25),
+                start_time=datetime(2026, 12, 25, 6, 30, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 25, 9, 0, 0, tzinfo=UTC),
+                location="Engineering Hall B201",
+            )
+        ],
+    )
+    window_action = CreateAttendanceWindowAction(
+        type="create_attendance_window",
+        activity_id=101,
+        session_id=501,
+        attendance_mode="STATIC_QR",
+        is_live=True,
+        duration_minutes=30,
+    )
+
+    gateway = FakeGateway(
+        personal=[
+            # Turn 1: Create workshop (r1)
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Ready to create Python Workshop (Fri 25 Dec, 14:00–17:00, B201).",
+                preferred_variant="publish",
+                actions=[r1_action],
+            ),
+            # Turn 2: Read-only side question -> report (MUST NOT touch r1!)
+            PersonalAssistantDecision(
+                mode="report",
+                headline="Attendance report",
+                reply_text="Today's workshop: 44/60 checked in (73%).",
+                report_type="attendance",
+                activity_id=101,
+                metrics=[
+                    ReportMetric(label="Registered", value="60"),
+                    ReportMetric(label="Checked in", value="44 (73%)"),
+                ],
+                suggestions=[
+                    PersonalSuggestion(
+                        label="Extend window 15m",
+                        message="Extend Window 1 for Python Workshop by 15 minutes",
+                    )
+                ],
+            ),
+            # Turn 3: Refine r1 -> r2 (with capacity + start time + questionnaire diff!)
+            PersonalAssistantDecision(
+                mode="revise_proposal",
+                reply_text="Updated Python Workshop to 80 seats, 14:30 start, and 2 questions.",
+                preferred_variant="publish",
+                actions=[r2_action],
+            ),
+            # Turn 4: Text approval attempt ("looks good, publish it") -> NEVER executes!
+            PersonalAssistantDecision(
+                mode="confirm_via_card",
+                reply_text="Please tap Create & Publish on the card above to proceed.",
+            ),
+            # Turn 5: Switch topic -> supersedes r2 with a brand new proposal!
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Ready to open a 30-minute live Static QR window.",
+                actions=[window_action],
+            ),
+        ]
+    )
+
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Turn 1
+    fake_msg.post(
+        dm.conversation_id, "human:u-pres-1", "Create a Python workshop next Friday 2-5pm."
+    )
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["v"] == 2
+    assert msgs[-1].metadata["kind"] == "proposal"
+    assert msgs[-1].metadata["revision"] == 1
+    prop1_id = msgs[-1].metadata["proposalId"]
+
+    # Core dry-run validation MUST have been called before posting card
+    assert len(fake_core.validate_calls) == 1
+
+    # Turn 2: Read-only side report leaves r1 untouched!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Show me today's attendance report.")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "report"
+    assert msgs[-1].metadata["metrics"] == [
+        {"label": "Registered", "value": "60"},
+        {"label": "Checked in", "value": "44 (73%)"},
+    ]
+    async with session_factory() as session:
+        p1 = (await session.execute(select(Proposal))).scalar_one()
+    assert str(p1.id) == prop1_id
+    assert p1.status == "pending_approval"
+    assert p1.current_revision == 1
+
+    # Turn 3: Refinement merges onto r1 -> r2 with deterministic diff!
+    fake_msg.post(
+        dm.conversation_id,
+        "human:u-pres-1",
+        "Change capacity to 80, move start time to 2:30pm, and add two questions.",
+    )
+    assert await tick(deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    assert gateway.received_personal[-1].active_proposal is not None
+    assert gateway.received_personal[-1].active_proposal.revision == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "proposal"
+    assert msgs[-1].metadata["proposalId"] == prop1_id
+    assert msgs[-1].metadata["revision"] == 2
+
+    async with session_factory() as session:
+        revs = list(
+            (
+                await session.execute(
+                    select(ProposalRevision).order_by(ProposalRevision.revision.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(revs) == 2
+    assert revs[0].status == "superseded"
+    assert revs[1].status == "pending_approval"
+    assert any("Max participants: 60 → 80" in c for c in revs[1].changes_from_previous)
+    assert any("Session 1 start time: 14:00 → 14:30" in c for c in revs[1].changes_from_previous)
+    assert any(
+        "Added question: Why do you want to join?" in c for c in revs[1].changes_from_previous
+    )
+
+    # Turn 4: Chat text approval NEVER executes writes and leaves r2 pending!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Looks good, go ahead and publish it.")
+    assert await tick(deps, now=T0 + timedelta(seconds=15), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "reply"
+    assert msgs[-1].metadata["proposalId"] == prop1_id
+    async with session_factory() as session:
+        p1_after = (await session.execute(select(Proposal))).scalar_one()
+    assert p1_after.status == "pending_approval"
+
+    # Turn 5: Topic switch supersedes proposal 1 cleanly and creates proposal 2!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Open a 30 min QR window right now.")
+    assert await tick(deps, now=T0 + timedelta(seconds=20), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        props = list(
+            (await session.execute(select(Proposal).order_by(Proposal.created_at.asc())))
+            .scalars()
+            .all()
+        )
+    assert len(props) == 2
+    assert props[0].status == "superseded"
+    assert props[1].status == "pending_approval"
+    assert props[1].kind == "create_attendance_window"
+
+
+async def test_volunteer_disambiguation_guard_and_bundled_event_day_proposal(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ambiguous student search blocks guessing and emits chips; exact selection bundles cleanly."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+    fake_core.students.extend(
+        [
+            StudentSearchItem(
+                student_id=88,
+                university_id="STU-2023-0012",
+                name="Rahim Ahmed",
+                department="CST",
+                year=3,
+            ),
+            StudentSearchItem(
+                student_id=91,
+                university_id="STU-2022-0104",
+                name="Rahim Khan",
+                department="AI",
+                year=4,
+            ),
+        ]
+    )
+
+    bundle_actions = [
+        CreateAttendanceWindowAction(
+            type="create_attendance_window",
+            activity_id=101,
+            session_id=501,
+            attendance_mode="VOLUNTEER",
+            is_live=False,
+            opens_at=datetime(2026, 12, 23, 6, 0, 0, tzinfo=UTC),
+            closes_at=datetime(2026, 12, 23, 6, 30, 0, tzinfo=UTC),
+        ),
+        AssignSessionVolunteersAction(
+            type="assign_session_volunteers",
+            activity_id=101,
+            session_id=501,
+            student_ids=[88],
+        ),
+    ]
+
+    async def _ambiguous_model_guess(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        # Model searches "Rahim" (2 matches!) and tries to silently guess student 88!
+        await tools.search_students("Rahim")
+        return PersonalAssistantDecision(
+            mode="propose",
+            reply_text="Ready to assign Rahim and open a volunteer window.",
+            actions=bundle_actions,
+        )
+
+    async def _disambiguated_bundle(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        await tools.search_students("STU-2023-0012")
+        return PersonalAssistantDecision(
+            mode="propose",
+            reply_text="Ready to create Volunteer QR window (14:00–14:30) and assign Rahim Ahmed.",
+            actions=bundle_actions,
+        )
+
+    gateway = FakeGateway(personal=[_ambiguous_model_guess, _disambiguated_bundle])
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Turn 1: Ambiguous "Rahim" -> deterministic validator intercepts and returns clickable chips!
+    fake_msg.post(
+        dm.conversation_id,
+        "human:u-pres-1",
+        "Open a 2:00-2:30pm window and assign Rahim as volunteer.",
+    )
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "reply"
+    assert msgs[-1].metadata["headline"] == "Which student?"
+    labels = [s["label"] for s in msgs[-1].metadata["suggestions"]]
+    assert "Rahim Ahmed · STU-2023-0012 · CST" in labels
+    assert "Rahim Khan · STU-2022-0104 · AI" in labels
+    assert len(fake_core.validate_calls) == 0  # NEVER proposed or validated ambiguous guess!
+
+    # Turn 2: Organizer taps chip -> unambiguous -> bundled 2-action proposal persists!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Use Rahim Ahmed (STU-2023-0012)")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "proposal"
+    assert len(fake_core.validate_calls) == 1
+    assert [a["type"] for a in fake_core.validate_calls[0][2]] == [
+        "create_attendance_window",
+        "assign_session_volunteers",
+    ]
+
+
+async def test_fuzzy_clone_draft_only_blockers_and_core_validation_error_gate(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify clone attribution, draft-only publish_blockers clamp, and Core validation errors."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+    fake_core.add_organizer_activity(
+        OrganizerActivityDetail(
+            id=88,
+            org_id=12,
+            org_name="CESS",
+            title="Code Sprint 2025",
+            category="Competition",
+            type="COMPETITION",
+            status="COMPLETED",
+            entry_mode="REGISTERED",
+            registration_mode="INDIVIDUAL",
+            max_participants=100,
+            has_waitlist=True,
+            requires_approval=False,
+            updated_at=T0,
+            registered_count=94,
+            waitlist_count=0,
+            pending_approval_count=0,
+            version="act-old88",
+            sessions=[
+                OrganizerSession(
+                    id=401,
+                    session_number=1,
+                    session_date=date(2025, 12, 20),
+                    start_time=datetime(2025, 12, 20, 1, 0, 0, tzinfo=UTC),
+                    end_time=datetime(2025, 12, 20, 9, 0, 0, tzinfo=UTC),
+                    location="Hall A",
+                    status="COMPLETED",
+                    window_count=0,
+                    volunteer_count=0,
+                )
+            ],
+        )
+    )
+
+    # First: Core dry-run validation fails (e.g. requires_approval + priority_departments).
+    # Second: Fixed draft-only clone (no sessions) -> allowed_variants=["draft"], preferred clamped!
+    calls = 0
+
+    def _validate_handler(
+        _actor: str, _org_id: int, actions: list[dict[str, object]]
+    ) -> ValidateProposalResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=0,
+                        field="priority_departments",
+                        code="mutually_exclusive",
+                        message="priority_departments cannot be combined with requires_approval",
+                    )
+                ],
+            )
+        return ValidateProposalResult(
+            valid=True,
+            allowed_variants=["draft"],
+            publish_blockers=["Add at least one session to publish"],
+        )
+
+    fake_core.validate_handler = _validate_handler
+
+    clone_action = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Code Sprint 2026",
+        activity_type="COMPETITION",
+        max_participants=120,
+        priority_departments=["CST", "AI"],
+        required_platform_for_competition="CODEFORCES",
+        cloned_from_activity_id=88,
+        sessions=[],
+    )
+
+    async def _clone_turn(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        await tools.get_activity_detail(88)
+        return PersonalAssistantDecision(
+            mode="propose",
+            reply_text="Drafted Code Sprint 2026 based on Code Sprint 2025.",
+            preferred_variant="publish",  # Should be clamped to "draft" on turn 2!
+            actions=[clone_action],
+        )
+
+    gateway = FakeGateway(personal=[_clone_turn, _clone_turn])
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Turn 1: Core dry-run fails -> NO proposal persisted, NO broken card posted!
+    fake_msg.post(
+        dm.conversation_id, "human:u-pres-1", "Clone Code Sprint with priority & approval."
+    )
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["kind"] == "reply"
+    assert "mutually_exclusive" not in msgs[-1].text  # human message shown
+    assert "priority_departments cannot be combined" in (msgs[-1].text or "")
+    async with session_factory() as session:
+        assert (await session.execute(select(Proposal))).scalars().all() == []
+
+    # Turn 2: Valid draft-only clone -> preferred_variant clamped to "draft", cloned_from hydrated!
+    fake_msg.post(
+        dm.conversation_id, "human:u-pres-1", "Okay drop approval, save as draft for now."
+    )
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+        rev = (await session.execute(select(ProposalRevision))).scalar_one()
+    assert prop.cloned_from_activity_id == 88
+    assert prop.cloned_from_title == "Code Sprint 2025"
+    assert prop.preferred_variant == "draft"
+    assert rev.allowed_variants == ["draft"]
+    assert rev.publish_blockers == ["Add at least one session to publish"]
+
+
+async def test_role_revocation_executing_lock_and_multi_org_chips(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify multi-org chips, executing-lock guard, and fail-closed role revocation."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core, multi_org=True)
+
+    valid_action = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Robotics Talk",
+        activity_type="SEMINAR",
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 26),
+                start_time=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 26, 8, 0, tzinfo=UTC),
+            )
+        ],
+    )
+    gateway = FakeGateway(
+        personal=[
+            # Turn 1: org_id omitted while managing 2 orgs -> org selection chips!
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Creating Robotics Talk.",
+                org_id=None,
+                actions=[valid_action],
+            ),
+            # Turn 2: org_id=19 specified -> creates proposal r1
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Ready to create Robotics Talk for Robotics Club.",
+                org_id=19,
+                actions=[valid_action],
+            ),
+            # Turn 3: While r1 is executing -> refuses edit!
+            PersonalAssistantDecision(
+                mode="revise_proposal",
+                reply_text="Updated title.",
+                org_id=19,
+                actions=[valid_action],
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Turn 1: Multi-org prompt emits clickable org chips
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Create a Robotics Talk.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Which organization?"
+    assert {s["label"] for s in msgs[-1].metadata["suggestions"]} == {"CESS", "Robotics Club"}
+
+    # Turn 2: Creates r1 for org 19
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Use Robotics Club")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+
+    # Lock proposal in `executing` (simulating organizer tapping Approve!)
+    await begin_proposal_decision(
+        session_factory,
+        prop.id,
+        actor_id="u-pres-1",
+        revision=1,
+        decision="approve",
+        variant="publish",
+        now=T0 + timedelta(seconds=6),
+    )
+
+    # Turn 3: Chat edit while executing MUST NOT supersede the locked revision!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Change the title to AI Talk.")
+    assert await tick(deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Applying changes"
+    async with session_factory() as session:
+        prop_check = (await session.execute(select(Proposal))).scalar_one()
+    assert prop_check.status == "executing"
+    assert prop_check.current_revision == 1
+
+    # Turn 4: Organizer becomes ineligible (revoked role) -> fails closed with Access inactive!
+    fake_core.organizer_contexts["u-pres-1"] = OrganizerContext(
+        user_id="u-pres-1",
+        name="Chandra",
+        eligible=False,
+        is_admin=False,
+        default_timezone="Asia/Shanghai",
+        organizations=[],
+    )
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Create another activity.")
+    assert await tick(deps, now=T0 + timedelta(seconds=15), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Access inactive"
+
+
+def test_metadata_v2_builders_enforce_schema_v6_bounds() -> None:
+    """Verify proposal, report, and reply metadata v2 always satisfy 4KB / depth-6 / no-float."""
+    huge_body = "A" * 2000
+    huge_summary = "B" * 500
+    suggestions = [
+        PersonalSuggestion(label=f"Option {i} " + "X" * 50, message="M" * 200) for i in range(6)
+    ]
+    p_meta = build_v2_proposal_metadata(
+        headline="Review proposal",
+        body=huge_body,
+        proposal_id=uuid4(),
+        revision=2,
+        proposal_kind="create_activity_bundle",
+        summary=huge_summary,
+        suggestions=suggestions,
+    )
+    validate_metadata(p_meta)
+    assert p_meta["v"] == 2 and len(p_meta["suggestions"]) <= 4
+
+    r_meta = build_v2_report_metadata(
+        headline="Attendance report",
+        body="Summary",
+        report_type="attendance",
+        metrics=[ReportMetric(label=f"M{i}", value=f"{i * 10}%") for i in range(12)],
+        activity_id=101,
+        suggestions=suggestions,
+    )
+    validate_metadata(r_meta)
+    assert len(r_meta["metrics"]) == 8
+
+    rep_meta = build_v2_reply_metadata(
+        headline="Done",
+        body="Created and published Python Workshop.",
+        activity_id=105,
+        proposal_id=uuid4(),
+    )
+    validate_metadata(rep_meta)
+    assert rep_meta["v"] == 2 and rep_meta["activityId"] == 105
+
+
+async def test_chat_cancel_and_edit_session_window_volunteer_actions(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify edit/session/publish/window/volunteer actions + chat cancel_proposal lifecycle."""
+    from campusly_ai.core.v2_models import (
+        ActivateAttendanceWindowAction,
+        ActivityUpdatePatch,
+        AddSessionAction,
+        DeactivateAttendanceWindowAction,
+        DeleteSessionAction,
+        ExtendAttendanceWindowAction,
+        PublishActivityAction,
+        RemoveSessionVolunteerAction,
+        UpdateActivityAction,
+        UpdateSessionAction,
+    )
+
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+
+    multi_bundle = [
+        UpdateActivityAction(
+            type="update_activity",
+            activity_id=101,
+            expected_version="act-1111",
+            patch=ActivityUpdatePatch(max_participants=120, has_waitlist=True, waitlist_max=30),
+        ),
+        AddSessionAction(
+            type="add_session",
+            activity_id=101,
+            expected_version="act-1111",
+            session=SessionSpec(
+                session_date=date(2026, 12, 27),
+                start_time=datetime(2026, 12, 27, 2, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 27, 4, 0, tzinfo=UTC),
+                location="Hall C",
+            ),
+        ),
+        UpdateSessionAction(
+            type="update_session",
+            activity_id=101,
+            session_id=501,
+            expected_version="act-1111",
+            session=SessionSpec(
+                session_date=date(2026, 12, 26),
+                start_time=datetime(2026, 12, 26, 6, 30, tzinfo=UTC),
+                end_time=datetime(2026, 12, 26, 9, 0, tzinfo=UTC),
+                location="Hall B202",
+            ),
+        ),
+        DeleteSessionAction(
+            type="delete_session",
+            activity_id=101,
+            session_id=502,
+            expected_version="act-1111",
+        ),
+        PublishActivityAction(
+            type="publish_activity",
+            activity_id=101,
+            expected_version="act-1111",
+            create_group=True,
+        ),
+        ExtendAttendanceWindowAction(
+            type="extend_attendance_window",
+            activity_id=101,
+            window_id=701,
+            additional_minutes=15,
+        ),
+        ActivateAttendanceWindowAction(
+            type="activate_attendance_window",
+            activity_id=101,
+            window_id=701,
+        ),
+        DeactivateAttendanceWindowAction(
+            type="deactivate_attendance_window",
+            activity_id=101,
+            window_id=702,
+        ),
+        RemoveSessionVolunteerAction(
+            type="remove_session_volunteer",
+            activity_id=101,
+            session_id=501,
+            student_id=88,
+        ),
+    ]
+
+    gateway = FakeGateway(
+        personal=[
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Prepared 9 updates for activity 101.",
+                actions=multi_bundle,
+            ),
+            PersonalAssistantDecision(
+                mode="cancel_proposal",
+                reply_text="Scrapped the pending draft.",
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+
+    # Turn 1: Bundle all 9 edit/session/publish/window/volunteer actions -> validated & persisted!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Apply all updates to activity 101.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    assert len(fake_core.validate_calls) == 1
+    assert len(fake_core.validate_calls[0][2]) == 9
+    assert fake_core.validate_calls[0][2][0]["patch"] == {
+        "max_participants": 120,
+        "has_waitlist": True,
+        "waitlist_max": 30,
+    }
+
+    # Turn 2: Organizer cancels draft via chat -> transitions to cancelled cleanly!
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Actually scrap it.")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+    assert prop.status == "cancelled"
+    assert prop.decision == "cancel"
