@@ -15,7 +15,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from campusly_ai.db.models import Escalation, Group, KnowledgeItem, Run
+from campusly_ai.db.models import (
+    Escalation,
+    Group,
+    KnowledgeItem,
+    PersonalDm,
+    Proposal,
+    Run,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,7 +31,16 @@ async def test_tables_exist(session_factory: async_sessionmaker[AsyncSession]) -
     async with session_factory() as session:
         conn = await session.connection()
         tables = await conn.run_sync(lambda sync_conn: set(inspect(sync_conn).get_table_names()))
-    assert {"groups", "processed_events", "runs", "knowledge_items", "escalations"} <= tables
+    assert {
+        "groups",
+        "processed_events",
+        "runs",
+        "knowledge_items",
+        "escalations",
+        "personal_dms",
+        "proposals",
+        "proposal_revisions",
+    } <= tables
 
 
 async def test_group_mode_check(session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -281,6 +297,203 @@ async def test_migration_0001_to_0002_upgrade_preserves_rows_and_downgrade_is_no
             async with temp_engine.begin() as conn:
                 await conn.execute(text("DELETE FROM knowledge_items WHERE source_kind = 'manual'"))
             await asyncio.to_thread(command.downgrade, cfg, "0001_initial")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+        finally:
+            await temp_engine.dispose()
+    finally:
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": temp_db},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
+        await admin_engine.dispose()
+
+
+async def test_v2_personal_dm_and_proposal_constraints(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Verify V2 check constraints and partial unique active-proposal index on PostgreSQL."""
+    now = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
+    conv_id = uuid4()
+
+    # 1. agent_sub MUST equal 'pa-' || user_id
+    async with session_factory() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                session.add(
+                    PersonalDm(
+                        user_id="u-pres-1",
+                        conversation_id=conv_id,
+                        agent_sub="pa-wrong-user",
+                    )
+                )
+
+    # 2. Valid PersonalDm + single active proposal per owner enforced by uq_proposals_active_owner
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                PersonalDm(
+                    user_id="u-pres-1",
+                    conversation_id=conv_id,
+                    agent_sub="pa-u-pres-1",
+                )
+            )
+            session.add(
+                Proposal(
+                    id=uuid4(),
+                    owner_user_id="u-pres-1",
+                    conversation_id=conv_id,
+                    org_id=12,
+                    org_name="CESS",
+                    kind="create_activity_bundle",
+                    title="Workshop 1",
+                    summary="Summary 1",
+                    preferred_variant="publish",
+                    status="pending_approval",
+                    expires_at=now,
+                )
+            )
+
+    async with session_factory() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                session.add(
+                    Proposal(
+                        id=uuid4(),
+                        owner_user_id="u-pres-1",
+                        conversation_id=conv_id,
+                        org_id=12,
+                        org_name="CESS",
+                        kind="create_activity_bundle",
+                        title="Workshop 2",
+                        summary="Summary 2",
+                        preferred_variant="draft",
+                        status="pending_approval",
+                        expires_at=now,
+                    )
+                )
+
+    # 3. ck_runs_target_scope rejects personal_dm_turn with group_id set or missing user_id
+    async with session_factory() as session:
+        with pytest.raises(IntegrityError):
+            async with session.begin():
+                session.add(
+                    Run(
+                        group_id=None,
+                        personal_dm_user_id=None,
+                        kind="personal_dm_turn",
+                        dedupe_key=f"bad:{uuid4()}",
+                        sender="human:u-pres-1",
+                        payload={"messages": []},
+                        status="pending",
+                        not_before=now,
+                    )
+                )
+
+
+async def test_migration_0003_to_0004_upgrade_and_non_destructive_downgrade(
+    db_url: str,
+) -> None:
+    """Verify real PostgreSQL 0003 -> 0004 upgrade preserves data and refuses destructive down."""
+    parsed = make_url(db_url)
+    temp_db = f"campusly_ai_mig4_{uuid4().hex[:10]}"
+    admin_url = parsed.set(database="postgres")
+    temp_url = parsed.set(database=temp_db)
+    temp_url_str = temp_url.render_as_string(hide_password=False)
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", temp_url_str)
+
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
+
+        # Start at released M4 revision 0003 and seed V1/M4 rows.
+        await asyncio.to_thread(command.upgrade, cfg, "0003_m4_recheck_retention")
+
+        temp_engine = create_async_engine(temp_url)
+        try:
+            grp_conv = uuid4()
+            dm_conv = uuid4()
+            prop_id = uuid4()
+            now = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
+            async with temp_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO groups (id, org_id, conversation_id, agent_sub) "
+                        "VALUES ('grp-v1', 'org-12', :conv, 'org-12-assistant')"
+                    ),
+                    {"conv": grp_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO runs (group_id, kind, activity_id, dedupe_key, sender, "
+                        "payload, status, not_before) "
+                        "VALUES ('grp-v1', 'activity_recheck', 101, 'recheck-1', 'core', "
+                        "'{}'::jsonb, 'pending', :now)"
+                    ),
+                    {"now": now},
+                )
+
+            # Upgrade 0003 -> 0004 (head).
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+
+            # Existing group run preserved, and new V2 tables & DM runs work.
+            async with temp_engine.begin() as conn:
+                run_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT group_id, personal_dm_user_id, kind FROM runs "
+                            "WHERE dedupe_key = 'recheck-1'"
+                        )
+                    )
+                ).one()
+                assert run_row == ("grp-v1", None, "activity_recheck")
+
+                await conn.execute(
+                    text(
+                        "INSERT INTO personal_dms (user_id, conversation_id, agent_sub) "
+                        "VALUES ('u-pres-1', :conv, 'pa-u-pres-1')"
+                    ),
+                    {"conv": dm_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO proposals "
+                        "(id, owner_user_id, conversation_id, org_id, kind, title, summary, "
+                        "expires_at) "
+                        "VALUES (:pid, 'u-pres-1', :conv, 12, 'create_activity_bundle', "
+                        "'Workshop', '1 session', :now)"
+                    ),
+                    {"pid": prop_id, "conv": dm_conv, "now": now},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                        "sender, payload, status, not_before) "
+                        "VALUES (NULL, 'u-pres-1', 'personal_dm_turn', 'dm-run-1', "
+                        "'human:u-pres-1', '{\"messages\": []}'::jsonb, 'pending', :now)"
+                    ),
+                    {"now": now},
+                )
+
+            # Non-destructive downgrade refuses while V2 rows exist!
+            with pytest.raises((IntegrityError, DBAPIError)):
+                await asyncio.to_thread(command.downgrade, cfg, "0003_m4_recheck_retention")
+
+            # Cleaning V2 rows allows clean downgrade & re-upgrade on disposable DBs.
+            async with temp_engine.begin() as conn:
+                await conn.execute(text("DELETE FROM runs WHERE personal_dm_user_id IS NOT NULL"))
+                await conn.execute(text("DELETE FROM proposals"))
+                await conn.execute(text("DELETE FROM personal_dms"))
+
+            await asyncio.to_thread(command.downgrade, cfg, "0003_m4_recheck_retention")
             await asyncio.to_thread(command.upgrade, cfg, "head")
         finally:
             await temp_engine.dispose()

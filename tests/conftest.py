@@ -89,8 +89,8 @@ async def session_factory(
         async with session.begin():
             await session.execute(
                 text(
-                    "TRUNCATE TABLE escalations, knowledge_items, runs, processed_events, groups "
-                    "RESTART IDENTITY CASCADE"
+                    "TRUNCATE TABLE proposal_revisions, proposals, escalations, knowledge_items, "
+                    "runs, processed_events, personal_dms, groups RESTART IDENTITY CASCADE"
                 )
             )
     try:

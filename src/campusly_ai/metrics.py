@@ -18,6 +18,15 @@ class MetricsRegistry:
             "campusly_ai_f8_cursor_expired_total": 0,
             "campusly_ai_retention_processed_events_deleted_total": 0,
             "campusly_ai_retention_terminal_runs_deleted_total": 0,
+            "campusly_ai_retention_proposals_deleted_total": 0,
+            "campusly_ai_personal_dm_runs_completed_total": 0,
+            "campusly_ai_personal_dm_runs_failed_total": 0,
+            "campusly_ai_proposals_created_total": 0,
+            "campusly_ai_proposals_revised_total": 0,
+            "campusly_ai_proposals_executed_total": 0,
+            "campusly_ai_proposals_cancelled_total": 0,
+            "campusly_ai_proposals_failed_total": 0,
+            "campusly_ai_proposals_expired_total": 0,
         }
     )
 
