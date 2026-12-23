@@ -422,11 +422,19 @@ All responses carry `Cache-Control: no-store`. Auth: normal Campusly user sessio
       ]
     }
   ],
+  "hydrated_entities": {
+    "activities": [
+      { "id": 88, "title": "Code Sprint 2025", "status": "COMPLETED" }
+    ],
+    "sessions": [],
+    "students": []
+  },
   "decision": null,
   "execution_result": null,
   "error": null
 }
 ```
+- `hydrated_entities`: uses the exact `HydratedEntitiesOut` schema from Section 4.7 (`activities`, `sessions`, `students`), persisted per `ProposalRevision` from Core's dry-run validation (`POST /ai-tools/v2/proposals/validate`) and proxied verbatim on `GET /api/messaging/assistant/proposals/{proposal_id}` and `POST /api/messaging/assistant/proposals/{proposal_id}/decisions` (zero extra Core DB queries on read). Defaults to `{"activities": [], "sessions": [], "students": []}` when no existing entities are referenced or on rare Step-3 finalize fallback when AI Engine is temporarily unreachable. Canonical `actions[]` remain strictly ID-only (`activity_id`, `session_id`, `student_ids` / `student_id`) so `C7` `content_hash` stays decoupled from display metadata.
 - `status`: `"pending_approval" | "superseded" | "executing" | "executed" | "cancelled" | "failed" | "expired"`.
 - When `status === "executed"`, `decision` is `{ "decision": "approve", "variant": "publish", "decided_at": "..." }` and `execution_result` is:
   ```json
