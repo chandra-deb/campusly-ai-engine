@@ -384,7 +384,7 @@ All V2 endpoints below live on the AI Engine FastAPI server under `Core -> AI` E
 ### 5.3 `GET /v1/proposals/{proposal_id}`
 - **Scope:** `proposals:read` **and** non-empty JWT `actor_id` (`401 {"error": "unauthorized"}` if omitted).
 - **Behavior:** Loads the proposal and its latest revision (or optional `?revision=<n>` query param to inspect a specific revision). Verifies `proposal.owner_user_id == claims.actor_id` (returns `404 {"error": "proposal_not_found"}` for foreign users to avoid existence leaks). Evaluates TTL expiry lazily (`pending_approval` with `expires_at <= now` transitions to `expired`).
-- **Response `200`:** `ProposalDetailOut` matching Section 6.2 of [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) (with `org_name` omitted or hydrated by Core).
+- **Response `200`:** `ProposalDetailOut` matching Section 6.2 of [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) (with `org_name` omitted or hydrated by Core, and `hydrated_entities` serialized directly from `ProposalRevision.hydrated_entities`).
 
 ### 5.4 `POST /v1/proposals/{proposal_id}/begin-decision`
 - **Scope:** `proposals:write` **and** non-empty JWT `actor_id`.
@@ -450,7 +450,7 @@ All V2 endpoints below live on the AI Engine FastAPI server under `Core -> AI` E
   - `execution_status`: `"succeeded" | "failed" | "cancelled"`.
   - When `revert_to_pending == true` (only valid if `execution_status == "failed"` and no Core receipt committed, e.g., transient DB lock timeout), transitions `executing` → `pending_approval` without posting a failure message so the organizer can tap Approve again.
   - Otherwise transitions `executing` (or `pending_approval` during Core crash reconciliation) → `"executed"` / `"failed"` / `"cancelled"` idempotently (replays with matching `receipt_id` return `200`).
-- **Response `200`:** updated `ProposalDetailOut`.
+- **Response `200`:** updated `ProposalDetailOut` (including `hydrated_entities` from `ProposalRevision.hydrated_entities`).
 
 ---
 
