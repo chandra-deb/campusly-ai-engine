@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel
-from pydantic_ai import Agent, RunContext
+from pydantic import BaseModel, ValidationError
+from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
@@ -52,7 +53,7 @@ from campusly_ai.agents.prompts import (
     render_leader_prompt,
     render_question_prompt,
 )
-from campusly_ai.core.client import CorePermissionDenied, CoreUnavailable
+from campusly_ai.core.client import CoreContractError, CorePermissionDenied, CoreUnavailable
 from campusly_ai.settings import Settings
 
 
@@ -226,6 +227,16 @@ class PydanticAIGateway:
             retries=2,
         )
 
+        def _parse_iso_date_arg(raw: str | None, field_name: str) -> date | None:
+            if raw is None or not raw.strip():
+                return None
+            try:
+                return date.fromisoformat(raw.strip())
+            except ValueError as exc:
+                raise ModelRetry(
+                    f"Invalid {field_name} {raw!r}: expected ISO date YYYY-MM-DD"
+                ) from exc
+
         @self._personal_agent.tool
         async def list_org_activities(
             ctx: RunContext[_PersonalDeps],
@@ -239,16 +250,19 @@ class PydanticAIGateway:
             limit: int = 20,
         ) -> dict[str, Any]:
             """Search/list the organization's activities across all statuses (incl. DRAFT)."""
-            res = await ctx.deps.tools.list_org_activities(
-                org_id,
-                q=q,
-                statuses=statuses,
-                session_date=date.fromisoformat(session_date) if session_date else None,
-                from_date=date.fromisoformat(from_date) if from_date else None,
-                to_date=date.fromisoformat(to_date) if to_date else None,
-                upcoming_only=upcoming_only,
-                limit=limit,
-            )
+            try:
+                res = await ctx.deps.tools.list_org_activities(
+                    org_id,
+                    q=q,
+                    statuses=statuses,
+                    session_date=_parse_iso_date_arg(session_date, "session_date"),
+                    from_date=_parse_iso_date_arg(from_date, "from_date"),
+                    to_date=_parse_iso_date_arg(to_date, "to_date"),
+                    upcoming_only=upcoming_only,
+                    limit=limit,
+                )
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"list_org_activities error: {exc}") from exc
             return res.model_dump(mode="json")
 
         @self._personal_agent.tool
@@ -257,7 +271,10 @@ class PydanticAIGateway:
             activity_id: int,
         ) -> dict[str, Any] | None:
             """Inspect full organizer detail (incl. DRAFT, sessions, and optimistic version)."""
-            res = await ctx.deps.tools.get_activity_detail(activity_id)
+            try:
+                res = await ctx.deps.tools.get_activity_detail(activity_id)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"get_activity_detail error: {exc}") from exc
             return res.model_dump(mode="json") if res is not None else None
 
         @self._personal_agent.tool
@@ -269,12 +286,15 @@ class PydanticAIGateway:
             include_unscanned_window_id: int | None = None,
         ) -> dict[str, Any] | None:
             """Fetch read-only attendance stats, windows, volunteers, and optional unscanned."""
-            res = await ctx.deps.tools.get_activity_attendance_report(
-                activity_id,
-                session_id=session_id,
-                session_date=date.fromisoformat(session_date) if session_date else None,
-                include_unscanned_window_id=include_unscanned_window_id,
-            )
+            try:
+                res = await ctx.deps.tools.get_activity_attendance_report(
+                    activity_id,
+                    session_id=session_id,
+                    session_date=_parse_iso_date_arg(session_date, "session_date"),
+                    include_unscanned_window_id=include_unscanned_window_id,
+                )
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"get_activity_attendance_report error: {exc}") from exc
             return res.model_dump(mode="json") if res is not None else None
 
         @self._personal_agent.tool
@@ -285,11 +305,14 @@ class PydanticAIGateway:
             activity_ids: list[int] | None = None,
         ) -> dict[str, Any]:
             """Fetch read-only org attendance reports for a date (e.g. today) or activity IDs."""
-            res = await ctx.deps.tools.get_org_attendance_report(
-                org_id,
-                session_date=date.fromisoformat(session_date) if session_date else None,
-                activity_ids=activity_ids,
-            )
+            try:
+                res = await ctx.deps.tools.get_org_attendance_report(
+                    org_id,
+                    session_date=_parse_iso_date_arg(session_date, "session_date"),
+                    activity_ids=activity_ids,
+                )
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"get_org_attendance_report error: {exc}") from exc
             return res.model_dump(mode="json")
 
         @self._personal_agent.tool
@@ -299,7 +322,10 @@ class PydanticAIGateway:
             limit: int = 10,
         ) -> dict[str, Any]:
             """Search all university students by name or university ID for volunteer assignment."""
-            res = await ctx.deps.tools.search_students(query, limit=limit)
+            try:
+                res = await ctx.deps.tools.search_students(query, limit=limit)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"search_students error: {exc}") from exc
             return res.model_dump(mode="json")
 
         @self._personal_agent.tool
@@ -309,7 +335,10 @@ class PydanticAIGateway:
             actions: list[dict[str, Any]],
         ) -> dict[str, Any]:
             """Run strictly read-only Core dry-run validation on a candidate action bundle."""
-            res = await ctx.deps.tools.validate_proposal(org_id, actions)
+            try:
+                res = await ctx.deps.tools.validate_proposal(org_id, actions)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"validate_proposal_draft error: {exc}") from exc
             return res.model_dump(mode="json")
 
         @self._personal_agent.tool
@@ -423,12 +452,13 @@ class PydanticAIGateway:
         tools: PersonalAssistantTools,
     ) -> PersonalAssistantDecision:
         prompt = render_personal_dm_prompt(ctx)
+        session_hash = hashlib.sha256(ctx.owner_user_id.encode("utf-8")).hexdigest()[:16]
         try:
             async with asyncio.timeout(self._settings.run_wall_clock_seconds):
                 result = await self._personal_agent.run(
                     prompt,
                     deps=_PersonalDeps(tools=tools),
-                    model_settings=self._model_settings(f"campusly-pa-{ctx.owner_user_id}"),
+                    model_settings=self._model_settings(f"campusly-pa-{session_hash}"),
                     usage_limits=UsageLimits(request_limit=8),
                 )
             return result.output

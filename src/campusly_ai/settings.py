@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     # Personal Assistant V2 timezone & proposal settings
     default_timezone: str = "Asia/Shanghai"
     proposal_ttl_hours: int = Field(default=24, ge=1, le=168)
+    proposal_executing_timeout_seconds: int = Field(default=300, ge=30, le=3600)
 
     # Synchronous DM Draft Reply limits & timeouts (strictly < Core's 25s read timeout)
     draft_reply_timeout_seconds: int = Field(default=20, ge=5, le=22)

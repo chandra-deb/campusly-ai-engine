@@ -201,7 +201,7 @@ def parse_local_date(phrase: str, *, now_utc: datetime, tz_name: str) -> date | 
 
     m_wd = _WEEKDAY_RE.search(text)
     if m_wd:
-        modifier = (m_wd.group(1) or "").strip().lower()
+        modifier = " ".join((m_wd.group(1) or "").strip().lower().split())
         target_wd = _WEEKDAYS[m_wd.group(2).lower()]
         today_wd = today.weekday()
         days_ahead = (target_wd - today_wd) % 7
@@ -228,7 +228,9 @@ def parse_local_time_range(
     default_date: date | None = None,
 ) -> tuple[date, datetime, datetime] | None:
     """Parse a local time range such as `next Friday 2-5pm` or `2:00 to 2:30pm` into UTC."""
-    m = _TIME_RANGE_RE.search(phrase)
+    # Strip ISO dates first so `YYYY-MM-DD` never fools `_TIME_RANGE_RE` into matching `MM-DD`.
+    time_text = _ISO_DATE_RE.sub(" ", phrase)
+    m = _TIME_RANGE_RE.search(time_text)
     if not m:
         return None
     sh, sm_raw, s_mer, eh, em_raw, e_mer = m.groups()
@@ -237,12 +239,18 @@ def parse_local_time_range(
     end_h = int(eh)
     end_m = int(em_raw) if em_raw else 0
 
-    # Inherit meridiem cleanly for phrases like "2-5pm" or "2:00 to 2:30pm".
+    # Inherit meridiem cleanly for phrases like "2-5pm", "10-12pm", "11-2pm", or "2:00 to 2:30pm".
     effective_s_mer = s_mer
-    if effective_s_mer is None and e_mer is not None and start_h <= 12:
-        if e_mer.lower() == "pm" and start_h <= end_h:
-            effective_s_mer = "pm"
-        elif e_mer.lower() == "am" and start_h <= end_h:
+    if effective_s_mer is None and e_mer is not None and 1 <= start_h <= 12:
+        e_mer_l = e_mer.lower()
+        if e_mer_l == "pm":
+            if end_h == 12 and start_h < 12:
+                effective_s_mer = "am"
+            elif start_h <= end_h or start_h == 12:
+                effective_s_mer = "pm"
+            else:
+                effective_s_mer = "am"
+        elif start_h <= end_h or start_h == 12:
             effective_s_mer = "am"
 
     t_start = _to_24h(start_h, start_m, effective_s_mer)
@@ -287,7 +295,8 @@ def parse_local_datetime(
     if re.search(r"\bnoon\b", lower):
         return datetime.combine(target_date, time(12, 0, 0), tzinfo=tz).astimezone(UTC)
 
-    m = _SINGLE_TIME_RE.search(text)
+    time_text = _ISO_DATE_RE.sub(" ", text)
+    m = _SINGLE_TIME_RE.search(time_text)
     if not m:
         return None
     if m.group(1) is not None:

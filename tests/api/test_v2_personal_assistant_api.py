@@ -617,3 +617,384 @@ async def test_lazy_ttl_expiry_and_proposal_retention_sweep(
             await session.execute(select(Proposal).where(Proposal.id == prop_id))
         ).scalar_one_or_none()
     assert remaining is None
+
+
+async def test_finalize_decision_state_machine_hardening_and_stale_executing_reclaim(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    core_keypair: tuple[KeyPair, Path],
+) -> None:
+    """Verify finalize-decision guards stale revisions/variants/status pairs & executing reclaim."""
+    from campusly_ai.db.models import ProposalRevision
+
+    core_pair, _ = core_keypair
+    clock_now = [T0]
+    app = create_app(
+        settings,
+        session_factory=session_factory,
+        core_keys={core_pair.kid: core_pair.public_key},
+        clock=lambda: clock_now[0],
+    )
+    transport = ASGITransport(app=app)
+    dm_conv = uuid4()
+
+    actions_r1 = [
+        {
+            "type": "create_activity_bundle",
+            "title": "Workshop R1",
+            "activity_type": "WORKSHOP",
+            "entry_mode": "REGISTERED",
+            "max_participants": 40,
+            "has_waitlist": False,
+            "priority_departments": [],
+            "priority_academic_levels": [],
+            "requires_approval": False,
+            "questionnaire_schema": {},
+            "questionnaire_questions": [],
+            "reviewer_emails": [],
+            "sessions": [],
+            "create_group": True,
+        }
+    ]
+    actions_r2 = [
+        {
+            **actions_r1[0],
+            "title": "Workshop R2",
+            "sessions": [
+                {
+                    "session_date": "2026-12-26",
+                    "start_time": "2026-12-26T06:00:00Z",
+                    "end_time": "2026-12-26T09:00:00Z",
+                    "location": "B201",
+                }
+            ],
+        }
+    ]
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                PersonalDm(user_id="u-pres-1", conversation_id=dm_conv, agent_sub="pa-u-pres-1")
+            )
+            prop1, _, _ = await create_or_revise_proposal(
+                session,
+                owner_user_id="u-pres-1",
+                conversation_id=dm_conv,
+                org_id=12,
+                org_name="CESS",
+                actions=actions_r1,
+                allowed_variants=["draft"],
+                preferred_variant="draft",
+                publish_blockers=["Add a session"],
+                warnings=[],
+                expected_versions={},
+                hydrated_entities=HydratedEntities(),
+                kind="create_activity_bundle",
+                title="Create Workshop R1",
+                summary="No sessions",
+                mode="propose",
+                now=T0,
+            )
+            prop1, _, _ = await create_or_revise_proposal(
+                session,
+                owner_user_id="u-pres-1",
+                conversation_id=dm_conv,
+                org_id=12,
+                org_name="CESS",
+                actions=actions_r2,
+                allowed_variants=["publish", "draft"],
+                preferred_variant="publish",
+                publish_blockers=[],
+                warnings=[],
+                expected_versions={},
+                hydrated_entities=HydratedEntities(),
+                kind="create_activity_bundle",
+                title="Create Workshop R2",
+                summary="1 session",
+                mode="revise",
+                now=T0 + timedelta(seconds=10),
+            )
+            prop1_id = prop1.id
+
+    h_r1_draft = compute_proposal_content_hash(
+        proposal_id=prop1_id, revision=1, org_id=12, variant="draft", actions=actions_r1
+    )
+    h_r1_pub = compute_proposal_content_hash(
+        proposal_id=prop1_id, revision=1, org_id=12, variant="publish", actions=actions_r1
+    )
+    h_r2_pub = compute_proposal_content_hash(
+        proposal_id=prop1_id, revision=2, org_id=12, variant="publish", actions=actions_r2
+    )
+    h_r2_draft = compute_proposal_content_hash(
+        proposal_id=prop1_id, revision=2, org_id=12, variant="draft", actions=actions_r2
+    )
+
+    async with AsyncClient(transport=transport, base_url="http://ai.test") as client:
+        hdr = _auth_header(core_pair, scope="proposals:write", actor_id="u-pres-1")
+        hdr_read = _auth_header(core_pair, scope="proposals:read", actor_id="u-pres-1")
+
+        # 1. Inconsistent (decision, execution_status, variant) rejected with 422
+        for bad_payload in (
+            {
+                "revision": 2,
+                "decision": "cancel",
+                "variant": None,
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_pub,
+                "execution_status": "succeeded",
+            },
+            {
+                "revision": 2,
+                "decision": "approve",
+                "variant": "publish",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_pub,
+                "execution_status": "cancelled",
+            },
+            {
+                "revision": 2,
+                "decision": "cancel",
+                "variant": None,
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_pub,
+                "execution_status": "failed",
+                "revert_to_pending": True,
+            },
+        ):
+            res = await client.post(
+                f"/v1/proposals/{prop1_id}/finalize-decision",
+                headers=hdr,
+                json=bad_payload,
+            )
+            assert res.status_code == 422
+
+        # 2. Stale revision=1 with execution_status="failed" MUST NOT kill active r2!
+        res = await client.post(
+            f"/v1/proposals/{prop1_id}/finalize-decision",
+            headers=hdr,
+            json={
+                "revision": 1,
+                "decision": "approve",
+                "variant": "draft",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r1_draft,
+                "execution_status": "failed",
+                "error": {"code": "stale_activity", "message": "stale"},
+            },
+        )
+        assert res.status_code == 409
+        assert res.json()["error"] == "proposal_superseded"
+        res_get = await client.get(f"/v1/proposals/{prop1_id}", headers=hdr_read)
+        assert res_get.json()["status"] == "pending_approval"
+        assert res_get.json()["revision"] == 2
+
+        # 3. Disallowed variant ("publish" on draft-only r1) rejected with 409 invalid_variant!
+        res = await client.post(
+            f"/v1/proposals/{prop1_id}/finalize-decision",
+            headers=hdr,
+            json={
+                "revision": 1,
+                "decision": "approve",
+                "variant": "publish",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r1_pub,
+                "execution_status": "succeeded",
+                "execution_result": {"summary": "Escalated!"},
+            },
+        )
+        assert res.status_code == 409
+        assert res.json()["error"] == "invalid_variant"
+
+        # 4. Lock r2 with variant="draft" -> finalize or revert with "publish" MUST be 409!
+        res_b = await client.post(
+            f"/v1/proposals/{prop1_id}/begin-decision",
+            headers=hdr,
+            json={"revision": 2, "decision": "approve", "variant": "draft"},
+        )
+        assert res_b.status_code == 200
+
+        res_esc = await client.post(
+            f"/v1/proposals/{prop1_id}/finalize-decision",
+            headers=hdr,
+            json={
+                "revision": 2,
+                "decision": "approve",
+                "variant": "publish",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_pub,
+                "execution_status": "succeeded",
+                "execution_result": {"summary": "Wrong variant"},
+            },
+        )
+        assert res_esc.status_code == 409
+        assert res_esc.json()["error"] == "invalid_variant"
+
+        res_rev_bad = await client.post(
+            f"/v1/proposals/{prop1_id}/finalize-decision",
+            headers=hdr,
+            json={
+                "revision": 2,
+                "decision": "approve",
+                "variant": "publish",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_pub,
+                "execution_status": "failed",
+                "revert_to_pending": True,
+            },
+        )
+        assert res_rev_bad.status_code == 409
+        assert res_rev_bad.json()["error"] == "invalid_variant"
+
+        # 5. Stale executing timeout reclaims stuck proposal back to pending_approval!
+        summary = await sweep_retention(
+            session_factory,
+            now=T0 + timedelta(minutes=10),
+            processed_events_retention_days=14,
+            terminal_runs_retention_days=14,
+            proposals_retention_days=30,
+            executing_timeout_seconds=300,
+        )
+        assert summary.proposals_executing_reclaimed == 1
+        assert summary.proposals_expired == 0
+
+        res_get2 = await client.get(f"/v1/proposals/{prop1_id}", headers=hdr_read)
+        assert res_get2.json()["status"] == "pending_approval"
+
+        # 6. Crash reconciliation: Core committed r1 ("draft") before r2 was drafted -> aligns
+        # current_revision=1, supersedes r2, and supports idempotent replay!
+        reconcile_receipt = uuid4()
+        reconcile_body = {
+            "revision": 1,
+            "decision": "approve",
+            "variant": "draft",
+            "receipt_id": str(reconcile_receipt),
+            "content_hash": h_r1_draft,
+            "execution_status": "succeeded",
+            "execution_result": {"summary": "Saved Workshop R1 as draft.", "activity_id": 201},
+        }
+        for _ in range(2):
+            res_rec = await client.post(
+                f"/v1/proposals/{prop1_id}/finalize-decision",
+                headers=hdr,
+                json=reconcile_body,
+            )
+            assert res_rec.status_code == 200
+            assert res_rec.json()["status"] == "executed"
+            assert res_rec.json()["revision"] == 1
+            assert res_rec.json()["title"] == "Create Workshop R1"
+
+        async with session_factory() as session:
+            rev2_row = (
+                await session.execute(
+                    select(ProposalRevision).where(
+                        ProposalRevision.proposal_id == prop1_id,
+                        ProposalRevision.revision == 2,
+                    )
+                )
+            ).scalar_one()
+        assert rev2_row.status == "superseded"
+
+        # 7. Superseded whole proposal & expired proposal both reject execution_status="failed"
+        async with session_factory() as session:
+            async with session.begin():
+                sup_p, _, _ = await create_or_revise_proposal(
+                    session,
+                    owner_user_id="u-pres-1",
+                    conversation_id=dm_conv,
+                    org_id=12,
+                    org_name="CESS",
+                    actions=actions_r2,
+                    allowed_variants=["publish", "draft"],
+                    preferred_variant="publish",
+                    publish_blockers=[],
+                    warnings=[],
+                    expected_versions={},
+                    hydrated_entities=HydratedEntities(),
+                    kind="create_activity_bundle",
+                    title="Old Proposal",
+                    summary="1 session",
+                    mode="propose",
+                    now=T0 + timedelta(minutes=11),
+                )
+                exp_p, _, _ = await create_or_revise_proposal(
+                    session,
+                    owner_user_id="u-pres-1",
+                    conversation_id=dm_conv,
+                    org_id=12,
+                    org_name="CESS",
+                    actions=actions_r2,
+                    allowed_variants=["publish", "draft"],
+                    preferred_variant="publish",
+                    publish_blockers=[],
+                    warnings=[],
+                    expected_versions={},
+                    hydrated_entities=HydratedEntities(),
+                    kind="create_activity_bundle",
+                    title="New Proposal",
+                    summary="1 session",
+                    mode="propose",
+                    ttl_hours=1,
+                    now=T0 + timedelta(minutes=12),
+                )
+                sup_pid, exp_pid = sup_p.id, exp_p.id
+
+        # Superseded whole proposal rejects failed finalize with 409 proposal_superseded
+        res_sup = await client.post(
+            f"/v1/proposals/{sup_pid}/finalize-decision",
+            headers=hdr,
+            json={
+                "revision": 1,
+                "decision": "approve",
+                "variant": "draft",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_draft,
+                "execution_status": "failed",
+                "error": {"code": "err", "message": "failed"},
+            },
+        )
+        assert res_sup.status_code == 409
+        assert res_sup.json()["error"] == "proposal_superseded"
+
+        # Stuck executing past BOTH executing_timeout and expires_at transitions to expired
+        clock_now[0] = T0 + timedelta(minutes=13)
+        res_exp_begin = await client.post(
+            f"/v1/proposals/{exp_pid}/begin-decision",
+            headers=_auth_header(
+                core_pair,
+                scope="proposals:write",
+                actor_id="u-pres-1",
+                now=clock_now[0],
+            ),
+            json={"revision": 1, "decision": "approve", "variant": "draft"},
+        )
+        assert res_exp_begin.status_code == 200
+
+        clock_now[0] = T0 + timedelta(hours=2)
+        summary_exp = await sweep_retention(
+            session_factory,
+            now=clock_now[0],
+            processed_events_retention_days=14,
+            terminal_runs_retention_days=14,
+            proposals_retention_days=30,
+            executing_timeout_seconds=300,
+        )
+        assert summary_exp.proposals_executing_reclaimed == 1
+        assert summary_exp.proposals_expired == 1
+
+        res_exp_fail = await client.post(
+            f"/v1/proposals/{exp_pid}/finalize-decision",
+            headers=_auth_header(
+                core_pair, scope="proposals:write", actor_id="u-pres-1", now=clock_now[0]
+            ),
+            json={
+                "revision": 1,
+                "decision": "approve",
+                "variant": "draft",
+                "receipt_id": str(uuid4()),
+                "content_hash": h_r2_draft,
+                "execution_status": "failed",
+                "error": {"code": "err", "message": "late fail"},
+            },
+        )
+        assert res_exp_fail.status_code == 409
+        assert res_exp_fail.json()["error"] == "proposal_expired"

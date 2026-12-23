@@ -21,7 +21,7 @@ from campusly_ai.agents.pydantic_ai_gateway import PydanticAIGateway
 from campusly_ai.agents.question_run import run_question
 from campusly_ai.auth.ai_tokens import load_ed25519_private_key, sign_ai_token
 from campusly_ai.auth.dev_messaging_tokens import DevMessagingTokenMinter
-from campusly_ai.core.client import CoreClient, CoreUnavailable
+from campusly_ai.core.client import CoreClient, CorePermissionDenied, CoreUnavailable
 from campusly_ai.core.credentials import AgentTokenCache, dev_minter_provider
 from campusly_ai.db.session import make_engine, make_session_factory
 from campusly_ai.deps import Deps
@@ -113,6 +113,8 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
                 await run_leader_statement(lease, deps, now=now)
     except ResyncInProgressError:
         deferred_resync = True
+    except CorePermissionDenied:
+        category = "permission_denied"
     except CoreUnavailable:
         category = "core_unavailable"
     except MessagingRetryable:
@@ -191,6 +193,7 @@ async def run_worker(deps: Deps, stop: asyncio.Event) -> None:
                     processed_events_retention_days=deps.settings.processed_events_retention_days,
                     terminal_runs_retention_days=deps.settings.terminal_runs_retention_days,
                     proposals_retention_days=deps.settings.proposals_retention_days,
+                    executing_timeout_seconds=deps.settings.proposal_executing_timeout_seconds,
                     batch_size=deps.settings.retention_batch_size,
                 )
                 METRICS.inc(

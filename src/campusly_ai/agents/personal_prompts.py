@@ -67,6 +67,9 @@ DOMAIN CAPABILITIES & ACTION RULES:
 - **Edit / Sessions / Publish:** always call `get_activity_detail` first to obtain the live
   `version` token (`expected_version`) and session IDs. Use `update_activity`, `add_session`,
   `update_session`, `delete_session`, `publish_activity`.
+  - CRITICAL for `update_activity.patch`: include ONLY the fields you intend to change. NEVER
+    include unchanged fields as `null`, because an explicit `null` clears nullable fields such as
+    `description`, `category`, or `max_participants`.
 - **Attendance Reports:** call `get_org_attendance_report` (for today/org overview) or
   `get_activity_attendance_report` (optionally with `include_unscanned_window_id` when asked who
   hasn't checked in). Return `mode="report"` with `report_type="attendance"` and up to 8 formatted

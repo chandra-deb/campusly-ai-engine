@@ -310,8 +310,11 @@ async def create_or_revise_proposal(
         proposal.summary = summary
         proposal.preferred_variant = preferred_variant
         if cloned_from_activity_id is not None:
-            proposal.cloned_from_activity_id = cloned_from_activity_id
-            proposal.cloned_from_title = cloned_from_title
+            if cloned_from_activity_id != proposal.cloned_from_activity_id:
+                proposal.cloned_from_activity_id = cloned_from_activity_id
+                proposal.cloned_from_title = cloned_from_title
+            elif cloned_from_title is not None:
+                proposal.cloned_from_title = cloned_from_title
         proposal.expires_at = expires_at
         proposal.updated_at = now
         await session.flush()
@@ -380,6 +383,29 @@ async def create_or_revise_proposal(
     await session.flush()
     METRICS.inc("campusly_ai_proposals_created_total")
     return proposal, rev, False
+
+
+async def get_revision_by_source_message(
+    session: AsyncSession,
+    owner_user_id: str,
+    source_message_id: UUID,
+) -> tuple[Proposal, ProposalRevision] | None:
+    """Return an existing proposal revision already created for `source_message_id`, if any."""
+    row = (
+        await session.execute(
+            select(Proposal, ProposalRevision)
+            .join(ProposalRevision, ProposalRevision.proposal_id == Proposal.id)
+            .where(
+                Proposal.owner_user_id == owner_user_id,
+                ProposalRevision.source_message_id == source_message_id,
+            )
+            .order_by(ProposalRevision.id.desc())
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    return row[0], row[1]
 
 
 async def set_revision_posted_message(
@@ -580,10 +606,21 @@ async def finalize_proposal_decision(
     now: datetime,
 ) -> ProposalDetailOut:
     """Idempotently commit Core's authoritative receipt and enqueue concise DM confirmation."""
-    if revert_to_pending and execution_status != "failed":
+    if revert_to_pending and (execution_status != "failed" or decision != "approve"):
         raise ProposalValidationError(
             "invalid_revert",
-            "revert_to_pending is only valid when execution_status is 'failed'",
+            "revert_to_pending is only valid when decision='approve' and execution_status='failed'",
+        )
+    if decision == "cancel" and (execution_status != "cancelled" or variant is not None):
+        raise ProposalValidationError(
+            "invalid_decision_state",
+            "decision='cancel' requires execution_status='cancelled' and variant=None",
+        )
+    if decision == "approve" and (execution_status == "cancelled" or variant is None):
+        raise ProposalValidationError(
+            "invalid_decision_state",
+            "decision='approve' requires a non-null variant and execution_status in "
+            "('succeeded', 'failed')",
         )
 
     async with session_factory() as session:
@@ -625,10 +662,20 @@ async def finalize_proposal_decision(
 
             # Handle transient pre-commit abort revert (`executing` -> `pending_approval`)
             if revert_to_pending:
-                if proposal.current_revision != revision or proposal.status != "executing":
+                if (
+                    proposal.current_revision != revision
+                    or proposal.status != "executing"
+                    or rev.status != "executing"
+                ):
                     raise ProposalConflictError(
                         "proposal_state_conflict",
                         "Proposal is not currently executing this revision",
+                    )
+                if proposal.locked_variant is not None and variant != proposal.locked_variant:
+                    raise ProposalConflictError(
+                        "invalid_variant",
+                        f"Variant {variant!r} does not match locked variant "
+                        f"{proposal.locked_variant!r}",
                     )
                 proposal.locked_variant = None
                 proposal.updated_at = now
@@ -660,33 +707,68 @@ async def finalize_proposal_decision(
                     "Proposal already finalized with a different receipt",
                 )
 
-            if proposal.current_revision != revision and proposal.status == "superseded":
-                # Allow Core crash reconciliation if Core already committed an approved receipt
-                # before superseding occurred; otherwise reject superseded revision.
+            # Reject finalizing a non-current revision while a different revision is executing.
+            if proposal.current_revision != revision and proposal.status == "executing":
+                raise ProposalConflictError(
+                    "proposal_executing",
+                    "A different revision of this proposal is currently executing",
+                )
+
+            # Expired proposals reject non-succeeded finalizes; only Core crash reconciliation
+            # of an already-committed approval receipt may finalize to executed.
+            if proposal.status == "expired" or rev.status == "expired":
                 if execution_status != "succeeded":
                     raise ProposalConflictError(
-                        "proposal_superseded",
-                        "Proposal revision was superseded",
+                        "proposal_expired",
+                        "This proposal has expired",
                     )
 
-            # Verify canonical content_hash when committing a succeeded approval
-            if decision == "approve" and execution_status == "succeeded":
-                if variant is None:
-                    raise ProposalValidationError(
-                        "variant_required", "variant is required for approved execution"
-                    )
-                expected_hash = compute_proposal_content_hash(
-                    proposal_id=proposal.id,
-                    revision=revision,
-                    org_id=proposal.org_id,
-                    variant=variant,
-                    actions=rev.actions,
+            # Superseded revision or superseded proposal: reject non-succeeded finalizes so a
+            # stale revision can never overwrite an active newer revision or superseded proposal.
+            is_superseded_target = (
+                proposal.current_revision != revision
+                or proposal.status == "superseded"
+                or rev.status == "superseded"
+            )
+            if is_superseded_target and execution_status != "succeeded":
+                raise ProposalConflictError(
+                    "proposal_superseded",
+                    "Proposal revision was superseded",
                 )
-                if content_hash.lower() != expected_hash:
+
+            # Verify allowed variant, executing lock match, and canonical content_hash.
+            if decision == "approve":
+                if variant is None or variant not in rev.allowed_variants:
                     raise ProposalConflictError(
-                        "content_hash_mismatch",
-                        "Finalized content_hash does not match stored revision actions",
+                        "invalid_variant",
+                        f"Variant {variant!r} is not allowed for this proposal",
                     )
+                if (
+                    proposal.status == "executing"
+                    and proposal.locked_variant is not None
+                    and variant != proposal.locked_variant
+                ):
+                    raise ProposalConflictError(
+                        "invalid_variant",
+                        f"Variant {variant!r} does not match locked variant "
+                        f"{proposal.locked_variant!r}",
+                    )
+                if execution_status == "succeeded":
+                    expected_hash = compute_proposal_content_hash(
+                        proposal_id=proposal.id,
+                        revision=revision,
+                        org_id=proposal.org_id,
+                        variant=variant,
+                        actions=rev.actions,
+                    )
+                    stored_hash = rev.content_hashes.get(variant)
+                    if (
+                        stored_hash is not None and stored_hash.lower() != expected_hash
+                    ) or content_hash.lower() != expected_hash:
+                        raise ProposalConflictError(
+                            "content_hash_mismatch",
+                            "Finalized content_hash does not match stored revision actions",
+                        )
 
             mapped_status: ProposalStatus
             if execution_status == "succeeded":
@@ -698,6 +780,23 @@ async def finalize_proposal_decision(
             else:
                 mapped_status = "failed"
                 METRICS.inc("campusly_ai_proposals_failed_total")
+
+            # If Core crash-reconciled an approved receipt for an older revision, mark any newer
+            # pending revisions superseded and align current_revision to the executed revision.
+            if proposal.current_revision != revision:
+                await session.execute(
+                    update(ProposalRevision)
+                    .where(
+                        ProposalRevision.proposal_id == proposal.id,
+                        ProposalRevision.revision != revision,
+                        ProposalRevision.status == "pending_approval",
+                    )
+                    .values(status="superseded")
+                )
+                proposal.current_revision = revision
+                proposal.title = rev.title
+                proposal.summary = rev.summary
+                proposal.preferred_variant = rev.preferred_variant
 
             proposal.status = mapped_status
             proposal.decision = decision

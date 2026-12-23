@@ -202,12 +202,21 @@ def check_ambiguous_volunteer_selection(
         for sid in picked_from_group:
             cand = candidate_by_id[sid]
             uid_match = cand.university_id.lower() in combined_user_text
-            full_name_match = cand.name.strip().lower() in combined_user_text
-            # Check full name isn't shared by multiple candidates in this ambiguous set
-            same_full_name_count = sum(
-                1 for other in candidates if other.name.strip().lower() == cand.name.strip().lower()
+            cand_name = cand.name.strip().lower()
+            full_name_match = cand_name in combined_user_text
+            # Ensure no other candidate shares this full name OR has this name as a token/prefix
+            # (e.g. "Rahim" vs "Rahim Ahmed" when the organizer only wrote "assign Rahim").
+            conflicting_name_count = sum(
+                1
+                for other in candidates
+                if other.student_id != cand.student_id
+                and (
+                    other.name.strip().lower() == cand_name
+                    or other.name.strip().lower().startswith(cand_name + " ")
+                    or cand_name in other.name.strip().lower().split()
+                )
             )
-            unambiguous = uid_match or (full_name_match and same_full_name_count == 1)
+            unambiguous = uid_match or (full_name_match and conflicting_name_count == 0)
             if not unambiguous:
                 chips = [
                     PersonalSuggestion(

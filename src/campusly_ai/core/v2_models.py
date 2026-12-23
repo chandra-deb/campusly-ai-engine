@@ -403,7 +403,12 @@ class UpdateActivityAction(BaseModel):
     type: Literal["update_activity"]
     activity_id: int = Field(..., ge=1)
     expected_version: str = Field(..., min_length=1, max_length=64)
-    patch: ActivityUpdatePatch
+    patch: ActivityUpdatePatch = Field(
+        description=(
+            "Partial update containing ONLY the fields being changed; omit unchanged fields "
+            "instead of setting them to null."
+        )
+    )
 
 
 class PublishActivityAction(BaseModel):

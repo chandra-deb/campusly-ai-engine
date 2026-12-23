@@ -68,6 +68,26 @@ class FinalizeDecisionInput(BaseModel):
     error: ProposalErrorOut | None = None
     revert_to_pending: bool = False
 
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> FinalizeDecisionInput:
+        if self.revert_to_pending:
+            if self.decision != "approve" or self.execution_status != "failed":
+                raise ValueError(
+                    "'revert_to_pending' is only valid when decision='approve' and "
+                    "execution_status='failed'"
+                )
+        if self.decision == "cancel":
+            if self.execution_status != "cancelled":
+                raise ValueError("decision='cancel' requires execution_status='cancelled'")
+            if self.variant is not None:
+                raise ValueError("'variant' must be omitted or null when decision='cancel'")
+        else:
+            if self.execution_status == "cancelled":
+                raise ValueError("decision='approve' cannot have execution_status='cancelled'")
+            if self.variant is None:
+                raise ValueError("'variant' is required when decision='approve'")
+        return self
+
 
 def _require_actor(claims: CoreClaims) -> str:
     actor_id = claims.actor_id.strip() if claims.actor_id else ""

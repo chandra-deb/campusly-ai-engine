@@ -47,6 +47,7 @@ from campusly_ai.proposals.store import (
     cancel_active_proposal,
     create_or_revise_proposal,
     get_active_proposal,
+    get_revision_by_source_message,
     set_revision_posted_message,
 )
 from campusly_ai.proposals.time_parse import resolve_local_time_phrase
@@ -113,8 +114,17 @@ class _ScopedPersonalTools:
         )
 
     async def get_activity_detail(self, activity_id: int) -> OrganizerActivityDetail | None:
-        detail = await self._deps.core.organizer_activity(activity_id, actor_id=self._actor_id)
+        try:
+            detail = await self._deps.core.organizer_activity(activity_id, actor_id=self._actor_id)
+        except CorePermissionDenied:
+            # Distinguish cross-org activity access denial from full organizer role revocation.
+            ctx = await self._deps.core.user_context(self._actor_id, actor_id=self._actor_id)
+            if ctx is None or not ctx.eligible or not ctx.organizations:
+                raise
+            return None
         if detail is not None:
+            if detail.org_id not in self._allowed_org_ids:
+                return None
             self.fetched_activities[detail.id] = detail
         return detail
 
@@ -126,13 +136,22 @@ class _ScopedPersonalTools:
         session_date: date | None = None,
         include_unscanned_window_id: int | None = None,
     ) -> ActivityAttendanceReport | None:
-        return await self._deps.core.activity_attendance_report(
-            activity_id,
-            actor_id=self._actor_id,
-            session_id=session_id,
-            session_date=session_date,
-            include_unscanned_window_id=include_unscanned_window_id,
-        )
+        try:
+            report = await self._deps.core.activity_attendance_report(
+                activity_id,
+                actor_id=self._actor_id,
+                session_id=session_id,
+                session_date=session_date,
+                include_unscanned_window_id=include_unscanned_window_id,
+            )
+        except CorePermissionDenied:
+            ctx = await self._deps.core.user_context(self._actor_id, actor_id=self._actor_id)
+            if ctx is None or not ctx.eligible or not ctx.organizations:
+                raise
+            return None
+        if report is not None and report.org_id not in self._allowed_org_ids:
+            return None
+        return report
 
     async def get_org_attendance_report(
         self,
@@ -206,6 +225,10 @@ async def _send_dm_message(
     except MessagingConflict:
         logger.info("personal_dm_reply_already_sent")
         return None
+    except CorePermissionDenied:
+        deps.tokens.invalidate(dm.agent_sub)
+        logger.info("personal_dm_agent_credential_revoked")
+        return None
 
 
 def _extract_existing_volunteer_ids(active: ActiveProposalView | None) -> frozenset[int]:
@@ -273,6 +296,50 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
     tz_name = deps.settings.default_timezone
     orgs_by_id = {o.org_id: o for o in org_ctx.organizations}
     allowed_org_ids = frozenset(orgs_by_id.keys())
+
+    # 1b. Idempotent retry guard: if an earlier attempt already persisted a proposal revision
+    # for `first_msg.id` and crashed/timed out before posting the card, re-post that exact card
+    # without re-running the LLM or superseding the already-created revision.
+    existing_for_turn: tuple[UUID, int, str, str, str, UUID | None] | None = None
+    async with deps.session_factory() as session:
+        existing_pair = await get_revision_by_source_message(session, dm.user_id, first_msg.id)
+        if existing_pair is not None:
+            ep, erev = existing_pair
+            existing_for_turn = (
+                ep.id,
+                erev.revision,
+                ep.kind,
+                erev.title,
+                erev.summary,
+                erev.posted_message_id,
+            )
+
+    if existing_for_turn is not None:
+        ep_id, ep_rev, ep_kind, ep_title, ep_summary, ep_posted_id = existing_for_turn
+        if ep_posted_id is not None:
+            return
+        retry_body = f"{ep_title} — {ep_summary}" if ep_summary else ep_title
+        card_metadata = build_v2_proposal_metadata(
+            headline="Review proposal",
+            body=retry_body,
+            proposal_id=ep_id,
+            revision=ep_rev,
+            proposal_kind=ep_kind,
+            summary=ep_summary,
+        )
+        posted_id = await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=retry_body,
+            metadata=card_metadata,
+            reply_to_seq=last_msg.seq,
+        )
+        if posted_id is not None:
+            async with deps.session_factory() as session:
+                async with session.begin():
+                    await set_revision_posted_message(session, ep_id, ep_rev, posted_id)
+        return
 
     # 2. Fetch recent DM messages from Messaging (ZERO DB TX open!)
     msg_client = deps.messaging_for_agent(dm.agent_sub)
@@ -586,7 +653,26 @@ async def _dispatch_decision(
             actor_id=dm.user_id,
         )
     except CorePermissionDenied:
-        await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=reply_to_seq)
+        try:
+            recheck_ctx = await deps.core.user_context(dm.user_id, actor_id=dm.user_id)
+        except CorePermissionDenied:
+            recheck_ctx = None
+        if recheck_ctx is None or not recheck_ctx.eligible or not recheck_ctx.organizations:
+            await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=reply_to_seq)
+            return
+        denied_body = "You don't have organizer permission for that activity or action."
+        metadata = build_v2_reply_metadata(
+            headline="Permission required",
+            body=denied_body,
+        )
+        await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=denied_body,
+            metadata=metadata,
+            reply_to_seq=reply_to_seq,
+        )
         return
 
     if not validation.valid or not validation.allowed_variants:
@@ -643,6 +729,8 @@ async def _dispatch_decision(
         fetched = tools.fetched_activities.get(cloned_from_id)
         if fetched is not None:
             cloned_from_title = fetched.title
+        elif active is not None and active.cloned_from_activity_id == cloned_from_id:
+            cloned_from_title = active.cloned_from_title
 
     persist_mode = "revise" if decision.mode == "revise_proposal" else "propose"
 
