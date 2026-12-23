@@ -60,8 +60,8 @@ _MONTHS: dict[str, int] = {
 
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _ISO_T_DATETIME_RE = re.compile(
-    r"(?<!\d)(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}"
-    r"(?::\d{2}(?:\.\d{1,6})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)(?!\d)"
+    r"(?<!\d)(?P<iso>\d{4}-\d{2}-\d{2}[Tt](?P<time>\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d{1,6})?)?)(?P<suffix>[Zz]|[+-]\d{2}:?\d{2})?)(?!\d)"
 )
 _ISO_SPACE_DATETIME_RE = re.compile(
     r"^\s*(\d{4}-\d{2}-\d{2})[ ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)(.*?)\s*$"
@@ -99,13 +99,33 @@ _SINGLE_TIME_RE = re.compile(
 )
 
 
+def _is_later_time_range_suffix(time_part: str, suffix: str) -> bool:
+    """Return True when `-HH:MM` is a later clock time instead of a UTC offset."""
+    start_match = re.fullmatch(r"(\d{2}):(\d{2})", time_part)
+    end_match = re.fullmatch(r"-(\d{2}):(\d{2})", suffix)
+    if start_match is None or end_match is None:
+        return False
+    start_hour = int(start_match.group(1))
+    start_minute = int(start_match.group(2))
+    end_hour = int(end_match.group(1))
+    end_minute = int(end_match.group(2))
+    if not (
+        0 <= start_hour <= 23
+        and 0 <= start_minute <= 59
+        and 0 <= end_hour <= 23
+        and 0 <= end_minute <= 59
+    ):
+        return False
+    return (end_hour, end_minute) > (start_hour, start_minute)
+
+
 def _parse_iso_datetime(phrase: str, *, tz_name: str) -> datetime | None:
     """Parse an ISO-8601 datetime string into an aware UTC datetime.
 
     Supports both `T`- and space-separated date/time values, optional fractional seconds,
     and `Z`/numeric timezone offsets. Naive ISO datetimes are interpreted in `tz_name`.
-    Natural-language time ranges such as `2026-03-15 14:00-17:00` are deliberately left
-    for `parse_local_time_range` instead of being mistaken for a negative UTC offset.
+    Negative suffixes that form a later clock time (e.g. `10:00-12:00`) are left for
+    `parse_local_time_range` instead of being mistaken for negative UTC offsets.
     """
     text = phrase.strip()
     if not text:
@@ -115,7 +135,10 @@ def _parse_iso_datetime(phrase: str, *, tz_name: str) -> datetime | None:
 
     t_match = _ISO_T_DATETIME_RE.search(text)
     if t_match is not None:
-        candidates.append(t_match.group(1))
+        time_part = t_match.group("time")
+        suffix = t_match.group("suffix") or ""
+        if not _is_later_time_range_suffix(time_part, suffix):
+            candidates.append(t_match.group("iso"))
 
     space_match = _ISO_SPACE_DATETIME_RE.fullmatch(text)
     if space_match is not None:
@@ -127,14 +150,14 @@ def _parse_iso_datetime(phrase: str, *, tz_name: str) -> datetime | None:
             candidates.append(f"{date_part} {time_part}{suffix}")
         elif re.fullmatch(r"\+\d{2}:?\d{2}", suffix):
             candidates.append(f"{date_part} {time_part}{suffix}")
-        elif re.fullmatch(r"-\d{2}:?\d{2}", suffix) and time_part.count(":") >= 2:
-            # A negative suffix is only unambiguous as a UTC offset when seconds are
-            # present; otherwise it is treated as a natural-language time range.
+        elif re.fullmatch(r"-\d{2}:?\d{2}", suffix) and not _is_later_time_range_suffix(
+            time_part, suffix
+        ):
             candidates.append(f"{date_part} {time_part}{suffix}")
 
     for space_tz_match in _ISO_SPACE_TZ_DATETIME_RE.finditer(text):
         date_part, time_part, suffix = space_tz_match.groups()
-        if suffix.startswith("-") and time_part.count(":") < 2:
+        if _is_later_time_range_suffix(time_part, suffix):
             continue
         candidates.append(f"{date_part} {time_part}{suffix}")
 
