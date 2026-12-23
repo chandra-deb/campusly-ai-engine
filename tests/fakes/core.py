@@ -1,11 +1,12 @@
-"""In-memory Core AI-tools fake verifying AI -> Core Ed25519 JWTs and scopes."""
+"""In-memory Core AI-tools V1 & V2 fake verifying AI -> Core Ed25519 JWTs, scopes, and actor IDs."""
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -15,6 +16,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from campusly_ai.auth.ai_tokens import AI_TO_CORE_AUDIENCE
 from campusly_ai.core.models import GroupContext, PublicActivity
+from campusly_ai.core.v2_models import (
+    ActivityAttendanceReport,
+    HydratedActivity,
+    HydratedEntities,
+    OrgActivityListItem,
+    OrganizerActivityDetail,
+    OrganizerContext,
+    StudentSearchItem,
+    ValidateProposalResult,
+)
 
 
 @dataclass
@@ -24,8 +35,11 @@ class _StoredActivity:
     extra_fields: dict[str, Any] = field(default_factory=dict)
 
 
+ValidateHandlerFn = Callable[[str, int, list[dict[str, Any]]], ValidateProposalResult]
+
+
 class FakeCore:
-    """In-memory Core AI-tools service exposed via httpx.MockTransport."""
+    """In-memory Core AI-tools V1 & V2 service exposed via httpx.MockTransport."""
 
     def __init__(
         self,
@@ -42,8 +56,21 @@ class FakeCore:
         self.names: dict[str, str] = {}
         self.notifications: list[dict[str, Any]] = []
         self.recorded_scopes: list[tuple[str, frozenset[str]]] = []
+        self.recorded_actors: list[tuple[str, str | None]] = []
         self._fail_queue: list[int] = []
         self._agent_token_counter = 0
+
+        # V2 Personal Assistant data stores
+        self.organizer_contexts: dict[str, OrganizerContext] = {}
+        self.revoked_users: set[str] = set()
+        self.org_activities: dict[int, list[OrgActivityListItem]] = {}
+        self.activity_details: dict[int, OrganizerActivityDetail] = {}
+        self.attendance_reports: dict[int, ActivityAttendanceReport] = {}
+        self.students: list[StudentSearchItem] = []
+        self.validate_handler: ValidateHandlerFn | None = None
+        self.validate_calls: list[tuple[str, int, list[dict[str, Any]]]] = []
+        self.extra_v2_fields: dict[str, dict[str, Any]] = {}
+
         self.transport = httpx.MockTransport(self._handle)
 
     @property
@@ -75,6 +102,36 @@ class FakeCore:
             extra_fields=dict(extra_fields or {}),
         )
 
+    def add_organizer(self, ctx: OrganizerContext) -> None:
+        self.organizer_contexts[ctx.user_id] = ctx
+
+    def add_organizer_activity(
+        self,
+        detail: OrganizerActivityDetail,
+        *,
+        list_item: OrgActivityListItem | None = None,
+    ) -> None:
+        self.activity_details[detail.id] = detail
+        item = list_item or OrgActivityListItem(
+            id=detail.id,
+            org_id=detail.org_id,
+            title=detail.title,
+            type=detail.type,
+            category=detail.category,
+            status=detail.status,
+            entry_mode=detail.entry_mode,
+            registration_mode=detail.registration_mode,
+            start_date=detail.start_date,
+            end_date=detail.end_date,
+            max_participants=detail.max_participants,
+            registered_count=detail.registered_count,
+            session_count=len(detail.sessions),
+            next_session_at=detail.sessions[0].start_time if detail.sessions else None,
+            updated_at=detail.updated_at,
+        )
+        existing = self.org_activities.setdefault(detail.org_id, [])
+        self.org_activities[detail.org_id] = [x for x in existing if x.id != detail.id] + [item]
+
     def _verify_auth(self, request: httpx.Request, required_scope: str) -> httpx.Response | None:
         auth = request.headers.get("authorization", "")
         if not auth.startswith("Bearer "):
@@ -95,7 +152,6 @@ class FakeCore:
                 return httpx.Response(401, json={"error": "unauthorized"})
             scopes = frozenset(str(claims.get("scope", "")).split())
         else:
-            # Simple non-JWT bearer format for lightweight tests: "scope1 scope2"
             scopes = frozenset(token.split())
 
         self.recorded_scopes.append((request.url.path, scopes))
@@ -103,13 +159,82 @@ class FakeCore:
             return httpx.Response(403, json={"error": "forbidden"})
         return None
 
+    def _require_v2_actor(self, request: httpx.Request) -> tuple[str | None, httpx.Response | None]:
+        raw = request.headers.get("x-campusly-actor-id")
+        actor = raw.strip() if raw and raw.strip() else None
+        self.recorded_actors.append((request.url.path, actor))
+        if actor is None:
+            return None, httpx.Response(
+                400, json={"error": "actor_required", "message": "Missing actor header"}
+            )
+        if actor in self.revoked_users:
+            return None, httpx.Response(
+                403, json={"error": "permission_denied", "message": "Organizer access revoked"}
+            )
+        return actor, None
+
+    def _default_validate(
+        self,
+        _actor_id: str,
+        _org_id: int,
+        actions: list[dict[str, Any]],
+    ) -> ValidateProposalResult:
+        if len(actions) == 1 and actions[0].get("type") == "create_activity_bundle":
+            sessions = actions[0].get("sessions") or []
+            if sessions:
+                return ValidateProposalResult(
+                    valid=True,
+                    allowed_variants=["publish", "draft"],
+                )
+            return ValidateProposalResult(
+                valid=True,
+                allowed_variants=["draft"],
+                publish_blockers=["Add at least one session to publish"],
+            )
+
+        expected_versions: dict[str, str] = {}
+        hydrated_acts: list[HydratedActivity] = []
+        hydrated_students: list[StudentSearchItem] = []
+        seen_aids: set[int] = set()
+        seen_sids: set[int] = set()
+        student_by_id = {s.student_id: s for s in self.students}
+
+        for act in actions:
+            aid = act.get("activity_id")
+            if isinstance(aid, int) and aid not in seen_aids:
+                seen_aids.add(aid)
+                detail = self.activity_details.get(aid)
+                if detail is not None:
+                    expected_versions[str(aid)] = detail.version
+                    hydrated_acts.append(
+                        HydratedActivity(id=detail.id, title=detail.title, status=detail.status)
+                    )
+            if act.get("type") == "assign_session_volunteers":
+                for sid in act.get("student_ids") or []:
+                    if isinstance(sid, int) and sid in student_by_id and sid not in seen_sids:
+                        seen_sids.add(sid)
+                        hydrated_students.append(student_by_id[sid])
+
+        return ValidateProposalResult(
+            valid=True,
+            allowed_variants=["execute"],
+            expected_versions=expected_versions,
+            hydrated_entities=HydratedEntities(
+                activities=hydrated_acts,
+                students=hydrated_students,
+            ),
+        )
+
     def _handle(self, request: httpx.Request) -> httpx.Response:
         if self._fail_queue:
             return httpx.Response(self._fail_queue.pop(0), json={"error": "unavailable"})
 
         path = request.url.path
 
-        # GET /ai-tools/v1/groups/{id}
+        # --------------------------------------------------------------
+        # V1 endpoints (`/ai-tools/v1/*`)
+        # --------------------------------------------------------------
+
         m = re.fullmatch(r"/ai-tools/v1/groups/([^/]+)", path)
         if m and request.method == "GET":
             err = self._verify_auth(request, "groups:read")
@@ -120,13 +245,19 @@ class FakeCore:
                 return httpx.Response(404, json={"error": "not_found"})
             return httpx.Response(200, json=grp.model_dump(mode="json"))
 
-        # POST /ai-tools/v1/agents/{agent_sub}/credential
         m = re.fullmatch(r"/ai-tools/v1/agents/([^/]+)/credential", path)
         if m and request.method == "POST":
             err = self._verify_auth(request, "agents:credential")
             if err is not None:
                 return err
             agent_sub = m.group(1)
+            if agent_sub.startswith("pa-"):
+                uid = agent_sub[3:]
+                if uid in self.revoked_users:
+                    return httpx.Response(
+                        403,
+                        json={"error": "permission_denied", "message": "Organizer role revoked"},
+                    )
             self._agent_token_counter += 1
             expires = self._now + timedelta(seconds=300)
             return httpx.Response(
@@ -137,7 +268,6 @@ class FakeCore:
                 },
             )
 
-        # GET /ai-tools/v1/activities/{id}/public
         m = re.fullmatch(r"/ai-tools/v1/activities/(\d+)/public", path)
         if m and request.method == "GET":
             err = self._verify_auth(request, "activities:read")
@@ -150,7 +280,6 @@ class FakeCore:
             payload.update(stored.extra_fields)
             return httpx.Response(200, json=payload)
 
-        # GET /ai-tools/v1/activities/search
         if path == "/ai-tools/v1/activities/search" and request.method == "GET":
             err = self._verify_auth(request, "activities:read")
             if err is not None:
@@ -169,7 +298,6 @@ class FakeCore:
             ][:limit]
             return httpx.Response(200, json={"activities": matches})
 
-        # POST /ai-tools/v1/users/names
         if path == "/ai-tools/v1/users/names" and request.method == "POST":
             err = self._verify_auth(request, "users:names")
             if err is not None:
@@ -179,7 +307,6 @@ class FakeCore:
             resolved = {s: self.names[s] for s in subs if s in self.names}
             return httpx.Response(200, json={"names": resolved})
 
-        # POST /ai-tools/v1/groups/{id}/notify-leaders
         m = re.fullmatch(r"/ai-tools/v1/groups/([^/]+)/notify-leaders", path)
         if m and request.method == "POST":
             err = self._verify_auth(request, "leaders:notify")
@@ -190,5 +317,164 @@ class FakeCore:
             if not any(n.get("idempotency_key") == idem for n in self.notifications):
                 self.notifications.append({"group_id": m.group(1), **body})
             return httpx.Response(204)
+
+        # --------------------------------------------------------------
+        # V2 Personal Assistant endpoints (`/ai-tools/v2/*`)
+        # --------------------------------------------------------------
+
+        m = re.fullmatch(r"/ai-tools/v2/users/([^/]+)/context", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "users:context")
+            if err is not None:
+                return err
+            uid = m.group(1)
+            raw_actor = request.headers.get("x-campusly-actor-id")
+            actor = raw_actor.strip() if raw_actor and raw_actor.strip() else None
+            self.recorded_actors.append((path, actor))
+            if uid in self.revoked_users or (actor and actor in self.revoked_users):
+                return httpx.Response(
+                    403, json={"error": "permission_denied", "message": "Access revoked"}
+                )
+            ctx = self.organizer_contexts.get(uid)
+            if ctx is None:
+                return httpx.Response(404, json={"error": "user_not_found"})
+            payload = ctx.model_dump(mode="json")
+            payload.update(self.extra_v2_fields.get("user_context", {}))
+            return httpx.Response(200, json=payload)
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/activities", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "activities:manage_read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            q = (qs.get("q", [""])[0]).strip().lower()
+            statuses_raw = qs.get("statuses", [""])[0]
+            allowed_statuses = (
+                {s.strip().upper() for s in statuses_raw.split(",") if s.strip()}
+                if statuses_raw
+                else None
+            )
+            limit = int(qs.get("limit", ["20"])[0])
+            items = [
+                it
+                for it in self.org_activities.get(org_id, [])
+                if (not q or q in it.title.lower() or (it.category and q in it.category.lower()))
+                and (allowed_statuses is None or it.status in allowed_statuses)
+            ][:limit]
+            payload = {
+                "org_id": org_id,
+                "activities": [it.model_dump(mode="json") for it in items],
+            }
+            payload.update(self.extra_v2_fields.get("org_activities", {}))
+            return httpx.Response(200, json=payload)
+
+        m = re.fullmatch(r"/ai-tools/v2/activities/(\d+)", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "activities:manage_read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            detail = self.activity_details.get(int(m.group(1)))
+            if detail is None:
+                return httpx.Response(404, json={"error": "activity_not_found"})
+            payload = detail.model_dump(mode="json")
+            payload.update(self.extra_v2_fields.get("activity_detail", {}))
+            return httpx.Response(200, json=payload)
+
+        m = re.fullmatch(r"/ai-tools/v2/activities/(\d+)/attendance-report", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "attendance:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            report = self.attendance_reports.get(int(m.group(1)))
+            if report is None:
+                return httpx.Response(404, json={"error": "not_found"})
+            payload = report.model_dump(mode="json")
+            payload.update(self.extra_v2_fields.get("attendance_report", {}))
+            return httpx.Response(200, json=payload)
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/attendance-report", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "attendance:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            sdate_raw = qs.get("session_date", [None])[0]
+            aids_raw = qs.get("activity_ids", [None])[0]
+            if not sdate_raw and not aids_raw:
+                return httpx.Response(422, json={"error": "filter_required"})
+            sdate = date.fromisoformat(sdate_raw) if sdate_raw else None
+            aid_filter = {int(x) for x in aids_raw.split(",") if x.strip()} if aids_raw else None
+            matched = [
+                rep.model_dump(mode="json")
+                for rep in self.attendance_reports.values()
+                if rep.org_id == org_id
+                and (aid_filter is None or rep.activity_id in aid_filter)
+                and (sdate is None or any(sess.session_date == sdate for sess in rep.sessions))
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "org_id": org_id,
+                    "session_date": sdate.isoformat() if sdate else None,
+                    "reports": matched,
+                },
+            )
+
+        if path == "/ai-tools/v2/students/search" and request.method == "GET":
+            err = self._verify_auth(request, "students:search")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            q = (qs.get("q", [""])[0]).strip()
+            limit = int(qs.get("limit", ["10"])[0])
+            ql = q.lower()
+            matches = [
+                s for s in self.students if ql in s.name.lower() or ql in s.university_id.lower()
+            ][:limit]
+            return httpx.Response(
+                200,
+                json={
+                    "query": q,
+                    "results": [s.model_dump(mode="json") for s in matches],
+                    "total": len(matches),
+                },
+            )
+
+        if path == "/ai-tools/v2/proposals/validate" and request.method == "POST":
+            err = self._verify_auth(request, "proposals:validate")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            body = json.loads(request.content.decode("utf-8"))
+            org_id = int(body["org_id"])
+            actions = list(body["actions"])
+            self.validate_calls.append((actor, org_id, actions))
+            if self.validate_handler is not None:
+                res = self.validate_handler(actor, org_id, actions)
+            else:
+                res = self._default_validate(actor, org_id, actions)
+            payload = res.model_dump(mode="json")
+            payload.update(self.extra_v2_fields.get("validate_proposal", {}))
+            return httpx.Response(200, json=payload)
 
         return httpx.Response(404, json={"error": "not_found"})
