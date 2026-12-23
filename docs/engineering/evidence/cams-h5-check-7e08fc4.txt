@@ -1,0 +1,945 @@
+$ git rev-parse HEAD
+7e08fc47a168a10b0ce6183a64ec745ca1a8850c
+$ git status --short
+$ npm run type-check
+
+> uni-preset-vue@0.0.0 type-check
+> vue-tsc --noEmit
+
+$ npm test
+
+> uni-preset-vue@0.0.0 test
+> node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test "src/**/*.test.mjs"
+
+✔ packaged builds fall back to the resolvable public API host (198.629695ms)
+✔ an explicitly injected VITE_API_BASE_URL takes priority (77.212588ms)
+✔ a trailing slash in the injected base URL is stripped (96.328003ms)
+✔ public web base URL defaults to https://ncams.tech for Android builds and respects env overrides (156.365981ms)
+✔ 30s interval and remaining seconds use server time + elapsed local (1.063116ms)
+✔ token is first 16 lowercase hex chars of HMAC-SHA256 and payload is raw (12.95567ms)
+✔ pure-JS HMAC fallback works when both crypto and TextEncoder are absent (Android V8) (2.430667ms)
+✔ createUniHttpTransport preserves raw text int64 digits, sets firstIpv4, and omits data when body is null (4.643153ms)
+✔ createUniHttpTransport resolves on 4xx/5xx and rejects with TransportError on network, timeout, and cancel (8.44263ms)
+✔ createUniWebSocketTransport passes complete callback, omits protocols, routes frames, and enforces at-most-once 1006 close (2.911242ms)
+✔ createUniCursorStore maps empty string to null and sweepUserMessagingStorage removes only target user keys (4.611655ms)
+✔ scanQrCode returns the decoded text from a native QR scan (12.569591ms)
+✔ scanQrCode reports a user cancel separately from a failure (0.532117ms)
+✔ scanQrCode surfaces the native error message on failure (0.477152ms)
+✔ scanQrCode rejects an empty scan result instead of treating it as success (0.242417ms)
+✔ scanQrCode treats Chinese cancel errors and string rejections cleanly (4.891227ms)
+✔ scanQrCode requests Android CAMERA permission before calling scanCode (0.545735ms)
+✔ scanQrCode returns permission error without opening scanCode when Android denies CAMERA (0.454034ms)
+✔ scanQrCode prefers the registered native Camera2 scanner and passes custom hints (0.669633ms)
+✔ scanQrCode uses the registered global Camera2 scanner when invoked with options only (0.463184ms)
+✔ scanQrCode does not fall back to uni.scanCode when the user cancels Camera2 scanner (0.865676ms)
+✔ scanQrCode falls back to uni.scanCode if Camera2 scanner is unavailable or fails hardware setup (0.829918ms)
+✔ Manage shortcut is visible from the stored record without re-checking the role (110.520203ms)
+✔ removing the shortcut hides the Manage tab on the next check (29.03825ms)
+✔ expired shortcut is removed and hidden (49.649654ms)
+✔ malformed shortcut is removed and hidden (41.761839ms)
+✔ tagWebpushrUser is a no-op when there is no browser window (2.160663ms)
+✔ tagWebpushrUser is a no-op when Webpushr has not loaded (0.368689ms)
+✔ tagWebpushrUser tags the subscriber with the CAMS user UUID (1.282276ms)
+✔ tagWebpushrUser ignores a user without an id (0.551673ms)
+✔ rememberWebpushrUser remembers the user for the ready callback and tags (0.532326ms)
+✔ rememberWebpushrUser clears the remembered user on logout (0.336981ms)
+✔ re-tagging on account switch overwrites the previous user id (0.332931ms)
+✔ volunteer attendance URL is normalized to the confirmation query (1.42971ms)
+✔ relative /a link and a bare query string are both accepted (0.427356ms)
+✔ standard attendance tokens are forwarded as a token query (0.38147ms)
+✔ token characters that need encoding survive the round trip (0.277547ms)
+✔ unrelated QR text and incomplete volunteer links are rejected (0.481552ms)
+✔ URL resolution and QR parsing work without global URL and strip URL fragments (0.537844ms)
+✔ stripPhoneSeparators removes spaces, dashes, dots and parentheses (1.615207ms)
+✔ parsePhoneInput accepts the 11-digit local form (0.685627ms)
+✔ parsePhoneInput accepts the 13-digit international form with and without + (0.270075ms)
+✔ parsePhoneInput rejects wrong digit counts (0.209592ms)
+✔ parsePhoneInput rejects an 11-digit value that starts with the country code (0.305414ms)
+✔ parsePhoneInput rejects the 00 international prefix (0.246119ms)
+✔ parsePhoneInput rejects input with no digits (0.289281ms)
+✔ parsePhoneInput rejects a 13-digit number from another country code (0.186894ms)
+✔ toApiPhone always returns +86 plus the 11 local digits (0.642814ms)
+✔ isValidLocalPhone mirrors parsePhoneInput (0.581355ms)
+✔ formatPhoneForDisplay groups the local part for reading (0.345153ms)
+✔ formatPhoneForDisplay leaves an unparseable stored value untouched (0.152113ms)
+✔ toLocalInputValue pre-fills the edit field with 11 digits (2.210321ms)
+✔ accepted priority applications stay pending, with no promised seat or position (1.455691ms)
+✔ scheduled time never confirms allocation, even with persistence complete (0.755328ms)
+✔ final outcomes and ordinary waitlist compatibility survive mapping (0.431546ms)
+✔ academic-level-only, combined, and ordinary activity configuration survives the API boundary (1.714241ms)
+✔ student and president lists keep pending counts separate from confirmed participants (0.949694ms)
+✔ uses the browser origin when it is HTTP(S) (1.270892ms)
+✔ falls back for app-plus style origins (0.407382ms)
+✔ reads a CSV file into a header row and typed data rows (6.367451ms)
+✔ rejects an empty spreadsheet with a clear error (1.185268ms)
+✔ installs replaceAll, at, and Object.hasOwn only when missing (1.709423ms)
+✔ only 401 and 403 are treated as an invalid session (1.248054ms)
+✔ student id column detection recognizes common headers case-insensitively (1.826196ms)
+✔ score column detection recognizes score and grade headers (0.36813ms)
+✔ student ids are normalized from numeric and padded spreadsheet cells (0.448238ms)
+✔ scores are parsed as finite numbers or null (0.524015ms)
+✔ import rows skip blanks, map id/score, and dedupe by student id (1.374955ms)
+✔ import rows without a score column keep score null (0.652103ms)
+✔ mark status filter separates already marked and unmarked students (1.408618ms)
+✔ attendance and score filters combine and exclude rows without a score (0.400746ms)
+✔ import summary counts total, marked and still-to-mark students (0.38566ms)
+✔ set/get/toString encodes spaces as + and reserved characters as percent escapes (1.444586ms)
+✔ constructor parses a query string with + and percent decoding (0.347248ms)
+✔ install adds URLSearchParams only when the scope lacks it (0.250449ms)
+✔ install restores URL.prototype.searchParams when the WebView does not expose it (0.377769ms)
+✔ meRequest tags the Webpushr subscriber with the returned user UUID (2.362364ms)
+✔ updateProfileRequest re-tags the subscriber with the returned user UUID (0.424911ms)
+✔ a network failure on the original request retries GET transiently and does not log out when exhausted (706.29901ms)
+✔ a transient transport failure on GET recovers automatically on retry (206.011933ms)
+✔ non-idempotent POST requests are never auto-retried on network failure (1.007592ms)
+✔ a network failure while refreshing after a 401 does not log out (0.8068ms)
+✔ a genuinely rejected refresh token still logs out (2.365367ms)
+✔ a successful refresh and retry returns data without logging out (0.698757ms)
+✔ request honors per-request timeoutMs and retryOnNetworkError:false (0.711537ms)
+✔ acting-president API calls use the organization endpoint and exact methods/body (243.942308ms)
+✔ openSpecialCheckWindow: exact url/method/body and mapped result (2.400846ms)
+✔ closeSpecialCheckWindow: exact url/method/body and mapped result (0.375534ms)
+✔ getSpecialCheckWindow: exact url/method/body and mapped result (12.36782ms)
+✔ getSpecialChecks: exact url/method/body and mapped result (10.560411ms)
+✔ activateMySpecialQr: exact url/method/body and mapped result (0.469749ms)
+✔ getMySpecialCheckHistory: exact url/method/body and mapped result (0.48239ms)
+✔ getVolunteerSpecialStatus: exact url/method/body and mapped result (0.321966ms)
+✔ scanSpecialQr: exact url/method/body and mapped result (0.340683ms)
+✔ previewSpecialQr: exact url/method/body and mapped result (0.455222ms)
+✔ markSpecialManually: exact url/method/body and mapped result (0.414854ms)
+✔ bulkMarkSpecial: exact url/method/body and mapped result (0.410454ms)
+✔ searchSpecialCheckStudents: exact url/method/body and mapped result (0.524155ms)
+✔ window open maps the nested window, never the "never opened" defaults (0.654129ms)
+✔ scanSpecialQr forwards the decoded QR text byte-for-byte as qr_payload (1.031478ms)
+✔ previewSpecialQr forwards the decoded QR text byte-for-byte as qr_payload (0.189687ms)
+✔ ApiError propagates unchanged (status 409 + envelope intact) (0.879365ms)
+✔ §13 getWritingConfig: exact path/method/body and runtime response mapping (3.233767ms)
+✔ §13 getWritingState: exact path/method/body and runtime response mapping (0.552021ms)
+✔ §13 getWritingActivities: exact path/method/body and runtime response mapping (0.527228ms)
+✔ §13 createPost: exact path/method/body and runtime response mapping (0.415483ms)
+✔ §13 updatePost: exact path/method/body and runtime response mapping (0.327134ms)
+✔ §13 publishPost: exact path/method/body and runtime response mapping (0.306182ms)
+✔ §13 deletePost: exact path/method/body and runtime response mapping (0.275452ms)
+✔ §13 getPosts: exact path/method/body and runtime response mapping (0.504879ms)
+✔ §13 getPost: exact path/method/body and runtime response mapping (0.392016ms)
+✔ §13 getMyPosts: exact path/method/body and runtime response mapping (0.46465ms)
+✔ §13 getMyPost: exact path/method/body and runtime response mapping (0.253801ms)
+✔ §13 getWritingProfile: exact path/method/body and runtime response mapping (0.221674ms)
+✔ §13 getStudentPosts: exact path/method/body and runtime response mapping (0.223769ms)
+✔ §13 getActivityPosts: exact path/method/body and runtime response mapping (0.195554ms)
+✔ §13 likePost: exact path/method/body and runtime response mapping (0.182144ms)
+✔ §13 unlikePost: exact path/method/body and runtime response mapping (0.136469ms)
+✔ §13 recordPostRead: exact path/method/body and runtime response mapping (0.144849ms)
+✔ §13 getComments: exact path/method/body and runtime response mapping (0.199396ms)
+✔ §13 getReplies: exact path/method/body and runtime response mapping (0.171738ms)
+✔ §13 createComment: exact path/method/body and runtime response mapping (0.265744ms)
+✔ §13 deleteComment: exact path/method/body and runtime response mapping (0.14883ms)
+✔ §13 hideCommentByAuthor: exact path/method/body and runtime response mapping (0.201211ms)
+✔ §13 restoreCommentByAuthor: exact path/method/body and runtime response mapping (0.198697ms)
+✔ §13 getHiddenComments: exact path/method/body and runtime response mapping (0.180818ms)
+✔ §13 createCollection: exact path/method/body and runtime response mapping (0.166081ms)
+✔ §13 updateCollection: exact path/method/body and runtime response mapping (0.270982ms)
+✔ §13 deleteCollection: exact path/method/body and runtime response mapping (0.2105ms)
+✔ §13 getMyCollections: exact path/method/body and runtime response mapping (0.253313ms)
+✔ §13 getStudentCollections: exact path/method/body and runtime response mapping (0.67536ms)
+✔ §13 getCollection: exact path/method/body and runtime response mapping (0.398302ms)
+✔ §13 getCollectionPosts: exact path/method/body and runtime response mapping (0.250589ms)
+✔ §13 putCollectionPost: exact path/method/body and runtime response mapping (0.226563ms)
+✔ §13 removeCollectionPost: exact path/method/body and runtime response mapping (0.125503ms)
+✔ §13 reportPost: exact path/method/body and runtime response mapping (0.200163ms)
+✔ §13 reportComment: exact path/method/body and runtime response mapping (0.182145ms)
+✔ §13 getReports: exact path/method/body and runtime response mapping (0.228868ms)
+✔ §13 getReport: exact path/method/body and runtime response mapping (0.435458ms)
+✔ §13 resolveReport: exact path/method/body and runtime response mapping (0.223769ms)
+✔ §13 getHiddenPosts: exact path/method/body and runtime response mapping (0.639113ms)
+✔ §13 inspectPost: exact path/method/body and runtime response mapping (0.2853ms)
+✔ §13 hidePost: exact path/method/body and runtime response mapping (0.199605ms)
+✔ §13 restorePost: exact path/method/body and runtime response mapping (0.130532ms)
+✔ §13 inspectComment: exact path/method/body and runtime response mapping (0.217415ms)
+✔ §13 hideCommentByAdmin: exact path/method/body and runtime response mapping (0.146875ms)
+✔ §13 restoreCommentByAdmin: exact path/method/body and runtime response mapping (0.121313ms)
+✔ §13 revealPostAuthor: exact path/method/body and runtime response mapping (0.190665ms)
+✔ §13 getWritingAuditLog: exact path/method/body and runtime response mapping (0.189269ms)
+✔ API inventory has 47 methods and no duplicate or untested exports (0.275801ms)
+✔ 204 deletion ignores empty HTTP response, no JSON/envelope parsing (0.133954ms)
+✔ business failures preserve status/reset/code without leaking submitted text or SQL (1.147763ms)
+✔ 422 submitted validation input and server message are not retained (0.858901ms)
+✔ invalid IDs are rejected before HTTP, API paths cannot be injected (0.563196ms)
+✔ strict discovery rejects malformed rows instead of mapping them to excluded drafts (2.090473ms)
+✔ strict discovery accepts the backend list payload, which has no current_participants (0.463044ms)
+✔ strict discovery accepts every activity type and lifecycle status the backend defines (1.135471ms)
+✔ activity summary keeps the walk-in entry mode from the backend (2.047661ms)
+✔ activity summary defaults older responses to registered entry (0.33775ms)
+✔ president activity detail keeps the walk-in entry mode (0.548808ms)
+✔ getActivePresidentRole preserves the acting-president flag (1.163477ms)
+✔ mapActingPresidentResponse maps acting presidents list, nullable details, and empty state (1.321527ms)
+✔ every mapper tolerates missing, null and wrong-typed fields (2.400357ms)
+✔ findSpecialCheckForActivity matches only the requested activity and tolerates empty input (0.344944ms)
+✔ search mapper keeps its own top-level results/query/total (0.337959ms)
+✔ duplicate status uses the neutral tone and messages are shown verbatim (0.303528ms)
+✔ maps a full payload and normalizes window/context fields (1.645867ms)
+✔ server_time as Unix seconds is normalized, and a bare { data } envelope is unwrapped (0.714052ms)
+✔ null assignment keeps server_time; malformed ids and unknown status fail closed (0.611735ms)
+✔ currentServerNowMs uses server time plus local elapsed, and falls back when unavailable (0.605869ms)
+✔ shift info preserves session identity without inventing an activity id absent from StartShiftResponse (1.433412ms)
+✔ T08 public anonymous mapper drops injected author, nested links, and unknown identity keys (2.464052ms)
+✔ named author projection allows only internal student ID and name (0.411292ms)
+✔ T08 author replies and tombstones never retain injected identity/body (0.472613ms)
+✔ T08 admin inspections and report details retain masked projections only (0.519545ms)
+✔ private draft maps separately, cannot masquerade as a public post (0.726763ms)
+✔ unavailable activities discard stale metadata (0.283274ms)
+✔ strict response typing rejects identity-bearing malformed values without echoing them (0.842349ms)
+✔ cursor pages preserve opaque cursor and reject inconsistent terminal states (0.641418ms)
+✔ T23 config false stays false; no fixture/default implicitly enables feature (0.266233ms)
+✔ error mapper allowlists exact codes; never retains unknown identity-bearing strings (0.650496ms)
+✔ legacy title is ignored while title-free bodies and other names survive (0.491959ms)
+✔ discovery exhausts published and completed even when server caps pages, deduplicating IDs (2.400427ms)
+✔ repeated pages, malformed responses and mid-page errors cannot become complete archives (1.005009ms)
+✔ a partially overlapping discovery page fails closed rather than claiming completeness (0.380213ms)
+✔ Android manifest enables Barcode and Camera modules, INTERNET permission, and edge-to-edge safearea (1.678553ms)
+✔ every page using onPullDownRefresh enables enablePullDownRefresh in pages.json (8.665422ms)
+✔ every renderable page handles top safe-area insets for notches and status bars (9.063724ms)
+✔ activity-detail avoids String.prototype.replaceAll so older Android V8 renders cleanly (0.887815ms)
+✔ Android high-res Camera2 QR scanner UTS plugin is configured and wired under APP-PLUS (9.269475ms)
+✔ every Android icon density is configured and points at a real PNG of the right size (3.077882ms)
+✔ the largest Android icon is the Campusly icon already used by the PWA (0.81979ms)
+✔ shared code only touches browser-only globals through adapters or the guarded allowlist (54.653535ms)
+✔ pages never read window.location.origin directly (Android origin is not HTTP) (34.685923ms)
+✔ every fixed bottom bar accounts for the bottom safe-area inset (370.372934ms)
+✔ shared code keeps #ifdef blocks to platform glue, not business logic (15.69678ms)
+✔ all student writing routes require login, including deep links (2.053807ms)
+✔ each protected writing page is registered once and has an implementation (1.483278ms)
+✔ logout clears the remembered Webpushr user without tagging a new one (3.873578ms)
+✔ login clears the previously remembered Webpushr user on account switch (1.902392ms)
+✔ logout and login clear the president Manage shortcut for the departing account (0.408917ms)
+✔ server hydration keeps the session when the profile request fails with a network error (1.909167ms)
+✔ server hydration logs out when the profile request is genuinely unauthorized (0.769017ms)
+✔ a retry after a transient hydration failure restores the profile and clears the error (0.674103ms)
+✔ concurrent server hydration calls coalesce onto one request and both await its outcome (1.788761ms)
+✔ chat.config.ts defaults CHAT_DATA_SOURCE to mock cleanly under CJS social-harness (4.934809ms)
+✔ extractInviteCode parses raw codes and hash-router invite URLs without new URL() (0.411432ms)
+✔ epoch-fenced tokenProvider blocks cross-account post-logout flush and logout sweeps cold cursors (48.265341ms)
+✔ Core-outage degraded continuity: Engine messaging succeeds with zero blocking messaging Core calls and errors are never negative-cached (17.031227ms)
+✔ reply_to_seq, human-only @mentions, recallMessage, and live WS tombstone updates work end-to-end (9.494991ms)
+✔ deleteGroup routes exclusively through Core and never invokes Engine deleteGroup; group lifecycle APIs match ADR (4.803088ms)
+✔ auth.store.ts login and logout notify session-lifecycle bus synchronously with prev/next user IDs (41.921984ms)
+✔ getRoom before enterRoom seeds RoomSyncer with zero full-history replay and preserves enriched sender names and tombstones (4.37238ms)
+✔ fenced Core 401 triggers single refreshAccessToken within same epoch, preserves stable clientKey, and enriches loadOlderMessages (2.230784ms)
+✔ failed enterRoom rolls back ref count so retry plus single exitRoom stops the syncer; invalid Core refresh invokes onSessionInvalid (5.99974ms)
+✔ parses AI engine message.metadata into AssistantReply and emits @assistant agent mentions when agent is a member (3.042264ms)
+✔ M2 settings: reads mode/pause, converts pauseMinutes to UTC ISO, clears pause and degrades on 503 (5.677774ms)
+✔ M2 knowledge: paginates next_cursor, creates/edits/deletes manual items and only loads room knowledge for leaders (7.626261ms)
+✔ M2 escalations: separates questions/conflicts, resolves principals, redacts sibling items and dismisses (3.195354ms)
+✔ M2 1-tap conflict resolve sends strict action bodies, returns ResolveConflictResult and never auto-posts (0.832222ms)
+✔ M2 concurrency 409 error codes propagate cleanly from Core proxy calls (0.764617ms)
+✔ M2 room assistant refresh is lightweight and read-ACK events are flagged separately (1.751187ms)
+✔ M2 hung Core assistant reads are time-bounded and never block getRoom (51.902996ms)
+✔ M2 principal lookup timeout falls back to role names without marking the assistant unavailable (43.443883ms)
+✔ M2 assistant hydration shares one timeout budget across settings and principal lookup (42.510601ms)
+✔ chat.api wraps all assistant routes and omits data on empty-body DELETE/dismiss (39.10803ms)
+✔ M3 eligible activities: maps Core eligibility and degrades to [] on 503 (0.496987ms)
+✔ M3 createGroup forwards activity/assistant fields and omits them for casual groups (0.606218ms)
+✔ M3 enableAssistant, linkActivity and unlinkActivity call Core and emit conversation-changed (2.778824ms)
+✔ M3 group detail hydrates linked activities, filters linkables to the bound org, and skips assistant calls when disabled (2.129235ms)
+✔ M3 getRoom hydrates linked activities and private viewer statuses, skips casual assistant calls, and degrades on viewer-statuses 503 (2.976194ms)
+✔ M3 activity group card preview/open maps Core discovery and returns null on empty list or 404 (0.949136ms)
+✔ M4 led-groups: maps discovery entries and degrades to [] on 503 (0.671449ms)
+✔ M4 DM draft reply: shapes cached history, filters recalled turns, caps at 10, maps outcomes and propagates errors (3.336432ms)
+✔ M4 post-send save uses manual knowledge endpoint with edited answer, topic and activity_id (0.680179ms)
+✔ activity questions are answered from the page, never invented (4.681775ms)
+✔ pending knowledge produces an honest not-decided reply (0.709233ms)
+✔ this group’s knowledge answers questions that are not on the page (0.835714ms)
+✔ same-org knowledge from another group is cited without a room jump link (0.626192ms)
+✔ another organization’s activity gets public details only (1.680857ms)
+✔ a student’s own registration status is pointed at the activity bar (1.257972ms)
+✔ another student’s information is declined in place (0.576745ms)
+✔ chatter and non-questions are ignored (0.671868ms)
+✔ two leader statements in conflict become organizers-confirming (1.000679ms)
+✔ a leader-vs-Core conflict becomes organizers-confirming (0.579888ms)
+✔ a 2–3 activity group answers a short venue question in one reply (1.9033ms)
+✔ a short schedule question lists each covered activity (0.577722ms)
+✔ a longer ambiguous question still asks which activity with natural chips (0.386149ms)
+✔ a natural activity-name chip resolves the pending question (0.331464ms)
+✔ more than three activities always asks which activity (0.378746ms)
+✔ an @assistant question is handled even in a mention-only social group (0.5611ms)
+✔ mention-only groups stay silent on unmentioned messages (0.176418ms)
+✔ off mode stays silent even when mentioned (0.1973ms)
+✔ a message aimed at a human peer is left alone (0.531558ms)
+✔ an unlinked same-org activity is answered from its knowledge (0.346061ms)
+✔ leader chatter is not learned, but a direct reply to an escalation is (1.243934ms)
+✔ a leader statement reports the conflict it settles, without a closed-loop reply (0.381819ms)
+✔ the seeded inbox has groups, DMs, modes, unread counts and leader attention (9.341202ms)
+✔ opening a room marks it read (2.531797ms)
+✔ a laptop question is answered from the activity page after the scripted delay (34.994549ms)
+✔ the room shows the viewer’s own private activity status (5.49116ms)
+✔ asking about your own registration is answered with a pointer, not your data (27.307177ms)
+✔ a 2–3 activity group answers a short venue question in one reply (4.722213ms)
+✔ same-org knowledge is reused without a broken cross-room jump link (5.323821ms)
+✔ a natural activity chip resolves the multi-activity question (4.934598ms)
+✔ an unanswered question is passed on, asked again, then answered without a bot echo (10.901653ms)
+✔ a leader reply closes the question with no extra assistant message (14.096937ms)
+✔ a leader statement turns pending certificate knowledge into an answer (4.977201ms)
+✔ leader chatter is not learned (1.222772ms)
+✔ a leader statement that disagrees with the activity page opens a Core conflict (5.63154ms)
+✔ two leaders disagreeing on a leader-owned topic opens a leader-vs-leader conflict (5.760465ms)
+✔ one-tap leader-vs-leader resolution saves the winning answer and returns a suggestion (7.354372ms)
+✔ resolving a conflict returns an editable suggestion and never auto-posts to chat (2.035998ms)
+✔ one-tap leader-vs-Core resolution keeps the activity page authoritative (4.32866ms)
+✔ recalling a leader message retracts knowledge and open questions derived from it (4.558157ms)
+✔ recalling a message that opened a conflict closes that conflict (1.11417ms)
+✔ leaders can add, edit and remove clean knowledge (1.321177ms)
+✔ only leaders see the room’s knowledge for inline Undo (0.825098ms)
+✔ mention-only and auto modes gate replies, and off silences everything (4.092669ms)
+✔ a message aimed at a human peer gets no assistant reply (0.701829ms)
+✔ Draft reply returns the text and the source it used (1.161941ms)
+✔ a leader can list the groups they lead for one-tap knowledge saving (0.709233ms)
+✔ pausing the assistant silences replies without losing the group (2.270244ms)
+✔ only a leader with edit rights can link an activity (1.294568ms)
+✔ mock repository enables the assistant on an existing group with mode and org guard (2.036416ms)
+✔ creating a group makes the creator a leader and the invite link joins it (1.315521ms)
+✔ Resetting the demo restores the seeded state and modes (4.832911ms)
+✔ students never receive the leader panel data (1.121992ms)
+✔ a live Core fact beats stored knowledge on the same topic (1.430897ms)
+✔ mention picker renders the assistant once when enabled (680.885914ms)
+✔ mention picker hides the agent member when the assistant is disabled (7.705181ms)
+✔ bouncing out of the president area removes the shortcut before returning to home (648.181723ms)
+✔ a 403 from a president API call bounces and removes the shortcut (150.045392ms)
+✔ non-authorization errors do not remove the shortcut (131.587179ms)
+✔ load remembers the shortcut only when the user still has a president role (167.409271ms)
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ acting-president management is a compact trigger that loads lazily (1365.048128ms)
+✔ sheet shows loading and load errors with retry (877.392799ms)
+✔ sheet lists all acting presidents with name, university ID, assigned time, and individual remove actions (270.602969ms)
+✔ acting presidents can view the list but get no modify controls (414.565161ms)
+✔ real president can search, select, and add another acting president without replacing existing ones (294.735605ms)
+✔ selecting a student who is already an acting president shows an explanatory note (302.207308ms)
+✔ assignment errors are shown gracefully and keep the search/selection open (1291.16422ms)
+✔ individual remove requires confirmation, targets that student, supports loading, and updates the list (291.479279ms)
+✔ individual remove errors leave the list intact and show an error (488.056913ms)
+✔ remove all requires confirmation, supports loading, and clears the list on success (244.316444ms)
+✔ acting president role is labelled on the president dashboard (213.390469ms)
+[Vue warn]: Failed to resolve component: up-textarea
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-switch
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-datetime-picker
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-textarea
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-switch
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-datetime-picker
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ walk-in wizard skips the application, capacity and registration schedule steps (2295.634022ms)
+✔ walk-in wizard renders the review summary after advancing to the review step (1036.839455ms)
+✔ walk-in creation sends only core activity fields (1076.070265ms)
+✔ registered creation keeps all steps and advance-registration fields (757.081551ms)
+✔ I5 president ignores superseded snapshot after close refresh (1596.499905ms)
+✔ I5 president ignores superseded error after close refresh (710.234816ms)
+✔ I5 president ignores old-first completion while newer refresh is pending (567.406768ms)
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PresidentVolunteerManager
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-datetime-picker
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ president activity list marks walk-in activities (1241.15328ms)
+✔ president detail hides the registration window rule for walk-in activities (388.992899ms)
+✔ walk-in payload sends only fields the backend accepts for open entry (2.209832ms)
+✔ registered payload keeps the existing advance-registration fields (0.950882ms)
+✔ validateBlockForm requires reason, a rule, and students (3.332102ms)
+✔ validateBlockForm rejects past dates, bad counts, and over-long reasons (0.41262ms)
+✔ buildCreateBlocksPayload omits empty optional fields and trims the reason (1.310561ms)
+✔ excludedCandidateIds leaves already-blocked students to the server (0.462695ms)
+✔ reason suggestions list activity titles naturally (0.406124ms)
+✔ describeBlockRules explains date, count, or both (47.281982ms)
+✔ blockProgress and timeLeftLabel (0.389292ms)
+✔ expiryPreset returns 23:59 local time in the future (0.426867ms)
+✔ student display helpers (0.542872ms)
+✔ extractBlockReason only matches the 403 block marker (0.936146ms)
+✔ parseBlockApiError handles business errors and FastAPI 422s (0.730604ms)
+✔ response mappers tolerate nulls and missing fields (7.623189ms)
+✔ selectAttendanceStudents splits no-shows from partial attendance and ignores full / unknown / session-less rows (0.902901ms)
+✔ attendance reason and description copy (0.325179ms)
+✔ isUsableHandoff rejects stale, mismatched, or empty hand-offs (0.300944ms)
+✔ hasUpcomingSessions flags activities that have not finished (0.86393ms)
+✔ the retry banner is hidden until hydration fails, then offers a retry (242.574407ms)
+✔ independent activity refresh preserves rows on failure and ignores results after dispose (376.871546ms)
+✔ visible state re-evaluates immediately after an event boundary (2.035299ms)
+✔ Manage tab is visible on first paint from the stored shortcut, without any me request (127.060171ms)
+✔ refresh re-reads the stored shortcut synchronously so a bounced president loses the tab (8.016182ms)
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ profile page labels an acting president instead of a regular president (2690.605359ms)
+✔ profile page keeps the regular president label for real presidents (1129.589725ms)
+[Vue warn]: Failed to resolve component: up-button
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-skeleton
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-button
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-skeleton
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ activity browse offers upcoming, ongoing and past buckets with the standard type chips (773.963319ms)
+✔ activity browse shows organization chips and an organization indicator on cards (199.830258ms)
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: ActivityGroupCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ activity detail does not render writing reflections (1076.557964ms)
+✔ activity detail quick facts combine session date and time into one tile and include registration opens (892.144284ms)
+✔ activity detail hides registration facts when the date is missing or the activity has ended (628.682672ms)
+✔ activity detail hides the whole quick facts card when the activity has ended (688.908103ms)
+✔ activity detail hides the registration status card when the activity has ended (801.991322ms)
+✔ activity detail swaps the participant title to Who Joined after the activity ends (667.215354ms)
+✔ activity detail pluralizes session counts (502.03547ms)
+✔ activity detail quick facts use a two-column grid with compact inline-label tiles (1.654527ms)
+✔ activity detail fact values use soft charcoal instead of near-black (1.051174ms)
+✔ activity detail hero has no overlapping decorative watermark (0.894101ms)
+✔ activity strip presents compact date, type, capacity and an honest registration badge (846.499998ms)
+✔ activity strip reports unlimited capacity and closed registration without inventing places (73.873571ms)
+✔ activity strip keeps its heading and explains when nothing is coming up (78.849026ms)
+✔ error screen offers a one-tap rescan that re-opens the camera (1.392275ms)
+✔ expired or invalid QR codes get one short line, not a wall of text (0.672986ms)
+✔ rescan button is visually prominent with a pulsing glow (0.487139ms)
+✔ attendance scanner preview fills the whole viewport (1.85944ms)
+✔ attendance scanner is not capped to a narrow width on desktop (0.432593ms)
+✔ back button and QR hint float above the full-screen camera preview (1.843516ms)
+✔ APP-PLUS launches native scan once and redirects with the exact QR params (722.856926ms)
+✔ APP-PLUS cancel leaves the scan action available (226.072642ms)
+✔ APP-PLUS permission failure shows a retry message without navigating (197.782317ms)
+✔ APP-PLUS native scan still navigates when scanCode resolves after onHide and before onShow (76.76435ms)
+✔ APP-PLUS waits for the page WebView show event before launching native scanCode (61.731267ms)
+✔ scanning a volunteer QR redirects to the confirmation page with its exact params (828.507623ms)
+✔ a decoded QR that is not an attendance link is reported without navigating (270.376964ms)
+✔ a second decode after a successful scan cannot mark attendance twice (130.810479ms)
+✔ camera starts on show, stops on hide and is released on unmount (114.088576ms)
+✔ camera is tuned for QR-only, high-resolution, continuous-focus decoding (187.114421ms)
+✔ zoom control is hidden when the device does not support camera zoom (135.350199ms)
+✔ zoom buttons take fixed 0.5 steps, clamp at the device range and reset (71.810335ms)
+✔ zoom pill puts the reset icon above the step buttons (95.753143ms)
+✔ a device-rejected zoom leaves the last confirmed factor unchanged (68.910687ms)
+✔ pinch gesture maps the distance ratio onto clamped zoom factors (96.06603ms)
+✔ double tap toggles between default and last zoom factor (98.234515ms)
+✔ native pull-to-refresh is disabled only while the scanner is visible (66.776424ms)
+✔ resolution chip shows the negotiated camera resolution (65.461112ms)
+✔ resolution chip stays hidden when the browser reports no dimensions (66.919737ms)
+✔ Back leaves the scanner for Home and stops the camera immediately (112.548099ms)
+✔ repeated Back taps cannot navigate twice (54.303773ms)
+✔ camera failure shows a retry path and does not mark attendance (84.721168ms)
+✔ home scan button opens the in-app scanner instead of the coming-soon toast (665.445589ms)
+✔ home scan button on APP-PLUS launches native scan directly and navigates straight to confirmation (348.910031ms)
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn]: Failed to resolve component: ActivityStrip
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: WritingEmptyState
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PostCard
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: CursorListFooter
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: PostComposerModal
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve directive: social-controls
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+[Vue warn] onScopeDispose() is called when there is no active effect scope to be associated with.
+✔ background check runs after onShow and opens the prompt for a ready QR (927.165861ms)
+✔ no assignment keeps the prompt closed (292.594706ms)
+✔ upcoming QR without a special-check window does not prompt (303.516333ms)
+✔ prompt exposes both actions and a dismiss action when both windows are active (240.756801ms)
+✔ attendance action routes to the volunteer shift page and dismisses (235.230512ms)
+✔ special-check action routes to the special-check start page (184.92191ms)
+✔ a dismissed assignment does not prompt again on the next visit (765.173091ms)
+✔ a new window for the same assignment prompts again (271.760021ms)
+✔ a failed assignment check is silent and leaves the prompt closed (177.845226ms)
+✔ onShow settles without waiting for the background assignment check (120.362861ms)
+✔ a response arriving after onHide does not open the prompt (98.244433ms)
+[Vue warn]: Failed to resolve component: up-popup
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-popup
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ activity list root can use the full available page width (2.152422ms)
+✔ activity list feed typography uses shared design tokens at the app scale (1.123388ms)
+✔ activity list gutter and card padding match the app rhythm (10.889291ms)
+✔ activity list composes the branded composer prompt, coming up strip and campus voices feed (1475.055351ms)
+✔ activity list hides the activity strip when there are no active activities (638.166488ms)
+✔ Home loads posts despite activity failure and disables entries on config failure without claiming empty feed (1825.346483ms)
+✔ disabled writing preserves independent activity discovery and makes no post request (957.861084ms)
+✔ already-marked student skips QR activation and enters recognition immediately (637.976242ms)
+✔ unmarked student shows the QR, runs a one-second poll and no history card (301.782537ms)
+✔ active QR section sits in a full-height wrapper that contains hero and card (280.562889ms)
+✔ active QR page uses a branded hero and drops redundant copy (167.158891ms)
+✔ poll detects a new mark, stops all timers and clears the QR (109.904487ms)
+✔ recognition check failures are silent and leave the QR and poll intact (135.585422ms)
+✔ a slow recognition request is not overlapped by the next check (161.740646ms)
+✔ poll pauses on hide and resumes on show while active (173.081876ms)
+✔ unmount during a pending recognition request prevents late recognition (131.842516ms)
+✔ View my progress opens this activity progress detail with the title (80.760848ms)
+✔ Go home navigates to the student home page (60.407854ms)
+✔ recognition overlay offers both View my progress and Go home (53.633091ms)
+✔ I6 pre-refresh HMAC cannot overwrite refreshed QR; refresh suspends tick and hides old QR (79.823096ms)
+✔ I7 unmount during activation prevents secret/state/timer resurrection (87.751139ms)
+✔ I7 unmount during HMAC prevents secret/state/timer resurrection (129.478337ms)
+✔ I7 unmount during recognition prevents secret/state/timer resurrection (97.48233ms)
+✔ I8 closed-window activation error still renders the error state (99.626163ms)
+✔ student tab bars expose Home, Progress, optional Manage, and Me (2.291405ms)
+✔ fixed tab bar keeps uView full-viewport positioning instead of a page-frame override (0.573881ms)
+✔ classification honors status precedence, invalid dates and exact elapsed boundaries (1.678273ms)
+✔ preview sorts the complete set before capping six without mutating it (4.169074ms)
+✔ preview includes upcoming and ongoing activities but excludes past and TBA activities (0.405705ms)
+✔ past descends by end/start and TBA is stable by ID (0.369178ms)
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: RoleSwitchSheet
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-empty
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar-item
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-tabbar
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ the Special Check entry lives on Me, not on the shift QR page (23.811019ms)
+✔ Me renders Special Check with no attendance window (2466.167758ms)
+✔ Me shows both options with the same activity/session context (952.715426ms)
+✔ Me disables Special Check while closed and Refresh reloads (860.880279ms)
+✔ attendance countdown uses server time, not the device clock (590.72485ms)
+✔ Me never resolves an activity or starts a shift, and guards double taps (542.408526ms)
+✔ Me hides the card when there is no assignment (505.049099ms)
+✔ the start page is registered as a protected route (0.565849ms)
+✔ decoding resolves the student first, stops the scanner, and opens the shared confirm modal without marking (920.364978ms)
+✔ confirming a scanned student posts the original raw payload and records the mark (376.840467ms)
+✔ cancelling the ask popup records no mark and restarts the scanner (265.125498ms)
+✔ an already-marked preview shows the original mark time and cannot be marked again (221.585374ms)
+✔ a preview 400 surfaces the server message verbatim and restarts the reader (159.384079ms)
+✔ a failed confirm keeps the ask popup open with a retryable error (336.804673ms)
+✔ a preview response arriving after hide cannot open the modal or mark (200.679241ms)
+✔ I3 pending permission + camera cleans the exact instance after start settles (961.308074ms)
+✔ I3 pending permission + hide cleans the exact instance after start settles (276.234439ms)
+✔ I3 pending permission + close cleans the exact instance after start settles (160.209876ms)
+✔ I3 pending permission + unmount cleans the exact instance after start settles (153.256181ms)
+✔ I3 stop/start cannot overlap on rapid camera-fallback/scanner changes (151.805519ms)
+✔ I4 a status response after hide/unmount cannot start camera or timers (407.750938ms)
+✔ I4 returning while the initial status is pending revalidates instead of reviving its stale open snapshot (125.75799ms)
+✔ I5 slow polling never continually supersedes its own status request or drops a post-mark refresh (86.410266ms)
+✔ I4 network tears down camera, suppresses decode POST and recovers on fresh status (94.295986ms)
+✔ I4 403 tears down camera, suppresses decode POST and recovers on fresh status (118.532265ms)
+✔ I4 closed tears down camera, suppresses decode POST and recovers on fresh status (104.775172ms)
+✔ I4 off-shift tears down camera, suppresses decode POST and recovers on fresh status (92.888765ms)
+✔ I4 hide tears down camera, suppresses decode POST and recovers on fresh status (114.631449ms)
+✔ I4 late preview and manual responses after unmount add no marks and no timers (304.054107ms)
+✔ I3 permission pending across rapid camera-fallback/scanner changes never creates a second live owner (105.594614ms)
+✔ I4 scanner cannot start before mount, even with visible ready/open status (91.198338ms)
+✔ camera denial cleans owned instance and preserves mandatory manual fallback (75.865359ms)
+✔ preview is called once while busy, and confirming posts the raw payload with a status refresh (105.481472ms)
+✔ expired QR 400 during preview revalidates context and restarts the reader when the window remains open (109.015344ms)
+✔ I5 volunteer newer closed snapshot wins over older open response (102.979357ms)
+✔ I5 volunteer newer closed snapshot wins over older error response (101.817765ms)
+✔ I5 a successful mark requests a fresh status even while previous refresh is pending (90.24173ms)
+✔ APP-PLUS native QR result is previewed before any mark is created (805.520445ms)
+✔ APP-PLUS native scan failure surfaces the message without previewing (254.363317ms)
+✔ APP-PLUS native scan still previews when native camera triggers onHide/onShow cycle (137.723527ms)
+✔ scanner preview fills the available width instead of depending on its contents (1.615696ms)
+✔ closed window shows state and never starts the shift (538.280169ms)
+✔ changed assignment or failed refresh blocks start (108.680249ms)
+✔ explicit start accepts empty active_windows and opens the scanner with both IDs (691.100264ms)
+✔ ALREADY_ON_SHIFT is tolerated; other start errors show a message and allow retry (875.158105ms)
+✔ double tap cannot start twice (101.106088ms)
+✔ navigation failure ends the started shift once; cleanup failure shows the uncertain state (404.196533ms)
+✔ a retry after a recovered navigation failure gets its own cleanup attempt (247.863098ms)
+✔ backing out while start is in flight ends the shift when the start resolves (166.81751ms)
+✔ hiding the page never ends a shift (67.816562ms)
+✔ start page is registered as a protected route (0.707836ms)
+✔ endpoint constant is the discovery route (3965.868026ms)
+✔ loader replaces the snapshot on success and fails silently with an empty snapshot (1916.641202ms)
+✔ volunteer shift lifts the global page cap only on wide screens (1.456459ms)
+✔ volunteer shift toggles the fullscreen class across its whole lifecycle (0.528974ms)
+✔ desktop QR fills the viewport and the feed runs its full height (0.720268ms)
+✔ attendance meter is fully removed and the QR hints are kept on desktop (0.738775ms)
+✔ T14 monotonic elapsed time excludes hidden documents and inactive routes; delayed tick counts real elapsed (556.161428ms)
+✔ T14 failed reads retry only while foreground, reset post/body discards elapsed and stale completion (75.214723ms)
+✔ T14 useReadTimer removes visibility listener, scheduled work, and invalidates account pending request (112.162928ms)
+✔ T14 fetching detail and lists sends no read; read requests are only timer-triggered (82.893016ms)
+✔ T12 feed rejects overlap, deduplicates append and ignores old refresh/account responses (42.915398ms)
+✔ T21 a visibility error clears existing list and notifies parent (539.12608ms)
+✔ refresh network failure retains visible posts and their pagination cursor (337.027814ms)
+✔ transient 503 refresh preserves loaded content and exposes retry, not empty disabled state (183.758433ms)
+✔ refresh reconstructs the loaded window rather than losing posts from later pages (97.584228ms)
+✔ T21 detail 404 clears stale body, controls and timers; account reset rejects late detail and like (129.017947ms)
+✔ likes are serialized, server reconciled, and unchanged on recoverable failure (100.958515ms)
+✔ discussion pages roots/replies separately; account reset prevents late replies and mutations restoring state (69.174197ms)
+✔ compiled discussion UI escapes bodies, masks Author/tombstones, and never offers reply-to-reply (303.65413ms)
+✔ comment moderation is contextual instead of a permanent row of destructive actions (179.23324ms)
+✔ compiled composer enforces server bounds and anonymous reply disclosure; report sheet labels exact target (456.566623ms)
+✔ all F1 pages compile independently of pending pages.json registration (209.685976ms)
+✔ T01 draft minimum is zero, publication uses actual server limits and normalized counts (11.075626ms)
+✔ T06 published save sends only body/version and accepts normalized server copy (3.959203ms)
+✔ T06 stale save preserves edits, blocks overwrite and reload explicitly discards them (1.59223ms)
+✔ T04 publish serializes save version and prevents overlapping publication (2.997006ms)
+✔ T04 uncertain publish fetches same private id without creating/re-publishing (6.435756ms)
+✔ uncertain publication recovery failure blocks retries until same-id check succeeds (7.831244ms)
+✔ T05 daily-limit error keeps saved draft and server reset, permits saving (4.227811ms)
+✔ T11 anonymous-linked and max-three invalid states cannot save; publication eligibility failures keep draft (3.379873ms)
+✔ T21 hidden private post remains inspectable but cannot edit; 404 clears old body (5.204114ms)
+✔ private load failure never enables creation in place of an existing id (1.080785ms)
+✔ account switch clears private editor immediately and ignores pending save (1.182474ms)
+✔ route change invalidates late private editor load (0.627659ms)
+✔ T12 private filters reset cursors, deduplicate and ignore late old-filter response (9.059254ms)
+✔ account reset ignores pending private list and disallows deletion (0.541685ms)
+✔ T17 collection eligibility filters own anonymous, hidden and draft rows (1.272079ms)
+✔ T17 position validation, NULL membership and reorder reset pagination (2.12693ms)
+✔ uncertain draft creation is never repeated by another save or publish (3.080187ms)
+✔ new writing posts directly without a manual save or preview and omits title (0.768807ms)
+✔ unavailable posting makes no persistence request but still allows draft saving (0.702528ms)
+✔ temporary service outage keeps private edits and the same draft resource (0.597627ms)
+✔ T23 disabled config prevents private API reads and editing (0.422327ms)
+✔ collection ownership comes from private list, never public detail (0.407591ms)
+✔ T17 duplicate collection name preserves unsaved metadata (0.86407ms)
+✔ account switch prevents a late collection mutation from restoring membership or details (0.619208ms)
+✔ unsaved navigation interceptor blocks in-flight requests and prompts before discarding (3.196122ms)
+✔ pending discard confirmation cannot navigate after account switch (0.520035ms)
+✔ anonymous disclosure uses exact ADR wording and locks toggle with linked activities (117.439607ms)
+✔ unpublished leave sheet offers save discard keep; published edits never offer draft save (120.932412ms)
+✔ collection membership controls explain hidden rows and position semantics, escape body excerpts (74.950236ms)
+✔ composer holds the count line while limits load so the sheet does not jump (0.580377ms)
+✔ all four owned pages compile as Vue SFCs independently of route registration (83.239915ms)
+✔ list likes serialize and reconcile server counts while failures retain authoritative values (327.776009ms)
+✔ writing access distinguishes disabled, config failure and student eligibility (72.393436ms)
+✔ persisted session is hydrated before exposing student writing controls and stale account results stay cleared (66.381614ms)
+✔ leave sheet saves before navigating, preserves intent on failed save, and never deletes a draft on discard (174.603078ms)
+✔ published edits cannot save drafts and stale intents cannot replay after session reset (76.516206ms)
+✔ disabled writing makes no reflection feed or attendance requests (420.750329ms)
+✔ eligibility scans dedicated cursor pages beyond first fifty and preview never records reads (212.479396ms)
+✔ late activity response after hide or logout cannot repopulate cards or CTA (397.898294ms)
+✔ reflection pagination deduplicates and clears stale cards on 404 (63.329991ms)
+✔ terminal attendance and repeated cursors fail closed without inferring registration eligibility (109.682603ms)
+✔ late eligibility after logout cannot restore reflection CTA (48.690182ms)
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+[Vue warn]: Failed to resolve component: up-icon
+If this is a native custom element, make sure to exclude it from component resolution via compilerOptions.isCustomElement.
+✔ writing-text escapes literal HTML and preserves newline text (148.352661ms)
+✔ author-label never renders anonymous/Author identity or profile action (120.527755ms)
+✔ post-card defends against anonymous fallback identity and stale activity metadata (445.705827ms)
+✔ post action row has accessible zero counts, pressed state and informational reads (1.381101ms)
+✔ post excerpt only offers See more when server counts indicate truncation (3.152262ms)
+✔ cursor footer does not offer duplicate actions during loading or on terminal page (25.075346ms)
+✔ empty state renders readable title and an explicitly disabled action (11.027087ms)
+✔ H5 measurement resolves uni component instances to elements and rejects non-elements (1.060811ms)
+✔ T02 shared normalization: cjk (3.765115ms)
+✔ T02 shared normalization: emoji-codepoints (0.524504ms)
+✔ T02 shared normalization: crlf (0.625633ms)
+✔ T02 shared normalization: unicode-whitespace (0.245071ms)
+✔ T02 shared normalization: nfc (0.199954ms)
+✔ T02 shared normalization: zwj (0.181167ms)
+✔ T02 shared normalization: zwnj (1.898621ms)
+✔ T02 shared normalization: literal-html (0.452778ms)
+✔ T02 shared normalization: name-collapse (0.303388ms)
+✔ T02 shared normalization: body-preserves-spacing (0.313934ms)
+✔ T02 shared normalization: empty-draft (0.192551ms)
+✔ T02 shared normalization: nul (0.931955ms)
+✔ T02 shared normalization: vertical-tab (0.19276ms)
+✔ T02 shared normalization: form-feed (0.215807ms)
+✔ T02 shared normalization: next-line-control (0.180539ms)
+✔ T02 shared normalization: delete-control (2.336522ms)
+✔ T02 shared normalization: bidi-format (0.326925ms)
+✔ T02 shared normalization: zero-width-space (0.153371ms)
+✔ T02 shared normalization: bom (0.110488ms)
+✔ T02 body min/max and raw cap count code points (52.855275ms)
+✔ T02 comment min/max and raw cap count code points (2.704583ms)
+✔ unpaired surrogate is rejected, valid astral codepoints are accepted (5.769126ms)
+✔ name/description/report/reason have normalized bounds without unspecified raw caps (1.854621ms)
+✔ read math has a 10–30 second clamp and rounds up (0.29382ms)
+✔ availability uses server UTC reset, not 24 hours from publication (1.604591ms)
+✔ cursor merging deduplicates IDs without reordering and does not mutate inputs (1.667937ms)
+✔ list request gate rejects overlap and stale results after account/filter reset (0.939917ms)
+✔ logout/account switch clears subscribers and invalidates outstanding responses (1.580077ms)
+✔ global page frame caps wide screens and keeps its outer canvas on the app background (1.579868ms)
+ℹ tests 578
+ℹ suites 0
+ℹ pass 578
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 44123.448111
+$ npm run test:push
+
+> uni-preset-vue@0.0.0 test:push
+> npm run build:h5 && node --test tests/webpushr-build.test.mjs
+
+
+> uni-preset-vue@0.0.0 build:h5
+> uni build
+
+Compiler version: 5.34（vue3）
+Compiling...
+
+uni-app 有新版本发布，请执行 `npx @dcloudio/uvm@latest` 更新，更新日志详见：https://download1.dcloud.net.cn/hbuilderx/changelog/5.39.2026120809.html
+​Browserslist: browsers data (caniuse-lite) is 9 months old. Please run:
+  npx update-browserslist-db@latest
+  Why you should do it regularly: https://github.com/browserslist/update-db#readme​
+
+欢迎将web站点部署到uniCloud前端网页托管平台，高速、免费、安全、省心，详见：https://uniapp.dcloud.io/uniCloud/hosting
+DONE  Build complete.
+✔ deployed Webpushr setup uses the existing root-scoped PWA worker (3.015864ms)
+✔ Webpushr bell is hidden on load for an already-subscribed browser (1.63602ms)
+✔ Webpushr bell is left visible when the browser has not subscribed (1.687562ms)
+✔ Webpushr ready callback tags the remembered CAMS user (1.744831ms)
+✔ Webpushr ready callback does nothing before auth resolves (1.028335ms)
+✔ Webpushr ready callback hides the bell once when subscription completes (1.204474ms)
+✔ fallback worker is deployed as executable JavaScript loading Webpushr (1.075548ms)
+✔ Webpushr cannot force immediate activation of PWA updates (1.097827ms)
+✔ generated PWA worker loads the push handler while retaining offline routes (2.011763ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 157.418551
+$ npm run build:h5
+
+> uni-preset-vue@0.0.0 build:h5
+> uni build
+
+Compiler version: 5.34（vue3）
+Compiling...
+
+uni-app 有新版本发布，请执行 `npx @dcloudio/uvm@latest` 更新，更新日志详见：https://download1.dcloud.net.cn/hbuilderx/changelog/5.39.2026120809.html
+​Browserslist: browsers data (caniuse-lite) is 9 months old. Please run:
+  npx update-browserslist-db@latest
+  Why you should do it regularly: https://github.com/browserslist/update-db#readme​
+
+欢迎将web站点部署到uniCloud前端网页托管平台，高速、免费、安全、省心，详见：https://uniapp.dcloud.io/uniCloud/hosting
+DONE  Build complete.
