@@ -3,13 +3,17 @@
 
 Prerequisites: messaging local stack (28094), CAMS backend (8000) with messaging
 and AI compose overrides, campusly-ai-engine prod compose (8095), and Docker
-access to the CAMS Postgres container (`cams-db-1` by default). Synthetic users,
-group, invite, knowledge and DM messages are created on each run. No tokens or
-passwords are printed.
+access to the CAMS Postgres container (`cams-db-1` by default; override with
+`CAMS_DB_CONTAINER`, and optionally `CAMS_API_BASE_URL`). Synthetic users,
+organization + published activity fixture, group, invite, knowledge and DM
+messages are created on each run, so the script works on a fresh database and
+does not depend on pre-existing org/activity IDs. No tokens or passwords are
+printed.
 """
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,7 +21,8 @@ import time
 
 import httpx
 
-CAMS = "http://127.0.0.1:8000/api"
+CAMS = os.environ.get("CAMS_API_BASE_URL", "http://127.0.0.1:8000/api").rstrip("/")
+CAMS_DB_CONTAINER = os.environ.get("CAMS_DB_CONTAINER", "cams-db-1")
 CLIENT_TIMEOUT = httpx.Timeout(90.0, connect=5.0)
 client = httpx.Client(timeout=CLIENT_TIMEOUT)
 failures = []
@@ -74,16 +79,34 @@ student_email, student_pw, student_token, student_id = register_and_login(
 )
 print(f"created synthetic users: leader={leader_id} student={student_id}", flush=True)
 
-# Grant leader org 1 PRESIDENT so enable_assistant is authorized.
+# Provision an isolated org + PUBLISHED activity fixture and grant the leader
+# PRESIDENT role so enable_assistant is authorized (works on a fresh DB).
+org_name = f"M4b E2E Org {suffix}"
+activity_title = f"M4b E2E Activity {suffix}"
 sql = """
+INSERT INTO organizations (name, description, is_active)
+VALUES (:'org_name', 'Synthetic organization for M4b live E2E', true);
+
+INSERT INTO activities (
+  org_id, created_by, title, description, category, type, status, has_waitlist, published_at
+)
+SELECT o.id, :'leader_id', :'activity_title',
+       'Synthetic published activity for M4b live E2E.',
+       'Technology', 'WORKSHOP', 'PUBLISHED', false, now()
+FROM organizations o
+WHERE o.name = :'org_name';
+
 INSERT INTO organization_roles (student_id, org_id, assigned_by, role, is_active)
-SELECT s.id, 1, NULL, 'PRESIDENT', true
-FROM students s JOIN users u ON u.id = s.user_id
-WHERE u.email = :'leader_email'
-  AND NOT EXISTS (
-    SELECT 1 FROM organization_roles r
-    WHERE r.student_id = s.id AND r.org_id = 1 AND r.role = 'PRESIDENT' AND r.is_active
-  );
+SELECT s.id, o.id, NULL, 'PRESIDENT', true
+FROM students s
+JOIN users u ON u.id = s.user_id
+CROSS JOIN organizations o
+WHERE u.email = :'leader_email' AND o.name = :'org_name';
+
+SELECT o.id || ',' || a.id
+FROM organizations o
+JOIN activities a ON a.org_id = o.id
+WHERE o.name = :'org_name' AND a.title = :'activity_title';
 """
 docker = shutil.which("docker")
 if not docker:
@@ -95,17 +118,42 @@ proc = subprocess.run(  # noqa: S603 - fixed local docker command with synthetic
         "-i",
         "-e",
         f"M4B_LEADER_EMAIL={leader_email}",
-        "cams-db-1",
+        "-e",
+        f"M4B_LEADER_ID={leader_id}",
+        "-e",
+        f"M4B_ORG_NAME={org_name}",
+        "-e",
+        f"M4B_ACTIVITY_TITLE={activity_title}",
+        CAMS_DB_CONTAINER,
         "sh",
         "-c",
-        'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 '
-        '-v leader_email="$M4B_LEADER_EMAIL"',
+        'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt -v ON_ERROR_STOP=1 '
+        '-v leader_email="$M4B_LEADER_EMAIL" '
+        '-v leader_id="$M4B_LEADER_ID" '
+        '-v org_name="$M4B_ORG_NAME" '
+        '-v activity_title="$M4B_ACTIVITY_TITLE"',
     ],
     input=sql.encode(),
     capture_output=True,
     check=False,
 )
-check("grant org president role", proc.returncode == 0, proc.stderr.decode()[:200])
+fixture_lines = [line for line in proc.stdout.decode().splitlines() if "," in line]
+fixture_ids = fixture_lines[-1].split(",") if fixture_lines else []
+if proc.returncode != 0 or len(fixture_ids) != 2 or not all(i.isdigit() for i in fixture_ids):
+    check(
+        "provision org/activity fixture and president role",
+        False,
+        f"rc={proc.returncode} stdout={proc.stdout.decode()[:120]} "
+        f"stderr={proc.stderr.decode()[:200]}",
+    )
+    sys.exit(1)
+org_id, activity_id = int(fixture_ids[0]), int(fixture_ids[1])
+check(
+    "provision org/activity fixture and president role",
+    True,
+    f"org_id={org_id} activity_id={activity_id}",
+)
+print(f"created fixture: org={org_id} ({org_name}) activity={activity_id}", flush=True)
 
 # Re-login not required (role is read from DB), but verify /auth/me role shows president.
 me = client.get(f"{CAMS}/auth/me", headers=auth(leader_token))
@@ -114,7 +162,7 @@ if me.status_code == 200:
     roles = json.dumps(me.json())
     check("leader has PRESIDENT role", "PRESIDENT" in roles)
 
-# Create assistant-enabled group linked to activity 1 (existing PUBLISHED org 1 workshop).
+# Create assistant-enabled group linked to the fixture activity.
 group_name = f"M4b Live Group {suffix}"
 r = client.post(
     f"{CAMS}/messaging/groups",
@@ -123,8 +171,8 @@ r = client.post(
         "name": group_name,
         "description": "M4b live 4-repo E2E group",
         "client_key": f"m4b-e2e-{suffix}",
-        "org_id": 1,
-        "activity_ids": [1],
+        "org_id": org_id,
+        "activity_ids": [activity_id],
         "enable_assistant": True,
         "assistant_mode": "auto",
     },
@@ -162,8 +210,8 @@ if match:
     check(
         "led-group fields",
         match[0].get("name") == group_name
-        and match[0].get("org_id") == 1
-        and 1 in match[0].get("activity_ids", []),
+        and match[0].get("org_id") == org_id
+        and activity_id in match[0].get("activity_ids", []),
         str(match[0]),
     )
     check(
@@ -186,13 +234,13 @@ if r.status_code == 200:
     detail = r.json()
     linked_ids = [a["id"] for a in detail.get("linked_activities", [])]
     check(
-        "group detail linked activity 1",
-        1 in linked_ids and detail.get("assistant_enabled") is True,
+        "group detail linked fixture activity",
+        activity_id in linked_ids and detail.get("assistant_enabled") is True,
         str(linked_ids),
     )
     check(
         "group detail org name",
-        detail.get("org_name") == "Campus Tech Club",
+        detail.get("org_name") == org_name,
         str(detail.get("org_name")),
     )
 
@@ -204,7 +252,7 @@ r = client.post(
         "topic": "submission language",
         "statement": "For the M4b live test, Java submissions are allowed for the project.",
         "status": "answer",
-        "activity_id": 1,
+        "activity_id": activity_id,
     },
 )
 check("leader save manual knowledge", r.status_code in (200, 201), f"status={r.status_code}")
@@ -288,7 +336,8 @@ check("member non-leader knowledge list forbidden", r.status_code == 403, f"stat
 r = client.get(f"{CAMS}/messaging/groups/{cid}/viewer-statuses", headers=auth(student_token))
 check(
     "student viewer statuses",
-    r.status_code == 200 and any(s.get("activity_id") == 1 for s in r.json().get("statuses", [])),
+    r.status_code == 200
+    and any(s.get("activity_id") == activity_id for s in r.json().get("statuses", [])),
     f"status={r.status_code}",
 )
 check(
@@ -296,7 +345,7 @@ check(
     "no-store" in r.headers.get("cache-control", ""),
     r.headers.get("cache-control", ""),
 )
-r = client.get(f"{CAMS}/messaging/activities/1/groups", headers=auth(student_token))
+r = client.get(f"{CAMS}/messaging/activities/{activity_id}/groups", headers=auth(student_token))
 check(
     "student activity groups includes joined group",
     r.status_code == 200

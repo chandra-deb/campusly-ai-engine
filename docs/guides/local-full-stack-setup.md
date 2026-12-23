@@ -320,7 +320,7 @@ those numeric emails).
 **9.1 Register two accounts** (fresh DB; password requires 8–72 chars with letter+digit):
 
 ```bash
-# Leader (will be granted org 1 PRESIDENT for this local test)
+# Leader
 curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
   -H "Content-Type: application/json" \
   -d '{"email":"979645821@nuist.edu.cn","password":"M4bPass123!","name":"M4b Live Leader","student_id":"979645821","department":"CST","year":3}'
@@ -331,29 +331,65 @@ curl -fsS -X POST http://127.0.0.1:8000/api/auth/register \
   -d '{"email":"979645832@nuist.edu.cn","password":"M4bPass123!","name":"M4b Live Student","student_id":"979645832","department":"CST","year":3}'
 ```
 
-**9.2 Grant org president role to the leader (local test shortcut):**
+**9.2 Create an organization + published activity fixture and grant the leader `PRESIDENT`**
+(migrations do not seed an organization or activity on a fresh DB; this prints `org_id|activity_id`):
 
 ```bash
-docker exec -i cams-db-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' <<'SQL'
+docker exec -i cams-db-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt -v ON_ERROR_STOP=1' <<'SQL'
+INSERT INTO organizations (name, description, is_active)
+SELECT 'Campus Tech Club', 'Local synthetic organization for M4b testing', true
+WHERE NOT EXISTS (SELECT 1 FROM organizations WHERE name = 'Campus Tech Club');
+
+INSERT INTO activities (
+  org_id, created_by, title, description, category, type, status, has_waitlist, published_at
+)
+SELECT o.id, u.id, 'Campus Tech Meetup 2026',
+       'Student tech demos, lightning talks, and networking.',
+       'Technology', 'WORKSHOP', 'PUBLISHED', false, now()
+FROM organizations o, users u
+WHERE o.name = 'Campus Tech Club'
+  AND u.email = '979645821@nuist.edu.cn'
+  AND NOT EXISTS (
+    SELECT 1 FROM activities a
+    WHERE a.org_id = o.id AND a.title = 'Campus Tech Meetup 2026'
+  );
+
 INSERT INTO organization_roles (student_id, org_id, assigned_by, role, is_active)
-SELECT s.id, 1, NULL, 'PRESIDENT', true
-FROM students s JOIN users u ON u.id = s.user_id
+SELECT s.id, o.id, NULL, 'PRESIDENT', true
+FROM students s
+JOIN users u ON u.id = s.user_id
+CROSS JOIN organizations o
 WHERE u.email = '979645821@nuist.edu.cn'
+  AND o.name = 'Campus Tech Club'
   AND NOT EXISTS (
     SELECT 1 FROM organization_roles r
-    WHERE r.student_id = s.id AND r.org_id = 1 AND r.role = 'PRESIDENT' AND r.is_active
+    WHERE r.student_id = s.id AND r.org_id = o.id AND r.role = 'PRESIDENT' AND r.is_active
   );
+
+SELECT o.id, a.id
+FROM organizations o
+JOIN activities a ON a.org_id = o.id
+WHERE o.name = 'Campus Tech Club' AND a.title = 'Campus Tech Meetup 2026';
 SQL
 ```
 
-**9.3 Run the automated live 4-repository E2E smoke** (creates its own synthetic leader/student,
-group, invite, knowledge, DM and @assistant question; checks M3b/M4b endpoints and real LLM/worker):
+Use the printed `org_id` / `activity_id` when creating a group manually in
+`cams-h5` (or set them as the linked activity). No pre-existing org/activity is
+assumed on a fresh database.
+
+**9.3 Run the automated live 4-repository E2E smoke** (creates its own synthetic
+organization + published activity fixture, leader/student accounts, group,
+invite, knowledge, DM and `@assistant` question; checks M3b/M4b endpoints and
+real LLM/worker):
 
 ```bash
 cd "$WORKSPACE/campusly-ai-engine"
 .venv/bin/python scripts/m4b_live_e2e.py
 # Expected final line: M4B_LIVE_4REPO_E2E=PASS
 ```
+
+If your CAMS Postgres container has a different name, set
+`CAMS_DB_CONTAINER=<name>` (and optionally `CAMS_API_BASE_URL=http://127.0.0.1:8000/api`).
 
 ---
 
