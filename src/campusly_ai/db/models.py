@@ -78,8 +78,16 @@ class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('question', 'leader_statement', 'activity_recheck')",
+            "kind IN ('question', 'leader_statement', 'activity_recheck', "
+            "'personal_dm_turn', 'personal_dm_confirmation')",
             name="ck_runs_kind",
+        ),
+        CheckConstraint(
+            "(kind IN ('question', 'leader_statement', 'activity_recheck') "
+            "AND group_id IS NOT NULL AND personal_dm_user_id IS NULL) "
+            "OR (kind IN ('personal_dm_turn', 'personal_dm_confirmation') "
+            "AND personal_dm_user_id IS NOT NULL AND group_id IS NULL)",
+            name="ck_runs_target_scope",
         ),
         CheckConstraint(
             "(kind = 'activity_recheck' AND activity_id IS NOT NULL) "
@@ -95,6 +103,12 @@ class Run(Base):
         Index("ix_runs_status_not_before", "status", "not_before"),
         Index("ix_runs_group_status", "group_id", "status"),
         Index(
+            "ix_runs_personal_dm_status",
+            "personal_dm_user_id",
+            "status",
+            postgresql_where=text("personal_dm_user_id IS NOT NULL"),
+        ),
+        Index(
             "uq_runs_pending_activity_recheck",
             "group_id",
             "activity_id",
@@ -109,8 +123,11 @@ class Run(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    group_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False
+    group_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("groups.id", ondelete="CASCADE"), nullable=True
+    )
+    personal_dm_user_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("personal_dms.user_id", ondelete="CASCADE"), nullable=True
     )
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     activity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -230,3 +247,169 @@ class Escalation(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class PersonalDm(Base):
+    """Dedicated 1:1 Personal Assistant DM (`human:<user_id> <-> agent:pa-<user_id>`)."""
+
+    __tablename__ = "personal_dms"
+    __table_args__ = (
+        CheckConstraint("agent_sub = 'pa-' || user_id", name="ck_personal_dms_agent_sub"),
+        CheckConstraint("agent_joined_seq >= 0", name="ck_personal_dms_agent_joined_seq"),
+        CheckConstraint("cursor_seq >= 0", name="ck_personal_dms_cursor_seq"),
+    )
+
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    conversation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), unique=True, nullable=False)
+    agent_sub: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    agent_joined_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    cursor_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    needs_resync: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class Proposal(Base):
+    """Organizer action proposal with at most one active editable proposal per owner."""
+
+    __tablename__ = "proposals"
+    __table_args__ = (
+        CheckConstraint("org_id >= 1", name="ck_proposals_org_id"),
+        CheckConstraint("current_revision >= 1", name="ck_proposals_current_revision"),
+        CheckConstraint(
+            "status IN ('pending_approval', 'superseded', 'executing', "
+            "'executed', 'cancelled', 'failed', 'expired')",
+            name="ck_proposals_status",
+        ),
+        CheckConstraint(
+            "preferred_variant IN ('publish', 'draft', 'execute')",
+            name="ck_proposals_preferred_variant",
+        ),
+        CheckConstraint(
+            "locked_variant IS NULL OR locked_variant IN ('publish', 'draft', 'execute')",
+            name="ck_proposals_locked_variant",
+        ),
+        CheckConstraint(
+            "decision IS NULL OR decision IN ('approve', 'cancel')",
+            name="ck_proposals_decision",
+        ),
+        CheckConstraint(
+            "decided_variant IS NULL OR decided_variant IN ('publish', 'draft', 'execute')",
+            name="ck_proposals_decided_variant",
+        ),
+        Index(
+            "uq_proposals_active_owner",
+            "owner_user_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending_approval', 'executing')"),
+        ),
+        Index("ix_proposals_owner_updated", "owner_user_id", "updated_at"),
+        Index(
+            "ix_proposals_terminal_updated",
+            "updated_at",
+            postgresql_where=text(
+                "status IN ('superseded', 'executed', 'cancelled', 'failed', 'expired')"
+            ),
+        ),
+        Index(
+            "ix_proposals_pending_expires",
+            "expires_at",
+            postgresql_where=text("status = 'pending_approval'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    org_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    org_name: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    current_revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending_approval'")
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    cloned_from_activity_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cloned_from_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preferred_variant: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'execute'")
+    )
+    locked_variant: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_variant: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    receipt_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    execution_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ProposalRevision(Base):
+    """Immutable per-revision proposal action bundle and canonical C7 content hashes."""
+
+    __tablename__ = "proposal_revisions"
+    __table_args__ = (
+        UniqueConstraint("proposal_id", "revision", name="uq_proposal_revisions_proposal_rev"),
+        CheckConstraint("revision >= 1", name="ck_proposal_revisions_revision"),
+        CheckConstraint(
+            "status IN ('pending_approval', 'superseded', 'executing', "
+            "'executed', 'cancelled', 'failed', 'expired')",
+            name="ck_proposal_revisions_status",
+        ),
+        CheckConstraint(
+            "preferred_variant IN ('publish', 'draft', 'execute')",
+            name="ck_proposal_revisions_preferred_variant",
+        ),
+        Index("ix_proposal_revisions_proposal_id", "proposal_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("proposals.id", ondelete="CASCADE"), nullable=False
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending_approval'")
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    actions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    allowed_variants: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    preferred_variant: Mapped[str] = mapped_column(Text, nullable=False)
+    publish_blockers: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    warnings: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    changes_from_previous: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    expected_versions: Mapped[dict[str, str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    hydrated_entities: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    content_hashes: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)
+    source_message_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    posted_message_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -13,16 +13,20 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from campusly_ai.agents.activity_recheck import run_activity_recheck
 from campusly_ai.agents.gateway import ModelError
 from campusly_ai.agents.leader_run import run_leader_statement
+from campusly_ai.agents.personal_dm_run import (
+    run_personal_dm_confirmation,
+    run_personal_dm_turn,
+)
 from campusly_ai.agents.pydantic_ai_gateway import PydanticAIGateway
 from campusly_ai.agents.question_run import run_question
 from campusly_ai.auth.ai_tokens import load_ed25519_private_key, sign_ai_token
 from campusly_ai.auth.dev_messaging_tokens import DevMessagingTokenMinter
-from campusly_ai.core.client import CoreClient, CoreUnavailable
+from campusly_ai.core.client import CoreClient, CorePermissionDenied, CoreUnavailable
 from campusly_ai.core.credentials import AgentTokenCache, dev_minter_provider
 from campusly_ai.db.session import make_engine, make_session_factory
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import (
-    GroupResyncInProgressError,
+    ResyncInProgressError,
     claim_next,
     complete,
     defer_for_resync,
@@ -94,16 +98,23 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
 
     category: str | None = None
     deferred_resync = False
+    is_personal_dm = lease.kind in ("personal_dm_turn", "personal_dm_confirmation")
     try:
         async with asyncio.timeout(deps.settings.run_wall_clock_seconds):
             if lease.kind == "question":
                 await run_question(lease, deps, now=now)
             elif lease.kind == "activity_recheck":
                 await run_activity_recheck(lease, deps, now=now)
+            elif lease.kind == "personal_dm_turn":
+                await run_personal_dm_turn(lease, deps, now=now)
+            elif lease.kind == "personal_dm_confirmation":
+                await run_personal_dm_confirmation(lease, deps, now=now)
             else:
                 await run_leader_statement(lease, deps, now=now)
-    except GroupResyncInProgressError:
+    except ResyncInProgressError:
         deferred_resync = True
+    except CorePermissionDenied:
+        category = "permission_denied"
     except CoreUnavailable:
         category = "core_unavailable"
     except MessagingRetryable:
@@ -118,14 +129,18 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
     async with deps.session_factory() as session:
         async with session.begin():
             if deferred_resync:
-                logger.info("run_deferred_resync kind=%s group_id=%s", lease.kind, lease.group_id)
+                logger.info("run_deferred_resync kind=%s", lease.kind)
                 await defer_for_resync(session, lease, now=now)
             elif category is None:
                 await complete(session, lease, now=now)
                 METRICS.inc("campusly_ai_runs_completed_total")
+                if is_personal_dm:
+                    METRICS.inc("campusly_ai_personal_dm_runs_completed_total")
             else:
                 logger.warning("run_failed kind=%s category=%s", lease.kind, category)
                 METRICS.inc("campusly_ai_runs_failed_total")
+                if is_personal_dm:
+                    METRICS.inc("campusly_ai_personal_dm_runs_failed_total")
                 await fail(
                     session,
                     lease,
@@ -177,6 +192,8 @@ async def run_worker(deps: Deps, stop: asyncio.Event) -> None:
                     now=now,
                     processed_events_retention_days=deps.settings.processed_events_retention_days,
                     terminal_runs_retention_days=deps.settings.terminal_runs_retention_days,
+                    proposals_retention_days=deps.settings.proposals_retention_days,
+                    executing_timeout_seconds=deps.settings.proposal_executing_timeout_seconds,
                     batch_size=deps.settings.retention_batch_size,
                 )
                 METRICS.inc(
@@ -186,6 +203,14 @@ async def run_worker(deps: Deps, stop: asyncio.Event) -> None:
                 METRICS.inc(
                     "campusly_ai_retention_terminal_runs_deleted_total",
                     summary.terminal_runs_deleted,
+                )
+                METRICS.inc(
+                    "campusly_ai_retention_proposals_deleted_total",
+                    summary.proposals_deleted,
+                )
+                METRICS.inc(
+                    "campusly_ai_proposals_expired_total",
+                    summary.proposals_expired,
                 )
                 last_retention_sweep = now
             except Exception:

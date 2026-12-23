@@ -9,13 +9,16 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 
-from campusly_ai.core.client import CoreUnavailable
-from campusly_ai.db.models import Escalation, Group, KnowledgeItem, Run
+from campusly_ai.core.client import CorePermissionDenied, CoreUnavailable
+from campusly_ai.db.models import Escalation, Group, KnowledgeItem, PersonalDm, Run
 from campusly_ai.deps import Deps
 from campusly_ai.intake.handler import (
     handle_group_removed,
+    handle_personal_dm_redaction,
+    handle_personal_dm_removed,
     handle_redaction,
     ingest_messages,
+    ingest_personal_dm_messages,
 )
 from campusly_ai.messaging.client import MessagingRetryable, MessagingUnavailable
 
@@ -24,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PollOutcome:
-    """Result of polling or resyncing one group's Messaging history."""
+    """Result of polling or resyncing one group or Personal DM's Messaging history."""
 
     processed: int
     caught_up: bool
@@ -38,10 +41,7 @@ async def _scan_missed_redactions(
     now: datetime,
     strict: bool,
 ) -> bool:
-    """Scan tracked pre-outage messages (`<= cursor_seq`) for redactions missed during >7d outage.
-
-    Returns True when the scan completed cleanly, False when interrupted by a retryable error.
-    """
+    """Scan tracked pre-outage messages (`<= cursor_seq`) for missed redactions after outage."""
     if group.cursor_seq <= 0:
         return True
 
@@ -160,7 +160,6 @@ async def _scan_missed_redactions(
         try:
             page = await client.history(group.conversation_id, after=after, limit=100)
         except MessagingUnavailable:
-            # Allow deleted groups to proceed to reconcile_deleted; fail closed if still active.
             ctx = await deps.core.group_context(group.id)
             if ctx is None:
                 return True
@@ -189,13 +188,114 @@ async def _scan_missed_redactions(
             break
         after = last_in_page
 
-    # Any tracked pre-outage sequence completely absent from history is also retracted.
     for seq, mids in tracked_by_seq.items():
         if seq not in seen_seqs:
             redacted_ids.update(mids)
 
     for mid in redacted_ids:
         await handle_redaction(group.id, mid, deps, now=now)
+
+    return True
+
+
+async def _scan_missed_personal_dm_redactions(
+    dm: PersonalDm,
+    deps: Deps,
+    *,
+    now: datetime,
+    strict: bool,
+) -> bool:
+    """Scan pending personal_dm_turn messages (`<= cursor_seq`) for missed redactions."""
+    if dm.cursor_seq <= 0:
+        return True
+
+    async with deps.session_factory() as session:
+        pending_runs = list(
+            (
+                await session.execute(
+                    select(Run.payload).where(
+                        Run.personal_dm_user_id == dm.user_id,
+                        Run.status == "pending",
+                        Run.kind == "personal_dm_turn",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    tracked_by_seq: dict[int, set[UUID]] = {}
+    for payload in pending_runs:
+        for raw_msg in payload.get("messages", []):
+            raw_seq = raw_msg.get("seq")
+            raw_id = raw_msg.get("id")
+            if (
+                isinstance(raw_seq, int)
+                and 0 < raw_seq <= dm.cursor_seq
+                and isinstance(raw_id, str)
+            ):
+                try:
+                    tracked_by_seq.setdefault(raw_seq, set()).add(UUID(raw_id))
+                except ValueError:
+                    continue
+
+    if not tracked_by_seq:
+        return True
+
+    client = deps.messaging_for_agent(dm.agent_sub)
+    after = max(0, min(tracked_by_seq) - 1)
+    seen_seqs: set[int] = set()
+    redacted_ids: set[UUID] = set()
+
+    while after < dm.cursor_seq:
+        try:
+            page = await client.history(dm.conversation_id, after=after, limit=100)
+        except CorePermissionDenied:
+            deps.tokens.invalidate(dm.agent_sub)
+            logger.info("personal_dm_permission_revoked_during_redaction_scan")
+            if strict:
+                raise
+            return False
+        except MessagingUnavailable:
+            try:
+                ctx = await deps.core.user_context(dm.user_id, actor_id=dm.user_id)
+            except CorePermissionDenied:
+                return True
+            except CoreUnavailable:
+                if strict:
+                    raise
+                return False
+            if ctx is None or not ctx.eligible:
+                return True
+            if strict:
+                raise MessagingRetryable("personal dm unreadable during redaction scan") from None
+            return False
+        except MessagingRetryable:
+            if strict:
+                raise
+            return False
+
+        if not page.messages:
+            break
+
+        for msg in page.messages:
+            if msg.seq > dm.cursor_seq:
+                break
+            seen_seqs.add(msg.seq)
+            if msg.is_redacted and msg.seq in tracked_by_seq:
+                redacted_ids.add(msg.id)
+
+        last_in_page = page.messages[-1].seq
+        if last_in_page <= after or last_in_page >= dm.cursor_seq or len(page.messages) < 100:
+            break
+        after = last_in_page
+
+    for seq, mids in tracked_by_seq.items():
+        if seq not in seen_seqs:
+            redacted_ids.update(mids)
+
+    for mid in redacted_ids:
+        await handle_personal_dm_redaction(dm.user_id, mid, deps, now=now)
 
     return True
 
@@ -278,6 +378,87 @@ async def poll_group_detailed(
             return PollOutcome(processed=total, caught_up=True)
 
 
+async def poll_personal_dm_detailed(
+    user_id: str,
+    deps: Deps,
+    *,
+    now: datetime,
+    strict: bool = False,
+    max_age_seconds: int | None = None,
+    reconcile_deleted: bool = False,
+    scan_redactions: bool = False,
+) -> PollOutcome:
+    """Page forward a Personal DM's Messaging history from max(cursor_seq, agent_joined_seq)."""
+    async with deps.session_factory() as session:
+        dm = (
+            await session.execute(select(PersonalDm).where(PersonalDm.user_id == user_id))
+        ).scalar_one_or_none()
+    if dm is None:
+        return PollOutcome(processed=0, caught_up=True, removed=True)
+
+    if scan_redactions:
+        ok = await _scan_missed_personal_dm_redactions(dm, deps, now=now, strict=strict)
+        if not ok:
+            return PollOutcome(processed=0, caught_up=False)
+
+    client = deps.messaging_for_agent(dm.agent_sub)
+    after = max(dm.cursor_seq, dm.agent_joined_seq)
+    total = 0
+
+    while True:
+        try:
+            page = await client.history(dm.conversation_id, after=after, limit=100)
+        except CorePermissionDenied:
+            deps.tokens.invalidate(dm.agent_sub)
+            logger.info("personal_dm_permission_revoked_during_poll")
+            if strict:
+                raise
+            return PollOutcome(processed=total, caught_up=False)
+        except MessagingUnavailable:
+            logger.warning("personal_dm_not_member")
+            if reconcile_deleted:
+                try:
+                    ctx = await deps.core.user_context(user_id, actor_id=user_id)
+                except CorePermissionDenied:
+                    await handle_personal_dm_removed(user_id, deps, now=now)
+                    return PollOutcome(processed=total, caught_up=True, removed=True)
+                except CoreUnavailable:
+                    if strict:
+                        raise
+                    return PollOutcome(processed=total, caught_up=False)
+                if ctx is None or not ctx.eligible:
+                    await handle_personal_dm_removed(user_id, deps, now=now)
+                    return PollOutcome(processed=total, caught_up=True, removed=True)
+                if strict:
+                    raise MessagingRetryable(
+                        "active personal dm unreadable during strict resync"
+                    ) from None
+                return PollOutcome(processed=total, caught_up=False)
+            return PollOutcome(processed=total, caught_up=True)
+        except MessagingRetryable:
+            logger.warning("messaging_unavailable_personal_dm")
+            if strict:
+                raise
+            return PollOutcome(processed=total, caught_up=False)
+
+        if not page.messages:
+            return PollOutcome(processed=total, caught_up=True)
+
+        total += await ingest_personal_dm_messages(
+            user_id,
+            page.messages,
+            deps,
+            now=now,
+            advance_cursor=True,
+            skip_already_seen=True,
+            max_age_seconds=max_age_seconds,
+        )
+
+        after = page.messages[-1].seq
+        if len(page.messages) < 100 or after >= page.last_seq:
+            return PollOutcome(processed=total, caught_up=True)
+
+
 async def poll_group(
     group_id: str,
     deps: Deps,
@@ -298,10 +479,14 @@ async def poll_group(
 
 
 async def poll_all(deps: Deps, *, now: datetime) -> int:
-    """Poll every registered group using the cursor-polling fallback transport."""
+    """Poll every registered group and Personal DM using the cursor-polling fallback transport."""
     async with deps.session_factory() as session:
         group_ids = list((await session.execute(select(Group.id))).scalars().all())
+        dm_user_ids = list((await session.execute(select(PersonalDm.user_id))).scalars().all())
     total = 0
     for group_id in group_ids:
         total += await poll_group(group_id, deps, now=now)
+    for user_id in dm_user_ids:
+        outcome = await poll_personal_dm_detailed(user_id, deps, now=now)
+        total += outcome.processed
     return total
