@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -26,6 +28,8 @@ from campusly_ai.db.models import PersonalDm, Proposal, ProposalRevision
 from campusly_ai.execution.queue import enqueue_personal_dm_confirmation
 from campusly_ai.metrics import METRICS
 from campusly_ai.proposals.diff import compute_changes_from_previous
+
+logger = logging.getLogger(__name__)
 
 
 class ProposalNotFoundError(Exception):
@@ -98,6 +102,17 @@ def proposal_to_detail_out(
                 message=proposal.error_message or proposal.error_code,
             )
 
+    hydrated_out = HydratedEntities()
+    if rev.hydrated_entities:
+        try:
+            hydrated_out = HydratedEntities.model_validate(rev.hydrated_entities)
+        except ValidationError:
+            logger.warning(
+                "invalid_proposal_hydrated_entities proposal_id=%s revision=%s",
+                proposal.id,
+                rev.revision,
+            )
+
     return ProposalDetailOut(
         proposal_id=str(proposal.id),
         conversation_id=str(proposal.conversation_id),
@@ -118,6 +133,7 @@ def proposal_to_detail_out(
         created_at=proposal.created_at,
         updated_at=proposal.updated_at,
         actions=list(rev.actions),
+        hydrated_entities=hydrated_out,
         decision=decision_out,
         execution_result=exec_result_out,
         error=error_out,
