@@ -1,0 +1,6 @@
+uv run ruff check .
+All checks passed!
+uv run ruff format --check .
+141 files already formatted
+uv run pyright
+0 errors, 0 warnings, 0 informations
