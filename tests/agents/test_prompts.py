@@ -77,3 +77,30 @@ def test_format_activity_distinguishes_individual_team_and_walk_in() -> None:
     walkin_prompt = _prompt_for(walkin)
     assert "Mode: walk_in (open entry, no advance registration required)" in walkin_prompt
     assert "team size" not in walkin_prompt
+
+
+def test_format_activity_renders_local_asia_shanghai_times() -> None:
+    from campusly_ai.core.models import ActivitySession
+
+    act = PublicActivity(
+        id=9,
+        org_id="org-12",
+        title="AI & Python Bootcamp",
+        status="ACTIVE",
+        registration_open=datetime(2026, 12, 20, 1, 0, tzinfo=UTC),
+        registration_close=datetime(2026, 12, 21, 15, 59, tzinfo=UTC),
+        sessions=[
+            ActivitySession(
+                starts_at=datetime(2026, 12, 24, 1, 0, tzinfo=UTC),
+                ends_at=datetime(2026, 12, 24, 13, 0, tzinfo=UTC),
+                venue="Engineering Hall B201",
+            )
+        ],
+    )
+    rendered = _prompt_for(act)
+    assert (
+        "2026-12-24 09:00 Asia/Shanghai to 21:00 Asia/Shanghai @ Engineering Hall B201" in rendered
+    )
+    assert "open=2026-12-20 09:00 Asia/Shanghai" in rendered
+    assert "close=2026-12-21 23:59 Asia/Shanghai" in rendered
+    assert "+00:00" not in rendered
