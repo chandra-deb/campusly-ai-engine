@@ -278,6 +278,58 @@ def test_iso_datetime_and_t_time_range_parsing() -> None:
     assert prefixed_space["datetime_utc"] == "2026-12-26T14:00:00Z"
 
 
+def test_iso_datetime_negative_offset_vs_time_range_disambiguation() -> None:
+    # A later end time makes the negative suffix a range, even when the hours/minutes
+    # would also form an in-bounds negative UTC offset.
+    for phrase, start_utc, end_utc in [
+        ("2026-12-26T10:00-12:00", "2026-12-26T02:00:00Z", "2026-12-26T04:00:00Z"),
+        ("2026-12-26T09:00-11:00", "2026-12-26T01:00:00Z", "2026-12-26T03:00:00Z"),
+        ("2026-12-26T13:00-14:00", "2026-12-26T05:00:00Z", "2026-12-26T06:00:00Z"),
+    ]:
+        resolved_range = resolve_local_time_phrase(phrase, now_utc=T0, tz_name="Asia/Shanghai")
+        assert resolved_range["resolved_kind"] == "time_range"
+        assert resolved_range["session_date"] == "2026-12-26"
+        assert resolved_range["start_time_utc"] == start_utc
+        assert resolved_range["end_time_utc"] == end_utc
+
+    t_range = parse_local_time_range("2026-12-26T10:00-12:00", now_utc=T0, tz_name="Asia/Shanghai")
+    assert t_range is not None
+    assert t_range[0] == date(2026, 12, 26)
+
+    # An invalid range direction still parses as an ISO negative offset.
+    t_offset = resolve_local_time_phrase(
+        "2026-12-26T14:00-05:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert t_offset["resolved_kind"] == "datetime"
+    assert t_offset["datetime_utc"] == "2026-12-26T19:00:00Z"
+
+    # Space-separated negative offsets without seconds must not be swallowed by range parsing.
+    for phrase in ("2026-12-26 14:00-05:00", "on 2026-12-26 14:00-05:00"):
+        resolved_offset = resolve_local_time_phrase(phrase, now_utc=T0, tz_name="Asia/Shanghai")
+        assert resolved_offset["resolved_kind"] == "datetime"
+        assert resolved_offset["datetime_utc"] == "2026-12-26T19:00:00Z"
+        assert resolved_offset["date"] == "2026-12-27"
+
+    prefixed_offset_dt = parse_local_datetime(
+        "on 2026-12-26 14:00-05:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert prefixed_offset_dt == datetime(2026, 12, 26, 19, 0, 0, tzinfo=UTC)
+
+    # Space-separated ranges remain ranges, and positive offsets still parse as offsets.
+    space_range = resolve_local_time_phrase(
+        "2026-12-26 10:00-12:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert space_range["resolved_kind"] == "time_range"
+    assert space_range["start_time_utc"] == "2026-12-26T02:00:00Z"
+    assert space_range["end_time_utc"] == "2026-12-26T04:00:00Z"
+
+    positive_offset = resolve_local_time_phrase(
+        "on 2026-12-26 14:00+08:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert positive_offset["resolved_kind"] == "datetime"
+    assert positive_offset["datetime_utc"] == "2026-12-26T06:00:00Z"
+
+
 async def test_multi_turn_create_side_question_refine_text_approval_and_topic_switch(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
