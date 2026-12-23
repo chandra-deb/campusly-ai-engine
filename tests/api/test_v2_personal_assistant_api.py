@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+import logging
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import jwt
+import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.api.app import create_app
 from campusly_ai.auth.core_tokens import CORE_TO_AI_AUDIENCE
 from campusly_ai.core.client import CoreClient
 from campusly_ai.core.credentials import AgentTokenCache
-from campusly_ai.core.v2_models import HydratedEntities, compute_proposal_content_hash
-from campusly_ai.db.models import PersonalDm, Proposal, Run
+from campusly_ai.core.v2_models import (
+    HydratedActivity,
+    HydratedEntities,
+    HydratedSession,
+    StudentSearchItem,
+    compute_proposal_content_hash,
+)
+from campusly_ai.db.models import PersonalDm, Proposal, ProposalRevision, Run
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import enqueue_personal_dm_turn
 from campusly_ai.execution.retention import sweep_retention
@@ -998,3 +1006,211 @@ async def test_finalize_decision_state_machine_hardening_and_stale_executing_rec
         )
         assert res_exp_fail.status_code == 409
         assert res_exp_fail.json()["error"] == "proposal_expired"
+
+
+async def test_proposal_detail_and_finalize_emit_revision_hydrated_entities(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    core_keypair: tuple[KeyPair, Path],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_pair, _ = core_keypair
+    app = create_app(
+        settings,
+        session_factory=session_factory,
+        core_keys={core_pair.kid: core_pair.public_key},
+        clock=lambda: T0,
+    )
+    transport = ASGITransport(app=app)
+    dm_conv = uuid4()
+
+    act_hydrated = HydratedActivity(id=101, title="Code Sprint 2026", status="PUBLISHED")
+    sess_hydrated = HydratedSession(
+        id=501,
+        activity_id=101,
+        session_number=1,
+        session_date=date(2026, 12, 23),
+        start_time=datetime(2026, 12, 23, 6, 0, 0, tzinfo=UTC),
+        end_time=datetime(2026, 12, 23, 9, 0, 0, tzinfo=UTC),
+        location="Engineering Hall B201",
+    )
+    stu_rahim = StudentSearchItem(
+        student_id=88,
+        university_id="STU-2023-0012",
+        name="Rahim Ahmed",
+        department="CST",
+        year=3,
+    )
+    stu_sara = StudentSearchItem(
+        student_id=92,
+        university_id="STU-2023-0041",
+        name="Sara Khan",
+        department="AI",
+        year=2,
+    )
+    hydrated_r1 = HydratedEntities(
+        activities=[act_hydrated],
+        sessions=[sess_hydrated],
+        students=[stu_rahim],
+    )
+    hydrated_r2 = HydratedEntities(
+        activities=[act_hydrated],
+        sessions=[sess_hydrated],
+        students=[stu_rahim, stu_sara],
+    )
+    actions_r1 = [
+        {
+            "type": "create_attendance_window",
+            "activity_id": 101,
+            "session_id": 501,
+            "attendance_mode": "VOLUNTEER",
+            "is_live": True,
+            "duration_minutes": 30,
+        },
+        {
+            "type": "assign_session_volunteers",
+            "activity_id": 101,
+            "session_id": 501,
+            "student_ids": [88],
+        },
+    ]
+    actions_r2 = [
+        actions_r1[0],
+        {
+            "type": "assign_session_volunteers",
+            "activity_id": 101,
+            "session_id": 501,
+            "student_ids": [88, 92],
+        },
+    ]
+
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(
+                PersonalDm(user_id="u-pres-1", conversation_id=dm_conv, agent_sub="pa-u-pres-1")
+            )
+            prop, _, _ = await create_or_revise_proposal(
+                session,
+                owner_user_id="u-pres-1",
+                conversation_id=dm_conv,
+                org_id=12,
+                org_name="CESS",
+                actions=actions_r1,
+                allowed_variants=["execute"],
+                preferred_variant="execute",
+                publish_blockers=[],
+                warnings=[],
+                expected_versions={},
+                hydrated_entities=hydrated_r1,
+                kind="create_attendance_window",
+                title="Set up volunteer attendance",
+                summary="Live · 30 min · 1 volunteer",
+                mode="propose",
+                now=T0,
+            )
+            prop, _, _ = await create_or_revise_proposal(
+                session,
+                owner_user_id="u-pres-1",
+                conversation_id=dm_conv,
+                org_id=12,
+                org_name="CESS",
+                actions=actions_r2,
+                allowed_variants=["execute"],
+                preferred_variant="execute",
+                publish_blockers=[],
+                warnings=[],
+                expected_versions={},
+                hydrated_entities=hydrated_r2,
+                kind="create_attendance_window",
+                title="Set up volunteer attendance",
+                summary="Live · 30 min · 2 volunteers",
+                mode="revise",
+                now=T0 + timedelta(minutes=1),
+            )
+            prop_id = prop.id
+
+    hdr_read = _auth_header(core_pair, scope="proposals:read", actor_id="u-pres-1")
+    hdr_write = _auth_header(core_pair, scope="proposals:write", actor_id="u-pres-1")
+
+    async with AsyncClient(transport=transport, base_url="http://ai.test") as client:
+        # Latest (r2) exposes r2 hydrated_entities verbatim
+        res_r2 = await client.get(f"/v1/proposals/{prop_id}", headers=hdr_read)
+        assert res_r2.status_code == 200
+        assert res_r2.json()["hydrated_entities"] == hydrated_r2.model_dump(mode="json")
+
+        # Historical (?revision=1) preserves r1's point-in-time snapshot
+        res_r1 = await client.get(f"/v1/proposals/{prop_id}?revision=1", headers=hdr_read)
+        assert res_r1.status_code == 200
+        assert res_r1.json()["hydrated_entities"] == hydrated_r1.model_dump(mode="json")
+
+        # begin-decision + finalize-decision preserves hydrated_entities in 200 response
+        res_begin = await client.post(
+            f"/v1/proposals/{prop_id}/begin-decision",
+            headers=hdr_write,
+            json={"revision": 2, "decision": "approve", "variant": "execute"},
+        )
+        assert res_begin.status_code == 200
+        res_fin = await client.post(
+            f"/v1/proposals/{prop_id}/finalize-decision",
+            headers=hdr_write,
+            json={
+                "revision": 2,
+                "decision": "approve",
+                "variant": "execute",
+                "receipt_id": str(uuid4()),
+                "content_hash": res_begin.json()["content_hash"],
+                "execution_status": "succeeded",
+                "execution_result": {
+                    "summary": "Opened window and assigned 2 volunteers.",
+                    "activity_id": 101,
+                    "activity_status": "PUBLISHED",
+                    "created_session_ids": [],
+                    "created_window_ids": [701],
+                    "assigned_volunteer_student_ids": [88, 92],
+                    "group_conversation_id": None,
+                },
+            },
+        )
+        assert res_fin.status_code == 200
+        assert res_fin.json()["hydrated_entities"] == hydrated_r2.model_dump(mode="json")
+
+        # Empty {} and malformed JSONB degrade gracefully to empty HydratedEntities (no 500)
+        async with session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(ProposalRevision)
+                    .where(
+                        ProposalRevision.proposal_id == prop_id,
+                        ProposalRevision.revision == 1,
+                    )
+                    .values(hydrated_entities={})
+                )
+                await session.execute(
+                    update(ProposalRevision)
+                    .where(
+                        ProposalRevision.proposal_id == prop_id,
+                        ProposalRevision.revision == 2,
+                    )
+                    .values(hydrated_entities={"students": [{"unexpected": "corrupt"}]})
+                )
+
+        empty_expected = {"activities": [], "sessions": [], "students": []}
+        monkeypatch.setattr(
+            logging.getLogger("campusly_ai.proposals.store"),
+            "disabled",
+            False,
+        )
+        with caplog.at_level(logging.WARNING, logger="campusly_ai.proposals.store"):
+            res_empty = await client.get(f"/v1/proposals/{prop_id}?revision=1", headers=hdr_read)
+            assert res_empty.status_code == 200
+            assert res_empty.json()["hydrated_entities"] == empty_expected
+            assert "invalid_proposal_hydrated_entities" not in caplog.text
+
+            res_corrupt = await client.get(f"/v1/proposals/{prop_id}", headers=hdr_read)
+            assert res_corrupt.status_code == 200
+            assert res_corrupt.json()["hydrated_entities"] == empty_expected
+            assert (
+                f"invalid_proposal_hydrated_entities proposal_id={prop_id} revision=2"
+                in caplog.text
+            )
