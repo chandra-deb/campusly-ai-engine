@@ -2,24 +2,25 @@ PASS register leader :: status=201
 PASS login leader :: status=200
 PASS register student :: status=201
 PASS login student :: status=200
-created synthetic users: leader=1551e0b3-d4b5-4030-9825-50b20461f82f student=78882bf4-3c0f-4de9-b4b7-b0f882885a98
-PASS grant org president role
+created synthetic users: leader=99e78122-585b-40a9-9038-24460943669f student=a098bec7-5427-4112-9ef2-b08d99988304
+PASS provision org/activity fixture and president role :: org_id=4 activity_id=3
+created fixture: org=4 (M4b E2E Org 1797989930) activity=3
 PASS leader /auth/me :: status=200
 PASS leader has PRESIDENT role
 PASS create assistant group :: status=201
-group cid=2c185b9a-12f9-41d9-8e45-1ed8c666f6a5 assistant_enabled=True assistant_synced=True agent_sub=org-1-assistant
+group cid=3f79f2db-8fd3-4b21-a0fc-50b8188d24dc assistant_enabled=True assistant_synced=True agent_sub=org-4-assistant
 PASS group assistant enabled
 PASS group assistant synced
 PASS leader assistant settings GET :: status=200
-PASS assistant initial mode auto :: {'group_id': 'c0a6384c-8f15-47f9-92a1-8904106a6e12', 'mode': 'auto', 'paused_until': None, 'is_paused': False}
+PASS assistant initial mode auto :: {'group_id': 'cb776d83-d702-41a6-8387-0cd0a1cbf230', 'mode': 'auto', 'paused_until': None, 'is_paused': False}
 PASS leader led-groups 200 :: status=200
 PASS leader led-groups includes new group :: led_count=1
-PASS led-group fields :: {'group_id': 'c0a6384c-8f15-47f9-92a1-8904106a6e12', 'conversation_id': '2c185b9a-12f9-41d9-8e45-1ed8c666f6a5', 'name': 'M4b Live Group 1797965401', 'org_id': 1, 'org_name': 'Campus Tech Club', 'activity_ids': [1]}
+PASS led-group fields :: {'group_id': 'cb776d83-d702-41a6-8387-0cd0a1cbf230', 'conversation_id': '3f79f2db-8fd3-4b21-a0fc-50b8188d24dc', 'name': 'M4b Live Group 1797989930', 'org_id': 4, 'org_name': 'M4b E2E Org 1797989930', 'activity_ids': [3]}
 PASS led-groups cache-control no-store :: no-store
 PASS student led-groups 200 empty :: status=200
 PASS leader group detail :: status=200
-PASS group detail linked activity 1 :: [1]
-PASS group detail org name :: Campus Tech Club
+PASS group detail linked fixture activity :: [3]
+PASS group detail org name :: M4b E2E Org 1797989930
 PASS leader save manual knowledge :: status=201
 PASS leader lists saved knowledge :: count=1
 PASS non-member knowledge list fails closed :: status=404
@@ -28,7 +29,7 @@ PASS leader settings PATCH auto :: status=200
 PASS leader escalations list :: status=200
 PASS leader create invite :: status=200
 PASS student redeem invite :: status=200
-PASS student group detail after join :: status=200 body={"conversation_id":"2c185b9a-12f9-41d9-8e45-1ed8c666f6a5","name":"M4b Live Group 1797965401","description":"M4b live 4-repo E2E group","created_at":"2026-12-22T
+PASS student group detail after join :: status=200 body={"conversation_id":"3f79f2db-8fd3-4b21-a0fc-50b8188d24dc","name":"M4b Live Group 1797989930","description":"M4b live 4-repo E2E group","created_at":"2026-12-23T
 PASS student cannot see active invite
 PASS member non-leader knowledge list forbidden :: status=403
 PASS student viewer statuses :: status=200
@@ -36,21 +37,21 @@ PASS viewer statuses cache-control no-store :: no-store
 PASS student activity groups includes joined group :: status=200
 PASS student opens DM with leader :: status=200
 PASS student sends DM message :: status=200
-PASS leader draft-reply 200 :: status=200 elapsed=5.35s
+PASS leader draft-reply 200 :: status=200 elapsed=3.54s
 PASS draft-reply cache-control no-store :: no-store
-draft-reply response summary: {"outcome": "answer", "draft_text": "Hi! Yes — for the M4b live test, Java submissions are allowed for your project. Let me know if you have any other questions!", "note": null, "source_label": "M4b Live Leader · 22 Dec · M4b Live Group 1797965401", "source_count": 1, "topic": "submission language for M4b live test project", "activity_id": 1, "can_save_to_knowledge": false, "save_target_ids": ["2c185b9a-12f9-41d9-8e45-1ed8c666f6a5"]}
+draft-reply response summary: {"outcome": "answer", "draft_text": "Hi! Thanks for reaching out. Yes — for the M4b live test, Java submissions are allowed for the project. So you're good to go with Java. If anything else about the submission comes up, just let me know!", "note": null, "source_label": "M4b Live Leader · 23 Dec · M4b Live Group 1797989930 · From M4b E2E Activity 1797989930", "source_count": 2, "topic": "submission language for M4b live test project", "activity_id": 3, "can_save_to_knowledge": false, "save_target_ids": ["3f79f2db-8fd3-4b21-a0fc-50b8188d24dc"]}
 PASS draft-reply grounded answer :: outcome=answer
-PASS draft-reply mentions Java :: Hi! Yes — for the M4b live test, Java submissions are allowed for your project. Let me know if you have any other questions!
+PASS draft-reply mentions Java :: Hi! Thanks for reaching out. Yes — for the M4b live test, Java submissions are allowed for the project. So you're good to go with Java. If anything else about t
 PASS draft-reply source label present
 PASS draft-reply save targets include led group
 PASS draft-reply activity_id omitted in request
 PASS student draft-reply forbidden :: status=403 body={"error":"not_a_group_leader","message":"Only group leaders can draft replies"}
 PASS draft-reply 403 cache-control no-store :: no-store
 PASS student sends @assistant group question :: status=200
-group agent reply summary: {"seq": 2, "text": "For the M4b live test project, Java submissions are allowed. So you can use Java for your project submission.", "metadata_outcome": "answer", "source_count": 1, "topic": "submission language", "activityId": 1, "reply_to_seq": 1}
-PASS group assistant replied via agent principal :: agent:org-1-assistant
+group agent reply summary: {"seq": 2, "text": "For the M4b E2E Activity, Java submissions are allowed for the project. Let me know if you have other questions about it!", "metadata_outcome": "answer", "source_count": 2, "topic": "submission", "activityId": 3, "reply_to_seq": 1}
+PASS group assistant replied via agent principal :: agent:org-4-assistant
 PASS group assistant reply metadata valid :: answer
-PASS group assistant reply grounded in Java knowledge :: For the M4b live test project, Java submissions are allowed. So you can use Java for your project submission.
+PASS group assistant reply grounded in Java knowledge :: For the M4b E2E Activity, Java submissions are allowed for the project. Let me know if you have other questions about it!
 PASS AI Engine prod /readyz :: status=200
 PASS AI Engine prod /metrics :: status=200
 
