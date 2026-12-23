@@ -58,7 +58,19 @@ _MONTHS: dict[str, int] = {
     "december": 12,
 }
 
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_ISO_T_DATETIME_RE = re.compile(
+    r"(?<!\d)(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d{1,6})?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)(?!\d)"
+)
+_ISO_SPACE_DATETIME_RE = re.compile(
+    r"^\s*(\d{4}-\d{2}-\d{2})[ ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)(.*?)\s*$"
+)
+_ISO_SPACE_TZ_DATETIME_RE = re.compile(
+    r"(?<!\d)(\d{4}-\d{2}-\d{2})[ ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)"
+    r"([Zz]|[+-]\d{2}:?\d{2})(?!\d)"
+)
+_ISO_DATETIME_PREFIX_RE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 _DAY_MONTH_RE = re.compile(
     r"\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
     r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
@@ -85,6 +97,62 @@ _SINGLE_TIME_RE = re.compile(
     r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|\b([01]?\d|2[0-3]):([0-5]\d)\b",
     re.IGNORECASE,
 )
+
+
+def _parse_iso_datetime(phrase: str, *, tz_name: str) -> datetime | None:
+    """Parse an ISO-8601 datetime string into an aware UTC datetime.
+
+    Supports both `T`- and space-separated date/time values, optional fractional seconds,
+    and `Z`/numeric timezone offsets. Naive ISO datetimes are interpreted in `tz_name`.
+    Natural-language time ranges such as `2026-03-15 14:00-17:00` are deliberately left
+    for `parse_local_time_range` instead of being mistaken for a negative UTC offset.
+    """
+    text = phrase.strip()
+    if not text:
+        return None
+    tz = ZoneInfo(tz_name)
+    candidates: list[str] = []
+
+    t_match = _ISO_T_DATETIME_RE.search(text)
+    if t_match is not None:
+        candidates.append(t_match.group(1))
+
+    space_match = _ISO_SPACE_DATETIME_RE.fullmatch(text)
+    if space_match is not None:
+        date_part, time_part, raw_suffix = space_match.groups()
+        suffix = raw_suffix.strip()
+        if not suffix:
+            candidates.append(f"{date_part} {time_part}")
+        elif suffix.upper() == "Z":
+            candidates.append(f"{date_part} {time_part}{suffix}")
+        elif re.fullmatch(r"\+\d{2}:?\d{2}", suffix):
+            candidates.append(f"{date_part} {time_part}{suffix}")
+        elif re.fullmatch(r"-\d{2}:?\d{2}", suffix) and time_part.count(":") >= 2:
+            # A negative suffix is only unambiguous as a UTC offset when seconds are
+            # present; otherwise it is treated as a natural-language time range.
+            candidates.append(f"{date_part} {time_part}{suffix}")
+
+    for space_tz_match in _ISO_SPACE_TZ_DATETIME_RE.finditer(text):
+        date_part, time_part, suffix = space_tz_match.groups()
+        if suffix.startswith("-") and time_part.count(":") < 2:
+            continue
+        candidates.append(f"{date_part} {time_part}{suffix}")
+
+    for candidate in candidates:
+        normalized = candidate
+        if normalized.endswith(("Z", "z")):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        offset = parsed.utcoffset()
+        if offset is not None and abs(offset) > timedelta(hours=14):
+            continue
+        return parsed.astimezone(UTC)
+    return None
 
 
 def local_now(now_utc: datetime, tz_name: str) -> datetime:
@@ -153,10 +221,14 @@ def parse_local_date(phrase: str, *, now_utc: datetime, tz_name: str) -> date | 
     today = local_today(now_utc, tz_name)
     lower = text.lower()
 
+    iso_dt = _parse_iso_datetime(text, tz_name=tz_name)
+    if iso_dt is not None:
+        return local_now(iso_dt, tz_name).date()
+
     m_iso = _ISO_DATE_RE.search(text)
     if m_iso:
         try:
-            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            return date.fromisoformat(m_iso.group(0))
         except ValueError:
             return None
 
@@ -228,8 +300,13 @@ def parse_local_time_range(
     default_date: date | None = None,
 ) -> tuple[date, datetime, datetime] | None:
     """Parse a local time range such as `next Friday 2-5pm` or `2:00 to 2:30pm` into UTC."""
+    if _parse_iso_datetime(phrase, tz_name=tz_name) is not None:
+        return None
+
     # Strip ISO dates first so `YYYY-MM-DD` never fools `_TIME_RANGE_RE` into matching `MM-DD`.
-    time_text = _ISO_DATE_RE.sub(" ", phrase)
+    # Also turn the ISO `T` date/time separator into whitespace so `14:00-17:00` still parses.
+    time_text = re.sub(r"(?<=\d{4}-\d{2}-\d{2})[Tt](?=\d)", " ", phrase)
+    time_text = _ISO_DATE_RE.sub(" ", time_text)
     m = _TIME_RANGE_RE.search(time_text)
     if not m:
         return None
@@ -282,6 +359,11 @@ def parse_local_datetime(
     text = phrase.strip()
     if not text:
         return None
+    iso_dt = _parse_iso_datetime(text, tz_name=tz_name)
+    if iso_dt is not None:
+        return iso_dt
+    if _ISO_DATETIME_PREFIX_RE.match(text):
+        return None
     lower = text.lower()
     tz = ZoneInfo(tz_name)
     target_date = (
@@ -315,6 +397,16 @@ def resolve_local_time_phrase(
     tz_name: str,
 ) -> dict[str, object]:
     """Tool helper returning resolved local & UTC timestamps for any natural-language phrase."""
+    iso_dt = _parse_iso_datetime(phrase, tz_name=tz_name)
+    if iso_dt is not None:
+        return {
+            "resolved_kind": "datetime",
+            "timezone": tz_name,
+            "date": local_now(iso_dt, tz_name).date().isoformat(),
+            "datetime_utc": iso_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "local_display": format_local_dt(iso_dt, tz_name),
+        }
+
     tz_range = parse_local_time_range(phrase, now_utc=now_utc, tz_name=tz_name)
     if tz_range is not None:
         sdate, start_utc, end_utc = tz_range
