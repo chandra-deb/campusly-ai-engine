@@ -1,8 +1,8 @@
 # AI Engine HTTP API & Messaging Metadata Contract
 
-**Status:** Frozen for M1–M2 + M4a (`Core -> AI` group lifecycle, Leader Panel knowledge/escalations/conflicts/settings APIs, M4a DM `POST /v1/draft-reply`, M4a `POST /v1/activities/{activity_id}/recheck-conflicts`, `/readyz`, `/metrics`, and `AI -> Messaging` metadata v1).
+**Status:** Frozen for V1 (M1–M4b) and **V2-M0** (`Core -> AI` group lifecycle, Leader Panel APIs, M4a DM `POST /v1/draft-reply` & activity conflict re-checks, **V2 Personal Assistant DM & Proposal APIs**, `/readyz`, `/metrics`, and `AI -> Messaging` metadata `v: 1` & `v: 2`).
 
-Companion contract: [Core AI-Tools HTTP Contract (`AI -> Core`)](core-ai-tools.md).
+Companion contracts: [Core AI-Tools V1 (`AI -> Core`)](core-ai-tools.md) · [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md).
 
 ---
 
@@ -43,6 +43,11 @@ Standard error responses use `{"error": "<code>"}`:
 | `/v1/groups/{group_id}/conflicts/{conflict_id}/resolve` | `POST` | `escalations:write` |
 | `/v1/draft-reply` | `POST` | `drafts:write` (non-empty `actor_id` required) |
 | `/v1/activities/{activity_id}/recheck-conflicts` | `POST` | `activities:recheck` |
+| `/v1/personal-dms/{user_id}` | `PUT` | `personal_dms:write` |
+| `/v1/personal-dms/{user_id}` | `DELETE` | `personal_dms:write` |
+| `/v1/proposals/{proposal_id}` | `GET` | `proposals:read` (non-empty `actor_id` required) |
+| `/v1/proposals/{proposal_id}/begin-decision` | `POST` | `proposals:write` (non-empty `actor_id` required) |
+| `/v1/proposals/{proposal_id}/finalize-decision` | `POST` | `proposals:write` (non-empty `actor_id` required) |
 
 ---
 
@@ -349,3 +354,165 @@ Every non-silent student question reply posted via `POST /v1/conversations/{conv
   "enqueued_group_ids": ["550e8400-e29b-41d4-a716-446655440000"]
 }
 ```
+
+---
+
+## 5. V2 Personal Assistant DM, Proposals & Metadata v2 (Frozen for V2-M0)
+
+All V2 endpoints below live on the AI Engine FastAPI server under `Core -> AI` Ed25519 auth (`aud: campusly-ai-v1`), enforce `extra="forbid"`, and return `Cache-Control: no-store`.
+
+### 5.1 `PUT /v1/personal-dms/{user_id}`
+- **Scope:** `personal_dms:write`.
+- **Body (`RegisterPersonalDmInput`, `extra="forbid"`):**
+```json
+{
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440010",
+  "agent_sub": "pa-u-pres-1",
+  "agent_joined_seq": 0
+}
+```
+  - `agent_sub` MUST equal `f"pa-{user_id}"` and match `^pa-[A-Za-z0-9._-]{1,124}$`.
+  - `conversation_id`: unique UUID across both `groups` and `personal_dms`.
+- **Responses:**
+  - `204 No Content` — registered, or idempotent replay matching existing `(user_id, conversation_id, agent_sub)`.
+  - `409 {"error": "personal_dm_conflict"}` — mismatched `conversation_id` or `agent_sub`, or `conversation_id` already bound to another DM/group.
+
+### 5.2 `DELETE /v1/personal-dms/{user_id}`
+- **Scope:** `personal_dms:write`.
+- **Response:** `204 No Content` (idempotent; removes the DM registration and cancels pending personal-DM runs/open proposals).
+
+### 5.3 `GET /v1/proposals/{proposal_id}`
+- **Scope:** `proposals:read` **and** non-empty JWT `actor_id` (`401 {"error": "unauthorized"}` if omitted).
+- **Behavior:** Loads the proposal and its latest revision (or optional `?revision=<n>` query param to inspect a specific revision). Verifies `proposal.owner_user_id == claims.actor_id` (returns `404 {"error": "proposal_not_found"}` for foreign users to avoid existence leaks). Evaluates TTL expiry lazily (`pending_approval` with `expires_at <= now` transitions to `expired`).
+- **Response `200`:** `ProposalDetailOut` matching Section 6.2 of [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) (with `org_name` omitted or hydrated by Core).
+
+### 5.4 `POST /v1/proposals/{proposal_id}/begin-decision`
+- **Scope:** `proposals:write` **and** non-empty JWT `actor_id`.
+- **Purpose:** Atomically validates and locks `(proposal_id, revision)` before Core executes business mutations (or immediately marks `cancelled` if `decision == "cancel"`).
+- **Body (`BeginDecisionInput`, `extra="forbid"`):**
+```json
+{
+  "revision": 2,
+  "decision": "approve",
+  "variant": "publish"
+}
+```
+- **Behavior (single short DB transaction with `SELECT ... FOR UPDATE` on `proposals`):**
+  - Verifies `owner_user_id == actor_id` (`404` otherwise).
+  - If `revision < current_revision` → `409 {"error": "proposal_superseded"}`.
+  - If `status == "expired"` or `expires_at <= now` → marks `expired`, returns `409 {"error": "proposal_expired"}`.
+  - If `status == "executing"` → `409 {"error": "proposal_executing"}`.
+  - If `status IN ("executed", "cancelled", "failed")` → `409 {"error": "proposal_already_decided"}`.
+  - If `decision == "approve"` and `variant not in allowed_variants` → `409 {"error": "invalid_variant"}`.
+  - If `decision == "cancel"`: transitions status to `"cancelled"`, records `decided_at`, returns `200`.
+  - If `decision == "approve"`: transitions status to `"executing"` (blocking concurrent DM runs from superseding this revision), records `locked_variant = variant`, returns `200` with canonical frozen payload:
+```json
+{
+  "proposal_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "owner_user_id": "u-pres-1",
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440010",
+  "org_id": 12,
+  "revision": 2,
+  "status": "executing",
+  "decision": "approve",
+  "variant": "publish",
+  "content_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "actions": [ ...canonical action objects... ],
+  "expected_versions": {"101": "act-9f1a2b3c4d5e6f70"}
+}
+```
+
+### 5.5 `POST /v1/proposals/{proposal_id}/finalize-decision`
+- **Scope:** `proposals:write` **and** non-empty JWT `actor_id`.
+- **Purpose:** Idempotently commits Core's authoritative receipt & execution outcome to AI Engine, and enqueues a short confirmation follow-up message in the organizer's Personal DM (unless `revert_to_pending` is set on a pre-commit Core transient error).
+- **Body (`FinalizeDecisionInput`, `extra="forbid"`):**
+```json
+{
+  "revision": 2,
+  "decision": "approve",
+  "variant": "publish",
+  "receipt_id": "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+  "content_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "execution_status": "succeeded",
+  "execution_result": {
+    "summary": "Created and published Python Workshop (1 session).",
+    "activity_id": 105,
+    "activity_status": "PUBLISHED",
+    "created_session_ids": [601],
+    "created_window_ids": [],
+    "assigned_volunteer_student_ids": [],
+    "group_conversation_id": "550e8400-e29b-41d4-a716-446655440099"
+  },
+  "error": null,
+  "revert_to_pending": false
+}
+```
+  - `execution_status`: `"succeeded" | "failed" | "cancelled"`.
+  - When `revert_to_pending == true` (only valid if `execution_status == "failed"` and no Core receipt committed, e.g., transient DB lock timeout), transitions `executing` → `pending_approval` without posting a failure message so the organizer can tap Approve again.
+  - Otherwise transitions `executing` (or `pending_approval` during Core crash reconciliation) → `"executed"` / `"failed"` / `"cancelled"` idempotently (replays with matching `receipt_id` return `200`).
+- **Response `200`:** updated `ProposalDetailOut`.
+
+---
+
+### 5.6 Outbound Personal DM Metadata v2 (`AI -> Messaging` & `cams-h5`)
+
+Group assistant messages continue using `v: 1` (Section 3, unchanged). Personal Assistant DM messages use **`v: 2`**, strictly obeying Messaging Schema v6's 4,096-byte / depth-6 / 64-key / 128-node / no-float bounds:
+
+#### A. Proposal Card Pointer (`kind: "proposal"`)
+```json
+{
+  "v": 2,
+  "kind": "proposal",
+  "headline": "Review proposal",
+  "body": "Ready to create Python Workshop (Fri 26 Dec, 14:00–17:00, B201, 60 seats).",
+  "proposalId": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "revision": 2,
+  "proposalKind": "create_activity_bundle",
+  "summary": "1 session · Fri 26 Dec, 14:00–17:00 · B201 · 60 seats + waitlist",
+  "suggestions": [
+    {"label": "Change capacity", "message": "Change max participants to 80"},
+    {"label": "Add a second session", "message": "Add a second session on Saturday 10:00–12:00"}
+  ]
+}
+```
+- `cams-h5` hydrates live action details, diff, and actionable buttons (`Create & Publish` / `Save as Draft` / `Approve` / `Cancel`) via `GET /api/messaging/assistant/proposals/{proposalId}`.
+
+#### B. Read-Only Attendance / Activity Report (`kind: "report"`)
+```json
+{
+  "v": 2,
+  "kind": "report",
+  "headline": "Attendance report",
+  "body": "Python Workshop (Today · Session 1): 44/60 checked in (73%). Window 1 is active until 14:30.",
+  "reportType": "attendance",
+  "metrics": [
+    {"label": "Registered", "value": "60"},
+    {"label": "Checked in", "value": "44 (73%)"},
+    {"label": "Active window", "value": "Window 1 · Volunteer QR"},
+    {"label": "Volunteers on shift", "value": "2 / 3"}
+  ],
+  "activityId": 101,
+  "suggestions": [
+    {"label": "Extend window 15m", "message": "Extend Window 1 for Python Workshop by 15 minutes"},
+    {"label": "Who hasn't checked in?", "message": "Show who hasn't checked in for Window 1 of Python Workshop"}
+  ]
+}
+```
+- Note: `metrics` values are formatted strings (never JSON floats, obeying Messaging Schema v6's strict no-float metadata rule!), capped at `<= 8` items.
+
+#### C. Conversational Reply / Disambiguation / Execution Receipt (`kind: "reply"`)
+```json
+{
+  "v": 2,
+  "kind": "reply",
+  "headline": "Which student?",
+  "body": "I found 2 students named Rahim. Tap one to assign as volunteer:",
+  "activityId": 101,
+  "proposalId": null,
+  "suggestions": [
+    {"label": "Rahim Ahmed · STU-2023-0012 · CST", "message": "Use Rahim Ahmed (STU-2023-0012)"},
+    {"label": "Rahim Khan · STU-2022-0104 · AI", "message": "Use Rahim Khan (STU-2022-0104)"}
+  ]
+}
+```
+- On execution confirmation replies posted after `finalize-decision`, `headline` is `"Done"`, `proposalId` links the completed proposal, and `activityId` enables an **"Open Activity"** deep-link button in `cams-h5`.
