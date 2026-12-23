@@ -1269,3 +1269,222 @@ def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
         )
         is None
     )
+
+
+async def test_personal_dm_prefetches_ongoing_today_activities_for_implicit_context(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Today's live/scheduled sessions are prefetched and tagged [ONGOING NOW] in prompt context."""
+    from campusly_ai.agents.personal_prompts import render_personal_dm_prompt
+    from campusly_ai.core.v2_models import (
+        ActivityAttendanceReport,
+        AttendanceCompletionStats,
+        AttendanceReportSession,
+        AttendanceReportWindow,
+    )
+
+    fake_core = FakeCore(now=T0)
+    _seed_organizer(fake_core)
+    fake_core.attendance_reports[42] = ActivityAttendanceReport(
+        activity_id=42,
+        org_id=12,
+        title="AI & Python Bootcamp",
+        status="ACTIVE",
+        entry_mode="REGISTERED",
+        total_registered=20,
+        sessions=[
+            AttendanceReportSession(
+                session_id=701,
+                session_number=1,
+                session_date=date(2026, 12, 22),
+                location="Room B201",
+                start_time=datetime(2026, 12, 22, 1, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 22, 4, 0, tzinfo=UTC),
+                status="COMPLETED",
+                total_windows=1,
+                completion_stats=AttendanceCompletionStats(
+                    completed_all=16, completed_partial=0, completed_none=4
+                ),
+            ),
+            AttendanceReportSession(
+                session_id=702,
+                session_number=2,
+                session_date=date(2026, 12, 23),
+                location="Room B201",
+                # T0 is 2026-12-23 04:00Z (12:00 Asia/Shanghai) -> ongoing 10:00-17:00 local!
+                start_time=datetime(2026, 12, 23, 2, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 23, 9, 0, tzinfo=UTC),
+                status="SCHEDULED",
+                total_windows=1,
+                completion_stats=AttendanceCompletionStats(
+                    completed_all=0, completed_partial=0, completed_none=20
+                ),
+                windows=[
+                    AttendanceReportWindow(
+                        window_id=901,
+                        window_number=1,
+                        attendance_mode="VOLUNTEER",
+                        opens_at=datetime(2026, 12, 23, 3, 45, tzinfo=UTC),
+                        closes_at=datetime(2026, 12, 23, 4, 30, tzinfo=UTC),
+                        is_active=True,
+                        is_expired=False,
+                        total_scanned=5,
+                        scan_percentage=25.0,
+                    )
+                ],
+            ),
+        ],
+    )
+    fake_core.students.append(
+        StudentSearchItem(
+            student_id=88,
+            university_id="20231012",
+            name="Sara Ahmed",
+            department="IET",
+            year=3,
+        )
+    )
+
+    fake_msg = FakeMessaging(now=T0)
+    captured_contexts: list[PersonalDmContext] = []
+
+    async def _handler(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        captured_contexts.append(ctx)
+        await tools.search_students("Sara")
+        return PersonalAssistantDecision(
+            mode="propose",
+            org_id=12,
+            reply_text="Drafted a 30-min Volunteer QR window for AI & Python Bootcamp (Session 2).",
+            actions=[
+                CreateAttendanceWindowAction(
+                    type="create_attendance_window",
+                    activity_id=42,
+                    session_id=702,
+                    attendance_mode="VOLUNTEER",
+                    is_live=True,
+                    duration_minutes=30,
+                ),
+                AssignSessionVolunteersAction(
+                    type="assign_session_volunteers",
+                    activity_id=42,
+                    session_id=702,
+                    student_ids=[88],
+                ),
+            ],
+        )
+
+    gateway = FakeGateway(personal=[_handler])
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+    fake_msg.post(
+        dm.conversation_id,
+        "human:u-pres-1",
+        "Create a 30-minute attendance window and make Sara volunteer for this session.",
+    )
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    assert len(captured_contexts) == 1
+    ctx = captured_contexts[0]
+    assert len(ctx.today_activities) == 1
+    # Yesterday's session 701 is filtered out; today's ongoing session 702 is retained!
+    assert [s.session_id for s in ctx.today_activities[0].sessions] == [702]
+    prompt = render_personal_dm_prompt(ctx)
+    assert "[ONGOING NOW]" in prompt
+    assert 'activity_id=42 | "AI & Python Bootcamp"' in prompt
+    assert "session_id=702 (Session 2" in prompt
+    assert "window_id=901" in prompt
+
+
+async def test_personal_dm_today_prefetch_handles_two_ongoing_and_graceful_fallback(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Multiple ongoing sessions stay visible for disambiguation, and Core errors stay non-fatal."""
+    from campusly_ai.agents.personal_prompts import render_personal_dm_prompt
+    from campusly_ai.core.v2_models import (
+        ActivityAttendanceReport,
+        AttendanceCompletionStats,
+        AttendanceReportSession,
+    )
+
+    fake_core = FakeCore(now=T0)
+    _seed_organizer(fake_core)
+    for aid, sid, title in [(42, 702, "AI & Python Bootcamp"), (43, 703, "Robotics Lab")]:
+        fake_core.attendance_reports[aid] = ActivityAttendanceReport(
+            activity_id=aid,
+            org_id=12,
+            title=title,
+            status="ACTIVE",
+            entry_mode="REGISTERED",
+            total_registered=15,
+            sessions=[
+                AttendanceReportSession(
+                    session_id=sid,
+                    session_number=1,
+                    session_date=date(2026, 12, 23),
+                    location="Hall A",
+                    start_time=datetime(2026, 12, 23, 2, 0, tzinfo=UTC),
+                    end_time=datetime(2026, 12, 23, 9, 0, tzinfo=UTC),
+                    status="SCHEDULED",
+                    total_windows=0,
+                    completion_stats=AttendanceCompletionStats(
+                        completed_all=0, completed_partial=0, completed_none=15
+                    ),
+                )
+            ],
+        )
+
+    fake_msg = FakeMessaging(now=T0)
+    captured: list[PersonalDmContext] = []
+
+    async def _handler(
+        ctx: PersonalDmContext, _tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        captured.append(ctx)
+        return PersonalAssistantDecision(
+            mode="reply",
+            headline="Which session?",
+            reply_text="Both AI & Python Bootcamp and Robotics Lab are ongoing right now.",
+            suggestions=[
+                PersonalSuggestion(label="AI & Python Bootcamp", message="AI & Python Bootcamp"),
+                PersonalSuggestion(label="Robotics Lab", message="Robotics Lab"),
+            ],
+        )
+
+    gateway = FakeGateway(personal=[_handler, _handler])
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Open a window for this session")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    assert len(captured) == 1
+    assert [a.activity_id for a in captured[0].today_activities] == [42, 43]
+    rendered = render_personal_dm_prompt(captured[0])
+    assert rendered.count("[ONGOING NOW] org_id=12") == 2
+
+    # Simulate Core 500 on attendance report prefetch -> turn still completes cleanly!
+    orig_handle = fake_core._handle  # noqa: SLF001
+
+    def _failing_report(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/attendance-report"):
+            return httpx.Response(500, json={"error": "boom"})
+        return orig_handle(request)
+
+    flaky_core = CoreClient(
+        httpx.AsyncClient(transport=httpx.MockTransport(_failing_report)),
+        "http://core.test",
+        lambda scopes: " ".join(scopes),
+    )
+    flaky_deps = Deps(
+        settings=deps.settings,
+        session_factory=deps.session_factory,
+        core=flaky_core,
+        tokens=AgentTokenCache(flaky_core.agent_credential),
+        http=deps.http,
+        gateway=gateway,
+        clock=deps.clock,
+    )
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Hello there")
+    assert await tick(flaky_deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    assert len(captured) == 2
+    assert captured[1].today_activities == []
+    assert "none scheduled for today" in render_personal_dm_prompt(captured[1])

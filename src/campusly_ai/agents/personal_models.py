@@ -132,6 +132,7 @@ class PersonalDmContext:
     messages: list[ChatMessage]
     recent: list[ChatMessage]
     active_proposal: ActiveProposalView | None = None
+    today_activities: list[ActivityAttendanceReport] = field(default_factory=list)
 
 
 class PersonalAssistantTools(Protocol):
