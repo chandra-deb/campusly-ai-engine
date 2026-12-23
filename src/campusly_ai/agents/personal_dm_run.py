@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -17,18 +18,21 @@ from campusly_ai.agents.personal_models import (
     PersonalDmContext,
     PersonalSuggestion,
 )
+from campusly_ai.agents.personal_prompts import classify_session_window
 from campusly_ai.agents.personal_validation import (
     build_v2_proposal_metadata,
     build_v2_reply_metadata,
     build_v2_report_metadata,
     check_ambiguous_volunteer_selection,
 )
-from campusly_ai.core.client import CorePermissionDenied
+from campusly_ai.core.client import CoreContractError, CorePermissionDenied, CoreUnavailable
 from campusly_ai.core.v2_models import (
     ActivityAttendanceReport,
+    AttendanceReportSession,
     CreateActivityBundleAction,
     OrgActivitiesList,
     OrganizerActivityDetail,
+    OrganizerOrgContext,
     OrgAttendanceReport,
     ProposalStatus,
     ProposalVariant,
@@ -243,6 +247,104 @@ def _extract_existing_volunteer_ids(active: ActiveProposalView | None) -> frozen
     return frozenset(ids)
 
 
+_MAX_PREFETCH_ORGS = 5
+
+
+async def _prefetch_today_activities(
+    deps: Deps,
+    *,
+    actor_id: str,
+    organizations: Sequence[OrganizerOrgContext],
+    now_utc: datetime,
+    tz_name: str,
+) -> list[ActivityAttendanceReport]:
+    """Best-effort prefetch of today's live/scheduled activities for implicit session context."""
+    eligible_orgs = [o for o in organizations if "attendance.read_stats" in o.powers][
+        :_MAX_PREFETCH_ORGS
+    ]
+    if not eligible_orgs:
+        return []
+
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("UTC")
+
+    aware_now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    local_today = aware_now.astimezone(tz).date()
+    utc_today = aware_now.date()
+    dates_to_query = [local_today]
+    if utc_today != local_today:
+        dates_to_query.append(utc_today)
+    date_set = set(dates_to_query)
+
+    merged_reports: dict[int, ActivityAttendanceReport] = {}
+    merged_sessions: dict[int, dict[int, AttendanceReportSession]] = {}
+
+    for org in eligible_orgs:
+        for target_date in dates_to_query:
+            try:
+                org_report = await deps.core.org_attendance_report(
+                    org.org_id,
+                    actor_id=actor_id,
+                    session_date=target_date,
+                )
+            except (CoreUnavailable, CoreContractError, CorePermissionDenied) as exc:
+                logger.warning(
+                    "personal_dm_today_prefetch_failed org_id=%s date=%s error=%s",
+                    org.org_id,
+                    target_date.isoformat(),
+                    exc,
+                )
+                continue
+
+            for rep in org_report.reports:
+                if rep.status in {"CANCELLED", "ARCHIVED"}:
+                    continue
+                relevant = [
+                    s
+                    for s in rep.sessions
+                    if s.status != "CANCELLED"
+                    and (
+                        s.session_date in date_set
+                        or (
+                            s.start_time - timedelta(minutes=30)
+                            <= aware_now
+                            <= s.end_time + timedelta(hours=1)
+                        )
+                    )
+                ]
+                if not relevant:
+                    continue
+                if rep.activity_id not in merged_reports:
+                    merged_reports[rep.activity_id] = rep
+                    merged_sessions[rep.activity_id] = {}
+                sess_bucket = merged_sessions[rep.activity_id]
+                for s in relevant:
+                    sess_bucket[s.session_id] = s
+
+    results: list[ActivityAttendanceReport] = []
+    for aid, rep in merged_reports.items():
+        ordered_sessions = sorted(
+            merged_sessions[aid].values(),
+            key=lambda s: (s.start_time, s.session_number, s.session_id),
+        )
+        results.append(rep.model_copy(update={"sessions": ordered_sessions}))
+
+    def _sort_key(rep: ActivityAttendanceReport) -> tuple[int, int]:
+        tags = [classify_session_window(s.start_time, s.end_time, aware_now) for s in rep.sessions]
+        if "ONGOING NOW" in tags:
+            prio = 0
+        elif "UPCOMING TODAY" in tags:
+            prio = 1
+        else:
+            prio = 2
+        return (prio, rep.activity_id)
+
+    results.sort(key=_sort_key)
+    return results
+
+
 async def _send_revoked_reply(
     deps: Deps,
     dm: PersonalDm,
@@ -380,6 +482,15 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
                     expected_versions=dict(rev.expected_versions),
                 )
 
+    # 3b. Best-effort prefetch of today's live/scheduled activities (ZERO DB TX open!)
+    today_activities = await _prefetch_today_activities(
+        deps,
+        actor_id=dm.user_id,
+        organizations=org_ctx.organizations,
+        now_utc=now,
+        tz_name=tz_name,
+    )
+
     # 4. Run Personal Assistant agent with strictly read-only / dry-run tools (ZERO DB TX open!)
     dm_ctx = PersonalDmContext(
         owner_user_id=dm.user_id,
@@ -391,6 +502,7 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
         messages=list(lease.messages),
         recent=recent,
         active_proposal=active_view,
+        today_activities=today_activities,
     )
     tools = _ScopedPersonalTools(
         deps=deps,

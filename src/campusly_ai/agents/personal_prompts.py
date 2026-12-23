@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from campusly_ai.agents.personal_models import PersonalDmContext
 from campusly_ai.proposals.time_parse import format_local_time_context
@@ -81,6 +83,27 @@ DOMAIN CAPABILITIES & ACTION RULES:
     same turn, volunteers are already assigned for the session, or `entry_mode == "WALK_IN"`.
   - Bundle dependent event-day ops into ONE proposal (e.g., `[create_attendance_window,
     assign_session_volunteers]`).
+  - **Implicit Ongoing-Activity & Live-Session Context (CRITICAL):**
+    - Check the trusted `Today's live & scheduled activities` snapshot below BEFORE asking the
+      organizer which activity or session they mean!
+    - When the organizer makes an implicit event-day request without naming an activity (e.g.,
+      "create a 30-minute attendance window and make Rahim and Sara volunteers for this session",
+      "open a live window now", "extend the current window by 15 minutes", "who hasn't checked
+      in yet?"):
+      1. If **exactly 1 session** is tagged `[ONGOING NOW]`, automatically target its
+         `activity_id` and `session_id` (and active `window_id` when extending/closing) without
+         asking the organizer to repeat the activity name.
+      2. If 0 sessions are `[ONGOING NOW]`, infer from the sole `[UPCOMING TODAY]` session or the
+         single activity clearly discussed in `Recent DM history`.
+      3. If **2+ sessions** are tagged `[ONGOING NOW]` (genuine ambiguity), DO NOT guess — return
+         `mode="reply"` (`headline="Which session?"`) with clickable `suggestions` chips naming
+         each ongoing activity and session.
+    - Always state the inferred activity title and session number explicitly in `reply_text` and
+      the proposal `summary` (keep `summary` concise, under 140 characters, so it never truncates
+      mid-sentence on the Proposal Card) so the organizer can verify it before tapping Approve.
+    - When the inferred `activity_id` and `session_id` are already in `Today's live & scheduled
+      activities`, use them directly without redundant lookup calls (still call `search_students`
+      for volunteer names and `validate_proposal_draft` before proposing).
   - **Student Disambiguation (CRITICAL):** ALWAYS call `search_students(name)` before assigning
     volunteers. If multiple students match a name and the organizer has NOT unambiguously identified
     the student by full name or university ID, DO NOT guess! Return `mode="reply"` (`headline="Which
@@ -95,6 +118,74 @@ DOMAIN CAPABILITIES & ACTION RULES:
 
 def _sanitize_untrusted(text: str) -> str:
     return text.replace("</untrusted>", "< /untrusted>")
+
+
+def _resolve_tz(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("UTC")
+
+
+def classify_session_window(start_utc: datetime, end_utc: datetime, now_utc: datetime) -> str:
+    """Classify a session relative to `now_utc` aligned with Core's 30-min early-open rule."""
+    start = start_utc if start_utc.tzinfo is not None else start_utc.replace(tzinfo=UTC)
+    end = end_utc if end_utc.tzinfo is not None else end_utc.replace(tzinfo=UTC)
+    now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    if start - timedelta(minutes=30) <= now <= end:
+        return "ONGOING NOW"
+    if now < start - timedelta(minutes=30):
+        return "UPCOMING TODAY"
+    return "ENDED TODAY"
+
+
+def _render_today_activities(ctx: PersonalDmContext) -> str:
+    if not ctx.today_activities:
+        return "Today's live & scheduled activities: none scheduled for today."
+
+    tz = _resolve_tz(ctx.default_timezone)
+    lines: list[str] = [
+        "Today's live & scheduled activities (trusted Core snapshot — use for implicit "
+        '"this session" / "current activity" requests):'
+    ]
+    for report in ctx.today_activities:
+        sess_tags = [
+            classify_session_window(s.start_time, s.end_time, ctx.now_utc) for s in report.sessions
+        ]
+        if "ONGOING NOW" in sess_tags:
+            act_tag = "ONGOING NOW"
+        elif "UPCOMING TODAY" in sess_tags:
+            act_tag = "UPCOMING TODAY"
+        else:
+            act_tag = "ENDED TODAY"
+        lines.append(
+            f"  - [{act_tag}] org_id={report.org_id} | activity_id={report.activity_id} | "
+            f'"{report.title}" ({report.status}, {report.entry_mode}, '
+            f"{report.total_registered} registered)"
+        )
+        for sess in report.sessions:
+            tag = classify_session_window(sess.start_time, sess.end_time, ctx.now_utc)
+            s_local = sess.start_time.astimezone(tz)
+            e_local = sess.end_time.astimezone(tz)
+            time_span = f"{s_local.strftime('%H:%M')}-{e_local.strftime('%H:%M')}"
+            loc = sess.location or "TBA"
+            active_wins = [w for w in sess.windows if w.is_active and not w.is_expired]
+            if active_wins:
+                win_desc = ", ".join(
+                    f"window_id={w.window_id} ({w.attendance_mode}, closes "
+                    f"{w.closes_at.astimezone(tz).strftime('%H:%M')})"
+                    for w in active_wins
+                )
+                win_text = f"active_windows=[{win_desc}]"
+            else:
+                win_text = f"active_windows=none (total_windows={sess.total_windows})"
+            vol_count = sum(1 for v in sess.volunteers if v.is_active)
+            lines.append(
+                f"      * [{tag}] session_id={sess.session_id} "
+                f"(Session {sess.session_number}, {sess.session_date.isoformat()} {time_span}, "
+                f"{loc}) | {win_text} | active_volunteers={vol_count}"
+            )
+    return "\n".join(lines)
 
 
 def render_personal_dm_prompt(ctx: PersonalDmContext) -> str:
@@ -113,6 +204,7 @@ def render_personal_dm_prompt(ctx: PersonalDmContext) -> str:
         for o in ctx.organizations
     ]
     sections.append("Authorized organizations:\n" + "\n".join(org_lines))
+    sections.append(_render_today_activities(ctx))
 
     if ctx.active_proposal is not None:
         ap = ctx.active_proposal
