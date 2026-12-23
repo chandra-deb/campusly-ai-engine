@@ -61,7 +61,7 @@ services:
       CAMPUSLY_AI_LLM_MODEL: ${CAMPUSLY_AI_LLM_MODEL:-deepseek-v4.1-flash}
       CAMPUSLY_AI_PORT: "8095"
     ports:
-      - "127.0.0.1:8095:8095"
+      - "127.0.0.1:${CAMPUSLY_AI_HOST_PORT:-8095}:8095"
     volumes:
       - ${CAMPUSLY_AI_CORE_PUB_DIR:?required}:/run/secrets/core-pub:ro
       - ${CAMPUSLY_AI_PRIVATE_KEY_FILE:?required}:/run/secrets/ai-private.pem:ro
