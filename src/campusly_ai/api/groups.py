@@ -10,13 +10,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.auth.core_tokens import CoreClaims, InvalidCoreToken, verify_core_token
-from campusly_ai.db.models import Group
+from campusly_ai.db.models import Group, PersonalDm
 
 router = APIRouter(prefix="/v1/groups", tags=["Groups"])
 
@@ -128,6 +128,23 @@ async def register_group(
         for _ in range(2):
             async with session_factory() as session:
                 async with session.begin():
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:cid))"),
+                        {"cid": str(body.conversation_id)},
+                    )
+                    conflict_dm = (
+                        await session.execute(
+                            select(PersonalDm.user_id).where(
+                                PersonalDm.conversation_id == body.conversation_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if conflict_dm is not None:
+                        return JSONResponse(
+                            status_code=status.HTTP_409_CONFLICT,
+                            content={"error": "group_conflict"},
+                        )
+
                     insert_stmt = (
                         pg_insert(Group)
                         .values(

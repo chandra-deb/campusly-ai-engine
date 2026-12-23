@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -23,6 +23,8 @@ from campusly_ai.api.escalations import router as escalations_router
 from campusly_ai.api.groups import AuthError
 from campusly_ai.api.groups import router as groups_router
 from campusly_ai.api.knowledge import router as knowledge_router
+from campusly_ai.api.personal_dms import router as personal_dms_router
+from campusly_ai.api.proposals import router as proposals_router
 from campusly_ai.auth.ai_tokens import load_ed25519_private_key, sign_ai_token
 from campusly_ai.auth.core_tokens import load_core_keys
 from campusly_ai.core.client import CoreClient
@@ -115,9 +117,36 @@ def create_app(
     app.state.draft_rate_limiter = ActorRateLimiter(window_seconds=60)
     app.state.draft_in_flight = 0
 
+    @app.middleware("http")
+    async def _v2_no_store_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        resp = await call_next(request)
+        path = request.url.path
+        if (
+            path.startswith("/v1/personal-dms")
+            or path.startswith("/v1/proposals")
+            or path.startswith("/v1/draft-reply")
+        ):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.exception_handler(AuthError)
-    async def _handle_auth_error(_request: Request, exc: AuthError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status_code, content={"error": exc.code})
+    async def _handle_auth_error(request: Request, exc: AuthError) -> JSONResponse:
+        path = request.url.path
+        headers: dict[str, str] | None = None
+        if (
+            path.startswith("/v1/personal-dms")
+            or path.startswith("/v1/proposals")
+            or path.startswith("/v1/draft-reply")
+        ):
+            headers = {"Cache-Control": "no-store"}
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.code},
+            headers=headers,
+        )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -147,4 +176,6 @@ def create_app(
     app.include_router(escalations_router)
     app.include_router(draft_reply_router)
     app.include_router(activities_router)
+    app.include_router(personal_dms_router)
+    app.include_router(proposals_router)
     return app
