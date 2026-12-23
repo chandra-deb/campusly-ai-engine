@@ -213,6 +213,71 @@ def test_asia_shanghai_timezone_nlp_parsing_to_utc() -> None:
     assert nw["date"] == "2027-01-01"
 
 
+def test_iso_datetime_and_t_time_range_parsing() -> None:
+    # Full ISO datetime strings must use datetime.fromisoformat, never fall back to today's date.
+    utc_dt = resolve_local_time_phrase("2026-12-26T14:00:00Z", now_utc=T0, tz_name="Asia/Shanghai")
+    assert utc_dt["resolved_kind"] == "datetime"
+    assert utc_dt["datetime_utc"] == "2026-12-26T14:00:00Z"
+    assert utc_dt["date"] == "2026-12-26"
+    assert utc_dt["local_display"] == "Sat 26 Dec, 22:00"
+
+    naive_dt = parse_local_datetime("2026-12-26T14:00:00", now_utc=T0, tz_name="Asia/Shanghai")
+    assert naive_dt == datetime(2026, 12, 26, 6, 0, 0, tzinfo=UTC)
+
+    offset_dt = resolve_local_time_phrase(
+        "2026-12-26T14:00:00+08:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert offset_dt["resolved_kind"] == "datetime"
+    assert offset_dt["datetime_utc"] == "2026-12-26T06:00:00Z"
+
+    space_naive_dt = resolve_local_time_phrase(
+        "2026-12-26 14:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert space_naive_dt["resolved_kind"] == "datetime"
+    assert space_naive_dt["datetime_utc"] == "2026-12-26T06:00:00Z"
+
+    space_utc_dt = resolve_local_time_phrase(
+        "2026-12-26 14:00:00Z", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert space_utc_dt["resolved_kind"] == "datetime"
+    assert space_utc_dt["datetime_utc"] == "2026-12-26T14:00:00Z"
+
+    space_offset_dt = resolve_local_time_phrase(
+        "2026-12-26 14:00:00-05:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert space_offset_dt["resolved_kind"] == "datetime"
+    assert space_offset_dt["datetime_utc"] == "2026-12-26T19:00:00Z"
+
+    negative_offset_dt = resolve_local_time_phrase(
+        "2026-12-26T14:00:00-05:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert negative_offset_dt["resolved_kind"] == "datetime"
+    assert negative_offset_dt["datetime_utc"] == "2026-12-26T19:00:00Z"
+    assert negative_offset_dt["date"] == "2026-12-27"  # local date in Asia/Shanghai
+
+    # ISO date with `T` separator and a time range still parses as a range.
+    t_range = resolve_local_time_phrase(
+        "2026-12-26T14:00-17:00", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert t_range["resolved_kind"] == "time_range"
+    assert t_range["session_date"] == "2026-12-26"
+    assert t_range["start_time_utc"] == "2026-12-26T06:00:00Z"
+    assert t_range["end_time_utc"] == "2026-12-26T09:00:00Z"
+
+    # Prefix words around an ISO datetime are still recognized.
+    prefixed = resolve_local_time_phrase(
+        "on 2026-12-26T14:00:00Z", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert prefixed["resolved_kind"] == "datetime"
+    assert prefixed["datetime_utc"] == "2026-12-26T14:00:00Z"
+
+    prefixed_space = resolve_local_time_phrase(
+        "on 2026-12-26 14:00Z", now_utc=T0, tz_name="Asia/Shanghai"
+    )
+    assert prefixed_space["resolved_kind"] == "datetime"
+    assert prefixed_space["datetime_utc"] == "2026-12-26T14:00:00Z"
+
+
 async def test_multi_turn_create_side_question_refine_text_approval_and_topic_switch(
     settings: Settings,
     session_factory: async_sessionmaker[AsyncSession],
