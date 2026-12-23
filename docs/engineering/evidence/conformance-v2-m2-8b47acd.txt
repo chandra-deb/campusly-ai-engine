@@ -1,0 +1,18 @@
+=== V2-M2 Cross-Repo Conformance at Campusly-Core af42de0 + campusly-ai-engine 8b47acd ===
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial, Initial schema for Campusly AI Engine (groups, processed_events, runs, knowledge, escalations).
+INFO  [alembic.runtime.migration] Running upgrade 0001_initial -> 0002_leader_panel, Support manual knowledge items, audit fields, and removal/retraction conflict close reasons.
+INFO  [alembic.runtime.migration] Running upgrade 0002_leader_panel -> 0003_m4_recheck_retention, Support M4 activity conflict recheck runs/escalations, resync flag, and retention index.
+INFO  [alembic.runtime.migration] Running upgrade 0003_m4_recheck_retention -> 0004_v2_personal_assistant, Add V2 Personal Assistant DM, proposals, revisions, and Personal DM run execution support.
+PASS [1/10] Core POST /personal-dm -> live PUT /v1/personal-dms/{user_id} (204) + student ineligible
+PASS [2/10] CoreClient.agent_credential('pa-<user_id>') -> verified Ed25519 agent messaging+jwt
+PASS [3/10] CoreClient all 6 /ai-tools/v2/* read endpoints passed strict extra='forbid'
+PASS [4/10] CoreClient.validate_proposal(create_activity_bundle) -> valid=True ['publish','draft']
+PASS [5/10] Core GET /proposals/{id} -> live AI Engine GET /v1/proposals/{id} + foreign denied
+PASS [6/10] Live 3-step create_activity_bundle (publish) + C7 SHA-256 hash parity + C10 replay + confirmation queued
+PASS [7/10] Live 3-step bundled [VOLUNTEER window + assign_session_volunteers] committed atomically
+PASS [8/10] Live optimistic staleness conflict (409 stale_activity) synced failed status to AI Engine
+PASS [9/10] Revoked organizer fails closed (403 permission_denied on pa-cred & /ai-tools/v2/*; eligible=False)
+PASS [10/10] Live /readyz (200) & /metrics (proposals_executed=2, proposals_failed=1, zero PII)
+V2_M2_CROSS_REPO_CONTRACT_CONFORMANCE=PASS (10/10 checks over live loopback TCP)
