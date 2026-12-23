@@ -15,6 +15,7 @@ COPY migrations ./migrations
 COPY src ./src
 
 RUN uv sync --frozen --no-dev && \
+    rm -rf /tmp/uv-cache && \
     useradd --system --uid 10001 --no-create-home campusly
 
 USER campusly

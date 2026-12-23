@@ -1,0 +1,211 @@
+=== H5 live DM room render + Draft reply (cams-h5 7e08fc4, API mode, real Core/AI/LLM) ===
+click draft: clicked
+ready after 5 s
+TEXT: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+✎
+Draft from M4b Live Leader · 22 Dec · M4b Live Group 1797964582 · From Campus Tech Meetup 2026 · edit before sending
+Discard
+
+Replying to M4b Live Student
+Hi! Is Java allowed for our project in the M4b live test?
+
+
+
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+TEXTAREA: ["Hi! Yes — Java submissions are allowed for the project in the M4b live test. So feel free to go ahead with Java for your submission. If you have any other questions about the test or Campus Tech Meetup 2026, just let me know!"]
+
+=== H5 live unanswered outcome note + manual send + save prompt ===
+room text: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+ML
+Will lunch be provided at the M4b live test?
+2:40 AM
+✦
+Draft reply
+Message this person…
+
+
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+click draft: clicked 1
+note ready after 7 s
+after draft TEXT: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+ML
+Will lunch be provided at the M4b live test?
+2:40 AM
+✦
+Draft reply
+✦
+No lunch/catering info exists for the M4b live test: Activity #1's description (demos, lightning talks, networking) and the knowledge items only cover Java submissions. A lookup for "M4b live test" returned nothing. Leader should confirm details directly before replying.
+
+Replying to M4b Live Student
+Will lunch be provided at the M4b live test?
+
+Message this person…
+
+
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+textarea: [""]
+after typing textarea: ["We are still confirming lunch; we will post the details in the group when confirmed."]
+send: clicked send
+save prompt visible after 1 s
+after send TEXT: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+ML
+Will lunch be provided at the M4b live test?
+2:40 AM
+M4b Live Student
+Will lunch be provided at the M4b live test?
+We are still confirming lunch; we will post the details in the group when confirmed.
+2:40 AM
+✦
+Save this answer to a group’s knowledge?
+
+Message this person…
+
+
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+
+=== H5 live Save to knowledge sheet + saved knowledge verification ===
+click prompt: clicked
+sheet text: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+ML
+Will lunch be provided at the M4b live test?
+2:40 AM
+M4b Live Student
+Will lunch be provided at the M4b live test?
+We are still confirming lunch; we will post the details in the group when confirmed.
+2:40 AM
+✦
+Save this answer to a group’s knowledge?
+
+Message this person…
+
+
+Save to a group’s knowledge
+The assistant will reuse this answer when students ask.
+
+ML
+M4b Live Group 1797964582
+Campus Tech Club
+Topic
+Linked activity (optional)
+General
+Activity #1
+Answer
+We are still confirming lunch; we will post the details in the group when confirmed.
+Save to knowledge
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+inputs: [{"ph":"","val":"M4b live test logistics (lunch)","cls":"uni-input-input"}]
+inputs after fill: [{"ph":"","val":"M4b live test logistics (lunch)"}]
+click save: clicked
+after save text: 
+ML
+M4b Live Student
+Direct message · Leader tools
+Today
+ML
+Hi! Is Java allowed for our project in the M4b live test?
+2:36 AM
+ML
+Will lunch be provided at the M4b live test?
+2:40 AM
+✦
+Draft reply
+M4b Live Student
+Will lunch be provided at the M4b live test?
+We are still confirming lunch; we will post the details in the group when confirmed.
+2:40 AM
+Message this person…
+
+
+✕
+Subscribe to receive push notifications on latest updates
+SUBSCRIBE
+⚡ by
+ Webpushr
+Stay in the loop on Campusly
+Get alerts when: an activity is published, you move off the waitlist to registered, an activity is about to start, attendance opens, and for other important updates.
+Turn on notifications
+Not now
+Cookie & Data Storage Detail
+
+=== Headless Chrome initial load (login screen) ===
+GET http://127.0.0.1:5173/ -> 200; document.title=Login; body contains Student Login / Sign in (see /tmp/opencode/m4b-h5-dom.html)

@@ -1,0 +1,14 @@
+=== CAMS docker-compose.messaging.yml worker config (commit 528bbca1) ===
+$ docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.messaging.yml config
+OK: worker has MESSAGING_SIGNING_KEY_FILE=/run/secrets/messaging-signing.pem and signing key volume mount (matches backend)
+59:      MESSAGING_SIGNING_KEY_FILE: /run/secrets/messaging-signing.pem
+60:      MESSAGING_SIGNING_KEY_HOST_PATH: /home/chandra/.config/cams-secrets/messaging-signing.pem
+145:        source: /home/chandra/.config/cams-secrets/messaging-signing.pem
+146:        target: /run/secrets/messaging-signing.pem
+246:      MESSAGING_SIGNING_KEY_FILE: /run/secrets/messaging-signing.pem
+247:      MESSAGING_SIGNING_KEY_HOST_PATH: /home/chandra/.config/cams-secrets/messaging-signing.pem
+328:        source: /home/chandra/.config/cams-secrets/messaging-signing.pem
+329:        target: /run/secrets/messaging-signing.pem
+
+$ docker compose ... run --rm --no-deps worker python -c "from app.core.config import settings; print(\"worker_config_ok\", settings.MESSAGING_ENABLED, bool(settings.MESSAGING_SIGNING_KEY_FILE))"
+worker_config_ok True True
