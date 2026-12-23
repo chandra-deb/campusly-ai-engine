@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 from campusly_ai.agents.context import (
     ActivityLookupResult,
@@ -18,6 +18,16 @@ from campusly_ai.agents.decisions import (
     KnowledgeDecision,
 )
 from campusly_ai.agents.gateway import ActivityLookupFn, ModelError
+from campusly_ai.agents.personal_models import (
+    PersonalAssistantDecision,
+    PersonalAssistantTools,
+    PersonalDmContext,
+)
+
+PersonalHandlerFn = Callable[
+    [PersonalDmContext, PersonalAssistantTools],
+    Awaitable[PersonalAssistantDecision],
+]
 
 
 class FakeGateway:
@@ -31,6 +41,7 @@ class FakeGateway:
         detect: Sequence[bool | Exception] = (),
         drafts: Sequence[DraftReplyDecision | Exception] = (),
         rechecks: Sequence[ActivityRecheckDecision | Exception] = (),
+        personal: Sequence[PersonalAssistantDecision | PersonalHandlerFn | Exception] = (),
         lookup_queries: Sequence[str | None] = (),
     ) -> None:
         self._answers: list[AnswerDecision | Exception] = list(answers)
@@ -38,12 +49,16 @@ class FakeGateway:
         self._detect: list[bool | Exception] = list(detect)
         self._drafts: list[DraftReplyDecision | Exception] = list(drafts)
         self._rechecks: list[ActivityRecheckDecision | Exception] = list(rechecks)
+        self._personal: list[PersonalAssistantDecision | PersonalHandlerFn | Exception] = list(
+            personal
+        )
         self._lookup_queries: list[str | None] = list(lookup_queries)
         self.received_detects: list[tuple[str, list[str], list[str]]] = []
         self.received_questions: list[QuestionContext] = []
         self.received_leader_statements: list[LeaderStatementContext] = []
         self.received_drafts: list[DraftReplyContext] = []
         self.received_rechecks: list[ActivityRecheckContext] = []
+        self.received_personal: list[PersonalDmContext] = []
         self.lookup_results: list[tuple[str, list[ActivityLookupResult]]] = []
 
     async def is_activity_question(
@@ -121,4 +136,20 @@ class FakeGateway:
         item = self._rechecks.pop(0)
         if isinstance(item, Exception):
             raise item
+        return item
+
+    async def personal_assistant(
+        self,
+        ctx: PersonalDmContext,
+        *,
+        tools: PersonalAssistantTools,
+    ) -> PersonalAssistantDecision:
+        self.received_personal.append(ctx)
+        if not self._personal:
+            raise ModelError("no scripted personal assistant decision left")
+        item = self._personal.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if callable(item):
+            return await item(ctx, tools)
         return item

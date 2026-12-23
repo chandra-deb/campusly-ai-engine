@@ -18,6 +18,11 @@ from campusly_ai.agents.decisions import (
     DraftReplyDecision,
     KnowledgeDecision,
 )
+from campusly_ai.agents.personal_models import (
+    PersonalAssistantDecision,
+    PersonalAssistantTools,
+    PersonalDmContext,
+)
 
 ActivityLookupFn = Callable[[str], Awaitable[list[ActivityLookupResult]]]
 
@@ -69,4 +74,13 @@ class ModelGateway(Protocol):
         ctx: ActivityRecheckContext,
     ) -> ActivityRecheckDecision:
         """Compare updated live Core activity details against local knowledge & Core conflicts."""
+        ...
+
+    async def personal_assistant(
+        self,
+        ctx: PersonalDmContext,
+        *,
+        tools: PersonalAssistantTools,
+    ) -> PersonalAssistantDecision:
+        """Handle one Personal Assistant DM turn using strictly read-only/validate Core tools."""
         ...

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -29,6 +31,15 @@ from campusly_ai.agents.decisions import (
     KnowledgeDecision,
 )
 from campusly_ai.agents.gateway import ActivityLookupFn, ModelError
+from campusly_ai.agents.personal_models import (
+    PersonalAssistantDecision,
+    PersonalAssistantTools,
+    PersonalDmContext,
+)
+from campusly_ai.agents.personal_prompts import (
+    PERSONAL_ASSISTANT_SYSTEM_PROMPT,
+    render_personal_dm_prompt,
+)
 from campusly_ai.agents.prompts import (
     ACTIVITY_RECHECK_SYSTEM_PROMPT,
     ANSWER_SYSTEM_PROMPT,
@@ -41,6 +52,7 @@ from campusly_ai.agents.prompts import (
     render_leader_prompt,
     render_question_prompt,
 )
+from campusly_ai.core.client import CorePermissionDenied, CoreUnavailable
 from campusly_ai.settings import Settings
 
 
@@ -51,6 +63,11 @@ class _DetectDecision(BaseModel):
 @dataclass
 class _AnswerDeps:
     lookup: ActivityLookupFn
+
+
+@dataclass
+class _PersonalDeps:
+    tools: PersonalAssistantTools
 
 
 class PydanticAIGateway:
@@ -201,6 +218,108 @@ class PydanticAIGateway:
             retries=2,
         )
 
+        self._personal_agent: Agent[_PersonalDeps, PersonalAssistantDecision] = Agent(
+            model=main_model,
+            deps_type=_PersonalDeps,
+            output_type=PersonalAssistantDecision,
+            instructions=PERSONAL_ASSISTANT_SYSTEM_PROMPT,
+            retries=2,
+        )
+
+        @self._personal_agent.tool
+        async def list_org_activities(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            q: str | None = None,
+            statuses: list[str] | None = None,
+            session_date: str | None = None,
+            from_date: str | None = None,
+            to_date: str | None = None,
+            upcoming_only: bool = False,
+            limit: int = 20,
+        ) -> dict[str, Any]:
+            """Search/list the organization's activities across all statuses (incl. DRAFT)."""
+            res = await ctx.deps.tools.list_org_activities(
+                org_id,
+                q=q,
+                statuses=statuses,
+                session_date=date.fromisoformat(session_date) if session_date else None,
+                from_date=date.fromisoformat(from_date) if from_date else None,
+                to_date=date.fromisoformat(to_date) if to_date else None,
+                upcoming_only=upcoming_only,
+                limit=limit,
+            )
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def get_activity_detail(
+            ctx: RunContext[_PersonalDeps],
+            activity_id: int,
+        ) -> dict[str, Any] | None:
+            """Inspect full organizer detail (incl. DRAFT, sessions, and optimistic version)."""
+            res = await ctx.deps.tools.get_activity_detail(activity_id)
+            return res.model_dump(mode="json") if res is not None else None
+
+        @self._personal_agent.tool
+        async def get_activity_attendance_report(
+            ctx: RunContext[_PersonalDeps],
+            activity_id: int,
+            session_id: int | None = None,
+            session_date: str | None = None,
+            include_unscanned_window_id: int | None = None,
+        ) -> dict[str, Any] | None:
+            """Fetch read-only attendance stats, windows, volunteers, and optional unscanned."""
+            res = await ctx.deps.tools.get_activity_attendance_report(
+                activity_id,
+                session_id=session_id,
+                session_date=date.fromisoformat(session_date) if session_date else None,
+                include_unscanned_window_id=include_unscanned_window_id,
+            )
+            return res.model_dump(mode="json") if res is not None else None
+
+        @self._personal_agent.tool
+        async def get_org_attendance_report(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            session_date: str | None = None,
+            activity_ids: list[int] | None = None,
+        ) -> dict[str, Any]:
+            """Fetch read-only org attendance reports for a date (e.g. today) or activity IDs."""
+            res = await ctx.deps.tools.get_org_attendance_report(
+                org_id,
+                session_date=date.fromisoformat(session_date) if session_date else None,
+                activity_ids=activity_ids,
+            )
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def search_students(
+            ctx: RunContext[_PersonalDeps],
+            query: str,
+            limit: int = 10,
+        ) -> dict[str, Any]:
+            """Search all university students by name or university ID for volunteer assignment."""
+            res = await ctx.deps.tools.search_students(query, limit=limit)
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def validate_proposal_draft(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            actions: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            """Run strictly read-only Core dry-run validation on a candidate action bundle."""
+            res = await ctx.deps.tools.validate_proposal(org_id, actions)
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        def resolve_local_time(
+            ctx: RunContext[_PersonalDeps],
+            phrase: str,
+        ) -> dict[str, object]:
+            """Parse natural-language campus-timezone date/time phrases into UTC ISO-8601."""
+            return ctx.deps.tools.resolve_local_time(phrase)
+
     def _model_settings(self, session_key: str) -> ModelSettings:
         headers: dict[str, str] = {"User-Agent": f"campusly-ai-engine/{__version__}"}
         if self._use_opencode_session:
@@ -296,3 +415,24 @@ class PydanticAIGateway:
             return result.output
         except Exception as exc:
             raise ModelError(f"activity_recheck model failure: {type(exc).__name__}") from exc
+
+    async def personal_assistant(
+        self,
+        ctx: PersonalDmContext,
+        *,
+        tools: PersonalAssistantTools,
+    ) -> PersonalAssistantDecision:
+        prompt = render_personal_dm_prompt(ctx)
+        try:
+            async with asyncio.timeout(self._settings.run_wall_clock_seconds):
+                result = await self._personal_agent.run(
+                    prompt,
+                    deps=_PersonalDeps(tools=tools),
+                    model_settings=self._model_settings(f"campusly-pa-{ctx.owner_user_id}"),
+                    usage_limits=UsageLimits(request_limit=8),
+                )
+            return result.output
+        except (CorePermissionDenied, CoreUnavailable):
+            raise
+        except Exception as exc:
+            raise ModelError(f"personal_assistant model failure: {type(exc).__name__}") from exc
