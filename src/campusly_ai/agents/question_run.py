@@ -84,7 +84,7 @@ async def _load_active_group(deps: Deps, group_id: str, *, now: datetime) -> Gro
 
 async def run_question(lease: Lease, deps: Deps, *, now: datetime) -> None:
     """Execute one claimed student question run without holding DB transactions across I/O."""
-    if not lease.messages:
+    if not lease.messages or lease.group_id is None:
         return
 
     group = await _load_active_group(deps, lease.group_id, now=now)

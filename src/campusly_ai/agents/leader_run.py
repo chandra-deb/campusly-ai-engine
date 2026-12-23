@@ -123,7 +123,7 @@ def validate_knowledge(
 
 async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> None:
     """Process one verified leader message; never posts closed-loop bot replies."""
-    if not lease.messages:
+    if not lease.messages or lease.group_id is None:
         return
     msg = lease.messages[0]
     if msg.is_redacted or msg.text is None:
