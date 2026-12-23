@@ -85,7 +85,7 @@ def validate_activity_recheck(
 async def run_activity_recheck(lease: Lease, deps: Deps, *, now: datetime) -> None:
     """Re-check one group's local knowledge & open Core conflicts against an updated activity."""
     activity_id = lease.activity_id
-    if activity_id is None:
+    if activity_id is None or lease.group_id is None:
         return
 
     reason = str(lease.payload.get("reason") or "activity_updated")
