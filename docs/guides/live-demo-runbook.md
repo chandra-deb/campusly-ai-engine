@@ -23,7 +23,6 @@ git clone -b grp-core-assistant https://github.com/chandra-deb/Campusly-Core.git
 git clone -b grp-ai-engine https://github.com/chandra-deb/campusly-ai-engine.git
 git clone -b grp-h5-assistant https://github.com/chandra-deb/Campusly-Frontend.git
 ```
-*(If testing before `feat/v2-ongoing-activity-context` merges into `grp-ai-engine`, check out `feat/v2-ongoing-activity-context` in `campusly-ai-engine`.)*
 
 ### Step 2 — Bootstrap Keys, Random `.env`s & Deploy Bundle
 
@@ -47,6 +46,7 @@ CAMPUSLY_AI_LLM_API_KEY="sk-your-key" uv run python scripts/bootstrap_demo.py \
 What `bootstrap_demo.py` creates automatically (all gitignored):
 - Fresh Ed25519 keypairs for **Messaging**, **Core → AI**, and **AI → Core**
 - Random `.env` files for Core, AI Engine, and Frontend (only `CAMPUSLY_AI_LLM_API_KEY` is real; unused email/SMS/push services are safely disabled)
+- Default loopback ports chosen to avoid a standard local dev stack: Core API `8001`, Core DB `55433`, Core Redis `56379`, AI API `8095`, AI DB `55432` (Messaging uses `28094–28097`). Override with `--core-port`, `--core-db-port`, `--core-redis-port`, `--ai-port`, `--ai-db-port`.
 - `.local/demo-deploy/up.sh`, `reset-demo.sh`, `down.sh`, Docker Compose overrides, and (in server mode) a single-origin `Caddyfile` routing:
   - `/` → static built `Campusly-Frontend/dist/build/h5`
   - `/api/*` → `Campusly-Core` (`127.0.0.1:8001`)
@@ -54,9 +54,15 @@ What `bootstrap_demo.py` creates automatically (all gitignored):
   - `/messaging-ws/*` → Messaging Edge WebSocket (`127.0.0.1:28096`)
   - `campusly-ai-engine` stays **100% private** on the internal Docker network (`http://ai-api:8095`)
 
+> **Existing local dev stacks:** `up.sh` runs preflight via `scripts/verify_demo_stack.py` before touching anything. It refuses occupied ports and refuses to reuse an existing `campusly-messaging-cams-local` stack whose `/public.json` keyring differs from this bootstrap's key. Pass alternate port flags for conflicts, or stop your existing messaging stack with `scripts/local_cams_down.sh` first. `down.sh` only stops Messaging if bootstrap started it.
+
 ### Step 3 — Boot the Entire 4-Repo Stack
 ```bash
 bash .local/demo-deploy/up.sh
+```
+`up.sh` preflights ports, starts messaging → Core → AI Engine, waits for readiness, then runs `scripts/verify_demo_stack.py` automatically (Core `/docs`, AI `/readyz` + `/metrics`, messaging/vendor endpoints, AI DB migration head `0004_v2_personal_assistant`, non-root AI container uid, F8 `join_floor` worker settings, and CAMS → `http://ai-api:8095/readyz` Docker DNS reachability). You can rerun the checks manually:
+```bash
+uv run python scripts/verify_demo_stack.py --core-port 8001 --ai-port 8095
 ```
 - **Server mode:** Builds the H5 bundle and brings Caddy live at your `--public-url` automatically.
 - **Local mode:** Start the Frontend dev server in a second terminal:
@@ -75,6 +81,23 @@ bash .local/demo-deploy/reset-demo.sh --mode now
 ```
 
 > **Tip before your defense:** Run `reset-demo.sh --mode daytime` 10 minutes before presenting to wipe all test messages/proposals across Core, AI Engine, Messaging, and Redis and restore the exact clean starting state in ~5 seconds.
+
+### Step 5 — Optional Live V2 Agent Smoke
+After seeding, verify the deterministic seeded accounts, RBAC, Personal Assistant provisioning, and AI DB persistence:
+```bash
+uv run python scripts/smoke_demo_agent.py
+# Add --live to exercise live LLM paths (DM Draft reply + @assistant F8 reply):
+uv run python scripts/smoke_demo_agent.py --live
+# Expected final line: DEMO_AGENT_SMOKE=PASS
+```
+If you used non-default bootstrap ports, pass `--cams-api-url http://127.0.0.1:<core-port>/api` and `--ai-db-container <ai-project>-db-1`.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `up.sh` preflight fails with `port ... in use` | Another stack publishes that port (e.g. local dev `cams` or `v2-e2e-ai`) | Stop it or rerun `bootstrap_demo.py` with alternate `--core-port` / `--core-db-port` / `--core-redis-port` / `--ai-port` / `--ai-db-port`; Messaging ports `28094–28097` require stopping `campusly-messaging/scripts/local_cams_down.sh` first |
+| Preflight reports existing messaging stack key mismatch | A running `campusly-messaging-cams-local` stack mounts a different `/public.json` | Stop it with `scripts/local_cams_down.sh` before `up.sh`, or reuse the same bootstrap keyring |
+| `down.sh` prints `Skipping messaging stack teardown` | Bootstrap did not start the existing Messaging stack (no `messaging.started` marker) | Expected non-destructive behavior; stop that stack separately if desired |
+| `verify_demo_stack.py` reports migration mismatch | AI Engine DB is not at `0004_v2_personal_assistant` | Wait for the `migrate` service or run `docker compose -p campusly-demo-ai ... up -d migrate`; update `--expected-ai-migration` only when a new migration is added |
 
 ### Manual `seed_demo.py` Invocation (Custom External DB URLs)
 If you manage databases outside the generated Docker Compose stack:

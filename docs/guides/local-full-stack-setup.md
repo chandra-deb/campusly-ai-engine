@@ -290,7 +290,7 @@ curl -fsS http://127.0.0.1:8095/readyz && echo ""
 curl -fsS http://127.0.0.1:8095/metrics | head
 docker exec m4b-e2e-ai-api-1 id                       # uid=10001(campusly)
 docker exec m4b-e2e-ai-db-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT version_num FROM alembic_version;"'
-# -> 0003_m4_recheck_retention
+# -> 0004_v2_personal_assistant
 docker exec cams-backend-1 python -c "import urllib.request; print(urllib.request.urlopen('http://ai-api:8095/readyz', timeout=3).read())"
 ```
 
