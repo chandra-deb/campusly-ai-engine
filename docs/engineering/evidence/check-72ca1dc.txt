@@ -1,0 +1,11 @@
+uv run ruff check .
+Using CPython 3.13.17
+Creating virtual environment at: .venv
+   Building campusly-ai @ file:///home/chandra/Projects/.worktrees/campusly-ai-engine-v2-checkpoint
+      Built campusly-ai @ file:///home/chandra/Projects/.worktrees/campusly-ai-engine-v2-checkpoint
+Installed 55 packages in 312ms
+All checks passed!
+uv run ruff format --check .
+148 files already formatted
+uv run pyright
+0 errors, 0 warnings, 0 informations

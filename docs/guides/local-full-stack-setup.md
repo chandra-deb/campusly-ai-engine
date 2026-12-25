@@ -391,6 +391,24 @@ cd "$WORKSPACE/campusly-ai-engine"
 If your CAMS Postgres container has a different name, set
 `CAMS_DB_CONTAINER=<name>` (and optionally `CAMS_API_BASE_URL=http://127.0.0.1:8000/api`).
 
+**9.4 Run the automated V2-M3 live 4-repository Personal Assistant E2E smoke**
+(creates its own synthetic org, active ongoing bootcamp session, completed clone
+source sprint, President/revoked-President/volunteer accounts; covers Personal DM
+provisioning, multi-turn create → revise → publish, clone → draft → publish, live
+edit, attendance report, implicit ongoing-session bundled VOLUNTEER window +
+volunteer, role revocation, staleness conflict, and metrics):
+
+```bash
+cd "$WORKSPACE/campusly-ai-engine"
+.venv/bin/python scripts/v2_live_e2e.py
+# Expected final line: V2_M3_LIVE_4REPO_E2E=PASS
+```
+
+For the bootstrap demo stack on port `8001`, pass
+`CAMS_API_BASE_URL=http://127.0.0.1:8001/api CAMS_DB_CONTAINER=campusly-demo-core-db-1`.
+Release `cams-h5` builds now default to live API chat mode via
+`.env.production` (`VITE_CHAT_DATA_SOURCE=api`).
+
 ---
 
 ## 10. Manual Test Scenarios in `cams-h5`

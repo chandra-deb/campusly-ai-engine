@@ -1,0 +1,27 @@
+PASS president inbox shows pinned Personal Assistant
+PASS production build polls live Core/Messaging API (not mock) :: POST /api/messaging/token 200 | POST /api/messaging/assistant/personal-dm 200 | OPTIONS /api/messaging/groups/resolve 200 | OPTIONS /api/messaging/principals/resolve 200 | POST /api/messaging/principals/resolve 200 | POST /api/messaging/groups/resolve 200
+SHOT /tmp/opencode/v2-browser-shots/01-inbox-president.png
+PASS opening Personal Assistant calls live personal-dm API :: POST /api/messaging/principals/resolve 200 | POST /api/messaging/groups/resolve 200 | OPTIONS /api/messaging/assistant/led-groups 200 | POST /api/messaging/principals/resolve 200 | GET /api/messaging/assistant/led-groups 200
+SENT Create a workshop called Cloud & Docker Workshop next Friday 2-5pm at Engineering Hall B201, max 60 seats, waitlist 20, registration closes Thursday midnight.
+PASS V2 create proposal card rendered live
+SHOT /tmp/opencode/v2-browser-shots/02-pa-proposal-r1.png
+SENT Actually move the start time to 2:30pm and increase max seats to 80.
+PASS V2 revision card shows diff and supersedes r1
+SHOT /tmp/opencode/v2-browser-shots/03-pa-proposal-r2.png
+PASS V2 publish executed in live UI
+PASS live decisions API returned 200 in browser :: OPTIONS /api/messaging/assistant/proposals/09cd93ec-b660-4826-b0b9-ff2785ac6541/decisions 200 | POST /api/messaging/assistant/proposals/09cd93ec-b660-4826-b0b9-ff2785ac6541/decisions 200 | GET /api/messaging/assistant/proposals/09cd93ec-b660-4826-b0b9-ff2785ac6541 200 | POST /api/messaging/groups/resolve 200
+SHOT /tmp/opencode/v2-browser-shots/04-pa-published.png
+SENT Show me today's attendance report.
+PASS attendance report card rendered live
+SHOT /tmp/opencode/v2-browser-shots/05-pa-attendance-report.png
+SENT Create a 30-minute attendance window right now and make Rahim and Sara volunteers for this session.
+SHOT /tmp/opencode/v2-browser-shots/06-pa-volunteer-disambiguation.png
+PASS bundled VOLUNTEER window card shows hydrated volunteer names
+SHOT /tmp/opencode/v2-browser-shots/07-pa-bundle-proposal.png
+PASS bundled window + volunteer approved live
+SHOT /tmp/opencode/v2-browser-shots/08-pa-bundle-executed.png
+PASS student inbox hides Personal Assistant in live UI (RBAC)
+SHOT /tmp/opencode/v2-browser-shots/09-inbox-student.png
+
+SUMMARY: 11 passed, 0 failed
+V2_M3_H5_BROWSER_SMOKE=PASS
