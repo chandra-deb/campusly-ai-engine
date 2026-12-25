@@ -609,8 +609,9 @@ class OrganizerOrgContext(BaseModel):
 
     org_id: int
     name: str
-    role: Literal["PRESIDENT", "ADMIN"]
+    role: Literal["PRESIDENT", "MEMBER", "ADMIN"]
     is_acting: bool
+    display_title: str | None = None
     powers: list[str]
 
 
