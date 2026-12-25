@@ -1,8 +1,8 @@
 # AI Engine HTTP API & Messaging Metadata Contract
 
-**Status:** Frozen for V1 (M1–M4b) and **V2-M0** (`Core -> AI` group lifecycle, Leader Panel APIs, M4a DM `POST /v1/draft-reply` & activity conflict re-checks, **V2 Personal Assistant DM & Proposal APIs**, `/readyz`, `/metrics`, and `AI -> Messaging` metadata `v: 1` & `v: 2`).
+**Status:** Frozen for V1 (M1–M4b), **V2-M0** (`Core -> AI` group lifecycle, Leader Panel APIs, M4a DM `POST /v1/draft-reply` & activity conflict re-checks, **V2 Personal Assistant DM & Proposal APIs**, `/readyz`, `/metrics`, and `AI -> Messaging` metadata `v: 1` & `v: 2`), and **V3-M0** (§5.7 Scoped Personal Assistant & Role Widening).
 
-Companion contracts: [Core AI-Tools V1 (`AI -> Core`)](core-ai-tools.md) · [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md).
+Companion contracts: [Core AI-Tools V1 (`AI -> Core`)](core-ai-tools.md) · [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) · [Core Org Members & Dynamic Powers V3](core-org-powers-v3.md).
 
 ---
 
@@ -516,3 +516,25 @@ Group assistant messages continue using `v: 1` (Section 3, unchanged). Personal 
 }
 ```
 - On execution confirmation replies posted after `finalize-decision`, `headline` is `"Done"`, `proposalId` links the completed proposal, and `activityId` enables an **"Open Activity"** deep-link button in `cams-h5`.
+
+---
+
+### 5.7 V3-M0 Additive Updates: Scoped Personal Assistant & Role Widening
+
+V3 Phase 1 (`V3-M1a` + `V3-M1b`) introduces delegated Org `MEMBER`s with dynamic capability grants (see [Core Org Members & Dynamic Powers Contract](core-org-powers-v3.md)). **Zero breaking changes** are made to Core→AI `/v1/personal-dms/*`, `/v1/proposals/*`, outbound `metadata` v2, or `campusly-ai-engine`'s PostgreSQL schema (`0004_v2_personal_assistant` remains head; `personal_dms` and `proposals` already scope by `user_id` and `org_id`).
+
+Additive/behavioral updates on the engine boundary:
+1. **`OrganizerOrgContext` (`AI -> Core` response from `GET /ai-tools/v2/users/{user_id}/context`):**
+   - `role` widens from `Literal["PRESIDENT", "ADMIN"]` → `Literal["PRESIDENT", "MEMBER", "ADMIN"]`.
+   - Optional `display_title: str | None = None` added (strict `extra="forbid"` updated on both Core and AI Engine — **rollout rule:** deploy AI Engine's `v2_models.py` widening before Core emits `display_title` or `role="MEMBER"` on `/ai-tools/v2/users/{user_id}/context`).
+   - `X-Campusly-Actor-Id` is now **mandatory** on `GET /ai-tools/v2/users/{user_id}/context` and must equal `user_id` (AI Engine already sends `actor_id=dm.user_id`).
+2. **Deterministic per-power scoping in `campusly-ai-engine` (`V3-M1b`):**
+   - `_ScopedPersonalTools` enforces each org's effective `powers[]` deterministically before issuing Core calls:
+     - `list_org_activities` / `get_activity_detail` → require `"activity.read_internal"` on target `org_id`.
+     - `get_activity_attendance_report` / `get_org_attendance_report` → require `"attendance.read_stats"` on target `org_id`.
+     - `search_students` → require at least one of `"volunteer.manage"` or `"registration.review"` across authorized orgs.
+     - `validate_proposal` → pre-checks `required_power_for_action(a)` against `org_powers[org_id]` before calling Core, returning a concise refusal naming the missing power while Core remains authoritative on dry-run and execution.
+   - `PERSONAL_ASSISTANT_SYSTEM_PROMPT` frames the user as an authorized organizer (`President`, `Acting President`, `Delegated Member`, or `Admin`) and enforces draft-only proposals when `activity.create` is held without `activity.publish`.
+3. **Mid-flight revocation (`missing_powers` & `revert_to_pending`):**
+   - AI Engine's `GET /v1/proposals/{proposal_id}` response stays unchanged. Core's user-facing `GET /api/messaging/assistant/proposals/{proposal_id}` proxy overlays `missing_powers: list[str]` (and strips `"publish"` + updates `preferred_variant="draft"` on `create_activity_bundle` when `activity.create` remains held) by re-evaluating `PermissionService` against parsed `V2Action` objects. On pre-TX `403 permission_denied` during `decide_proposal`, Core calls `finalize-decision` with `revert_to_pending=True` so the card remains inspectable/cancellable instead of turning terminal `failed`.
+   - When a member loses their last operational power (or membership), `personal_assistant.use` becomes `False`; Core returns `403 permission_denied` on `pa-<user_id>` credential minting and `/ai-tools/v2/*` calls, and AI Engine invalidates the cached agent token and stops cleanly (posting an `"Access inactive"` notice only if a previously cached token is still briefly valid).

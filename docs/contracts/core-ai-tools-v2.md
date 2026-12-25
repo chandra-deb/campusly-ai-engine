@@ -1,6 +1,6 @@
 # Core AI-Tools & Personal Assistant V2 HTTP Contract
 
-**Status:** Frozen for V2-M0 (unlocks parallel **V2-M1** `Campusly-Core`, **V2-M2** `campusly-ai-engine`, and **V2-UI** `cams-h5`).
+**Status:** Frozen for V2-M0 (implemented in V2-M1/V2-M2/V2-UI, verified at `v2-verified`). **V3-M0 extension note:** Section 2 (`C6` `PermissionService` catalog & `PRESIDENT`-only rules), Section 4.1 (`GET /users/{id}/context` mandatory `X-Campusly-Actor-Id`, `MEMBER` role, `display_title`), Section 4.6 (`GET /students/search` power scope), and Section 6 (`PersonalDmOrgOut`, `ProposalDetailOut.missing_powers`) are superseded/extended by [Core Org Members, Dynamic Power Grants & V3 Auth Contract](core-org-powers-v3.md).
 **Companion contracts:**
 - [Core AI-Tools V1 Contract (`AI -> Core`)](core-ai-tools.md) (unchanged; V2 is strictly additive)
 - [AI Engine HTTP API & Messaging Metadata Contract](engine-api.md) (Section 5 — V2 `Core -> AI` & `metadata` v2)
