@@ -17,3 +17,4 @@ Local instructions in this file take precedence over the global `AGENTS.md` wher
 ## Commit & tag style
 
 - Follow the global commit and tag style rules. Repo-specific override: fold review fixes into the corresponding logical commit (or squash/reword feature and worktree branches) before merging into `grp-ai-engine` (not `main`), so the commit history reflects coherent software changes rather than iterative review/fix chatter.
+- **Contextual commits, file by file:** review each changed file and group related code, tests, docs, and config that belong to the same logical change into one coherent commit; keep unrelated changes in separate commits. Do not blanket-stage with `git add .` or `git add -A`; inspect `git status` and `git diff --cached --stat` before committing.
