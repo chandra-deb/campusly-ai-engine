@@ -1,6 +1,6 @@
 # Frontend Implementation Guide: V2 Personal Assistant DM & Proposal Cards (`cams-h5`)
 
-**Target repository:** `cams-h5` (branch from `grp-h5-assistant` after M4b merges)
+**Target repository:** `cams-h5` (branch from `development` after M4b merges)
 **Parallel development:** Designed to be built **completely in parallel** with backend V2-M1 (`Campusly-Core`) and V2-M2 (`campusly-ai-engine`) using `cams-h5`'s existing `CHAT_DATA_SOURCE = 'mock'` repository seam (`src/modules/chat/data/chat.repository.ts`), then flipped to live API for V2-M3 with zero component rewrites.
 **Frozen contracts:**
 - [Personal Assistant V2 Design](../specs/2026-12-23-personal-assistant-v2-design.md)
