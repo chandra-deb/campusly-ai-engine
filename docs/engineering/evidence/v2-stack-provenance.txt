@@ -1,0 +1,42 @@
+=== Repositories (verified SHAs) ===
+CAMS: 39c708d8c60a87f4af367b2925fb3bc5ae623a33 [development]
+cams-h5: 0a83331f27cdfa64ebc5c6ab41ca2a406617d2fb [fix/prod-chat-data-source]
+campusly-ai-engine: 72ca1dcd6827e7d207ff6a538d24cd306722c1be [v2/m3-verified-checkpoint]
+campusly-messaging: c84d7e9ca9f6bfd94cac533cf479b83343b29143 [development] (f8-verified code f8afdf5 + docs-only commits)
+
+=== Live containers / images ===
+campusly-demo-ai-api-1 | campusly-demo-ai-api | Up 8 minutes (healthy)
+campusly-demo-ai-db-1 | postgres:15-alpine | Up 8 hours (healthy)
+campusly-demo-ai-worker-1 | campusly-demo-ai-worker | Up 8 minutes
+campusly-demo-core-backend-1 | cams-demo-backend:local | Up 7 minutes
+campusly-demo-core-db-1 | docker.1ms.run/postgres:15-alpine | Up 8 hours (healthy)
+campusly-demo-core-redis-1 | docker.1ms.run/redis:alpine | Up 8 hours
+campusly-messaging-cams-local-api-1 | campusly-messaging-cams-local-api | Up 31 minutes
+campusly-messaging-cams-local-db-1 | postgres:15-alpine | Up 8 hours (healthy)
+campusly-messaging-cams-local-edge-1 | campusly-messaging-cams-local-edge | Up 31 minutes
+campusly-messaging-cams-local-redis-1 | redis:alpine | Up 8 hours (healthy)
+campusly-messaging-cams-local-worker-1 | campusly-messaging-cams-local-worker | Up 31 minutes
+campusly-demo-core-backend-1 image_id=sha256:4fc4290ee7260f4bc800fae660751d740881666a1ee55c04f8a200004fc84096
+campusly-demo-core-db-1 image_id=sha256:2bf082886c059b4cf5af3f9e8d3a8916c35699062899061c13bc32d5921c631a
+campusly-demo-ai-api-1 image_id=sha256:4c1c083d7ddb2956a44833409c9f536f9242ab937b9557b4c190d429f1baa861
+campusly-demo-ai-worker-1 image_id=sha256:c9f0aec63d43a063650a9961e14b70de9b256c2a7a6aea42813abe2974f99725
+campusly-demo-ai-db-1 image_id=sha256:5fe8ca7fc662071188c30271cb870d1ce9a6ec4578c934b064697ae77a9241e1
+campusly-messaging-cams-local-api-1 image_id=sha256:e60d891689134a54757ccdbd5e7ddb0e33ba741e4c39159c4ef71f9bf51446fa
+campusly-messaging-cams-local-edge-1 image_id=sha256:e021c059d7e2b1f9077425aa532f2875829fa12a372e658aae88e401bd0bd6af
+
+=== Readiness ===
+AI /readyz: {"status":"ready"}
+Core /docs HTTP: 200
+Messaging /v1/health: 401
+
+=== Database migration/schema heads ===
+Core alembic_version: f3a9c2e4b718
+AI alembic_version: 0004_v2_personal_assistant
+Messaging schema_versions max: 6
+
+=== Toolchain ===
+Python (AI worktree): Python 3.13.17
+Python (CAMS): Python 3.14.3
+Node: v24.14.1
+Chrome: Google Chrome 159.0.8154.112 
+Go: unavailable

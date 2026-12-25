@@ -1,0 +1,77 @@
+PASS AI Engine /readyz :: status=200
+PASS register organizer :: status=201
+PASS login organizer :: status=200
+PASS register revoke :: status=201
+PASS login revoke :: status=200
+PASS register alpha :: status=201
+PASS login alpha :: status=200
+PASS register beta :: status=201
+PASS login beta :: status=200
+PASS volunteer login tokens returned
+PASS provision org/activities/session/volunteer fixture :: org=2 bootcamp=3 session=4 sprint=4
+PASS organizer personal-dm eligible :: status=200
+PASS personal-dm cache-control no-store :: no-store
+PASS personal-dm provisioned canonical conversation + agent_sub :: agent_sub=pa-8c520878-4fe1-4828-a224-e8a4cf102e59
+PASS personal-dm organizations include fixture org
+PASS organizer messaging token :: status=200
+PASS send DM v2-create-1798205919 :: status=200
+PASS create workshop proposal card posted
+PASS create card metadata v2/r1/create_activity_bundle :: kind=create_activity_bundle rev=1
+PASS GET create proposal 200 :: status=200
+PASS r1 pending create_activity_bundle with publish+draft variants :: allowed=['publish', 'draft'] max=60
+PASS send DM v2-revise-1798205919 :: status=200
+PASS revise proposal keeps same id and posts r2
+PASS r2 card metadata revision=2 :: 2
+PASS r2 pending with next-Friday 2:30pm start and 80 seats + diff :: start=2027-01-01 14:30:00+08:00 expected_date=2027-01-01 changes=['Max participants: 60 → 80', 'Session 1 start time: 14:00 → 14:30']
+PASS r1 superseded and locked :: status=superseded
+PASS approve publish returns 200 :: status=200
+PASS decisions cache-control no-store :: no-store
+PASS create publish executed with PUBLISHED activity + group :: activity_id=5 status=PUBLISHED
+PASS published hydrated_entities contract present
+PASS idempotent replay same decision returns executed receipt :: status=200 activity_id=5
+PASS Core activity published with revised 80 seats and 14:30 local start :: status=PUBLISHED max=80 start=2027-01-01 14:30:00+08:00
+PASS publish confirmation DM posted
+PASS send DM v2-clone-1798205919 :: status=200
+PASS clone proposal card posted
+PASS clone proposal attributes source activity + supports draft :: cloned_from={'activity_id': 4, 'title': 'V2 E2E Code Sprint 1798205919'} allowed=['publish', 'draft']
+PASS clone saved as DRAFT :: status=executed activity_status=DRAFT
+PASS Core clone activity status DRAFT :: status=DRAFT
+PASS send DM v2-publish-clone-1798205919 :: status=200
+PASS publish clone proposal card posted
+PASS publish proposal targets cloned DRAFT with expected_version :: kind=publish_activity activity_id=6
+PASS clone published via publish_activity proposal :: activity_status=PUBLISHED
+PASS send DM v2-edit-1798205919 :: status=200
+PASS live update proposal card posted
+PASS update_activity proposal carries patch + expected_version :: patch={'max_participants': 90}
+PASS live update executed :: status=200
+PASS Core workshop max_participants updated to 90 :: max=90
+PASS send DM v2-report-1798205919 :: status=200
+PASS attendance report card posted
+PASS attendance report metadata + activity link + string metrics :: activityId=3 metrics=7
+PASS send DM v2-bundle-1798205919 :: status=200
+PASS bundled window+volunteer proposal card posted
+PASS implicit ongoing session resolved to fixture bootcamp session :: window=3/4 boot=3/4
+PASS bundle has live 30m VOLUNTEER window + alpha student_ids :: mode=VOLUNTEER student_ids=[132]
+PASS bundle hydrated_entities exposes volunteer name/ID/department :: [{'student_id': 132, 'university_id': '9820591903', 'name': 'V2 Volunteer Alpha 1798205919', 'department': 'CST', 'year': 3}]
+PASS bundle executed atomically with created window + assigned volunteer :: windows=[2] volunteers=[132]
+PASS Core DB contains active VOLUNTEER window + volunteer assignment :: windows=1 volunteers=1
+PASS revocation-test organizer personal-dm eligible :: status=200
+PASS send DM v2-revoke-create-1798205919 :: status=200
+PASS revocation pending proposal card posted
+PASS PRESIDENT role revoked in Core DB :: before=1 after=0
+PASS revoked organizer decision rejected 403 permission_denied :: status=403 body={"error":"permission_denied","message":"Organizer access is no longer active"}
+PASS revoked decision error cache-control no-store :: no-store
+PASS revoked organizer proposal GET fails closed 403 :: status=403
+PASS revoked organizer personal-dm now ineligible :: status=200 eligible=False
+PASS send DM v2-revoked-msg-1798205919 :: status=200
+PASS revoked organizer DM reply reports access inactive
+PASS send DM v2-stale-1798205919 :: status=200
+PASS stale update proposal card posted
+PASS stale proposal pending with expected_version :: status=pending_approval
+PASS external Core PATCH changes activity version :: status=200
+PASS stale proposal approval returns 409 stale_activity :: status=409 body={"error":"stale_activity","message":"Activity 'V2 E2E Workshop 1798205919' was modified after this proposal was drafted.","current_proposal":{"proposal_id":"2462a01e-7cea-49cb-aba3-b8a2160d06a9","conv
+PASS stale proposal synced to failed status with error code :: status=failed error={'code': 'stale_activity', 'message': "Activity 'V2 E2E Workshop 1798205919' was modified after this proposal was drafted."}
+PASS AI Engine /metrics exposes V2 proposal counters without PII :: status=200
+
+SUMMARY: 74 passed, 0 failed
+V2_M3_LIVE_4REPO_E2E=PASS

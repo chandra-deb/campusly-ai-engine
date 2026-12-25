@@ -1,0 +1,19 @@
+uv run ruff check .
+All checks passed!
+uv run ruff format --check .
+148 files already formatted
+uv run pyright
+0 errors, 0 warnings, 0 informations
+CAMPUSLY_AI_LIVE_LLM=1 uv run pytest tests/agents/test_gateway.py -m live -v
+============================= test session starts ==============================
+platform linux -- Python 3.13.17, pytest-9.2.0, pluggy-1.7.0 -- /home/chandra/Projects/.worktrees/campusly-ai-engine-v2-checkpoint/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/chandra/Projects/.worktrees/campusly-ai-engine-v2-checkpoint
+configfile: pyproject.toml
+plugins: asyncio-1.5.0, anyio-4.16.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=session
+collecting ... collected 8 items / 7 deselected / 1 selected
+
+tests/agents/test_gateway.py::test_live_smoke_deepseek PASSED            [100%]
+
+======================= 1 passed, 7 deselected in 4.13s ========================
