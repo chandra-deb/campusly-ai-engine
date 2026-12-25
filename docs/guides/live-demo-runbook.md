@@ -18,12 +18,12 @@ This guide lets **any teammate or fresh cloud server** reproduce the entire 4-re
 ### Step 1 — Clone All 4 Repositories Side-by-Side
 ```bash
 mkdir -p ~/campusly-demo && cd ~/campusly-demo
-git clone -b main https://github.com/chandra-deb/campusly-messaging-engine.git
-git clone -b grp-core-assistant https://github.com/chandra-deb/Campusly-Core.git
-git clone -b grp-ai-engine https://github.com/chandra-deb/campusly-ai-engine.git
-git clone -b grp-h5-assistant https://github.com/chandra-deb/Campusly-Frontend.git
+git clone -b development https://github.com/chandra-deb/campusly-messaging-engine.git
+git clone -b development https://github.com/chandra-deb/Campusly-Core.git
+git clone -b development https://github.com/chandra-deb/campusly-ai-engine.git
+git clone -b development https://github.com/chandra-deb/Campusly-Frontend.git
 ```
-*(If testing before `feat/v2-ongoing-activity-context` merges into `grp-ai-engine`, check out `feat/v2-ongoing-activity-context` in `campusly-ai-engine`.)*
+*(If testing an unmerged feature, check out its task branch in `campusly-ai-engine`.)*
 
 ### Step 2 — Bootstrap Keys, Random `.env`s & Deploy Bundle
 

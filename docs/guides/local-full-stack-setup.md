@@ -66,10 +66,10 @@ Keep all four repositories side-by-side under `~/Projects` (default relative pat
 
 | Repository | Local directory | Branch / minimum revision |
 | --- | --- | --- |
-| `campusly-messaging` | `campusly-messaging` | `main` at/after `f8-verified` (`f8afdf5`) |
-| `CAMS` (`Campusly-Core`) | `CAMS` | `grp-core-assistant` at/after `0a72f360` (M4a) + `528bbca1` (local worker compose fix) |
-| `campusly-ai-engine` | `campusly-ai-engine` | `grp-ai-engine` at/after `m4a-verified` (`caed7f9`) + M4b Dockerfile/evidence baseline |
-| `cams-h5` (`Campusly-Frontend`) | `cams-h5` | `grp-h5-assistant`/M4b branch at/after `7e08fc4` (DM Draft reply wiring) |
+| `campusly-messaging` | `campusly-messaging` | `development` at/after `f8-verified` (`f8afdf5`) |
+| `CAMS` (`Campusly-Core`) | `CAMS` | `development` at/after `0a72f360` (M4a) + `528bbca1` (local worker compose fix) |
+| `campusly-ai-engine` | `campusly-ai-engine` | `development` at/after `m4a-verified` (`caed7f9`) + M4b Dockerfile/evidence baseline |
+| `cams-h5` (`Campusly-Frontend`) | `cams-h5` | `development`/M4b branch at/after `7e08fc4` (DM Draft reply wiring) |
 
 ```bash
 export WORKSPACE="$HOME/Projects"

@@ -1,6 +1,6 @@
 # Frontend Implementation Guide: M4 DM `Draft reply` & Save-to-Knowledge (`cams-h5`)
 
-**Target repository:** `cams-h5` (branch from `grp-h5-assistant` after M3b lands)
+**Target repository:** `cams-h5` (branch from `development` after M3b lands)
 **Backend contracts:** [Engine API Contract (`M4a`)](../contracts/engine-api.md) · [M4a Decisions](../decisions/m4a-draft-recheck-hardening.md)
 **Applies to:** 1-to-1 direct message (`kind === 'direct'`) conversations in `room.vue` for users who lead at least one assistant-enabled group.
 

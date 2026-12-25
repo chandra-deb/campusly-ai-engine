@@ -1,6 +1,6 @@
 # Frontend Implementation Guide: V2 Proposal `hydrated_entities` (Volunteers, Activities & Sessions)
 
-**Target repository:** `Campusly-Frontend` (`cams-h5`, branch from `grp-h5-assistant`)
+**Target repository:** `Campusly-Frontend` (`cams-h5`, branch from `development`)
 **Tracks:** `Campusly-Frontend#80` — *Volunteer identity hydration* (live parity + full entity hydration across Proposal Cards)
 **Parallel development:** This guide freezes the exact `ProposalDetailResponse.hydrated_entities` wire contract so Frontend can complete live hydration and mock-parity alignment in parallel with the `campusly-ai-engine` and `Campusly-Core` backend PRs.
 **Authoritative contracts:**
