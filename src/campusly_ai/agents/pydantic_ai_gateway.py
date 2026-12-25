@@ -36,6 +36,7 @@ from campusly_ai.agents.personal_models import (
     PersonalAssistantDecision,
     PersonalAssistantTools,
     PersonalDmContext,
+    PowerScopedPersonalTools,
 )
 from campusly_ai.agents.personal_prompts import (
     PERSONAL_ASSISTANT_SYSTEM_PROMPT,
@@ -250,6 +251,10 @@ class PydanticAIGateway:
             limit: int = 20,
         ) -> dict[str, Any]:
             """Search/list the organization's activities across all statuses (incl. DRAFT)."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("list_org_activities", org_id=org_id)
+                if denied is not None:
+                    return denied
             try:
                 res = await ctx.deps.tools.list_org_activities(
                     org_id,
@@ -271,6 +276,12 @@ class PydanticAIGateway:
             activity_id: int,
         ) -> dict[str, Any] | None:
             """Inspect full organizer detail (incl. DRAFT, sessions, and optimistic version)."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error(
+                    "get_activity_detail", activity_id=activity_id
+                )
+                if denied is not None:
+                    return denied
             try:
                 res = await ctx.deps.tools.get_activity_detail(activity_id)
             except (ValueError, ValidationError, CoreContractError) as exc:
@@ -286,6 +297,12 @@ class PydanticAIGateway:
             include_unscanned_window_id: int | None = None,
         ) -> dict[str, Any] | None:
             """Fetch read-only attendance stats, windows, volunteers, and optional unscanned."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error(
+                    "get_activity_attendance_report", activity_id=activity_id
+                )
+                if denied is not None:
+                    return denied
             try:
                 res = await ctx.deps.tools.get_activity_attendance_report(
                     activity_id,
@@ -305,6 +322,12 @@ class PydanticAIGateway:
             activity_ids: list[int] | None = None,
         ) -> dict[str, Any]:
             """Fetch read-only org attendance reports for a date (e.g. today) or activity IDs."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error(
+                    "get_org_attendance_report", org_id=org_id
+                )
+                if denied is not None:
+                    return denied
             try:
                 res = await ctx.deps.tools.get_org_attendance_report(
                     org_id,
@@ -321,7 +344,11 @@ class PydanticAIGateway:
             query: str,
             limit: int = 10,
         ) -> dict[str, Any]:
-            """Search all university students by name or university ID for volunteer assignment."""
+            """Search university students by name or university ID (volunteer/review power)."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("search_students")
+                if denied is not None:
+                    return denied
             try:
                 res = await ctx.deps.tools.search_students(query, limit=limit)
             except (ValueError, ValidationError, CoreContractError) as exc:

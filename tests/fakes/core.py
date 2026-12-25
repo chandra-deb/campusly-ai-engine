@@ -173,23 +173,47 @@ class FakeCore:
             )
         return actor, None
 
+    def _actor_org_powers(self, actor_id: str, org_id: int) -> frozenset[str] | None:
+        ctx = self.organizer_contexts.get(actor_id)
+        if ctx is None:
+            return None
+        for org in ctx.organizations:
+            if org.org_id == org_id:
+                return frozenset(org.powers)
+        return frozenset()
+
+    def _actor_all_powers(self, actor_id: str) -> frozenset[str] | None:
+        ctx = self.organizer_contexts.get(actor_id)
+        if ctx is None:
+            return None
+        powers: set[str] = set()
+        for org in ctx.organizations:
+            powers.update(org.powers)
+        return frozenset(powers)
+
     def _default_validate(
         self,
-        _actor_id: str,
-        _org_id: int,
+        actor_id: str,
+        org_id: int,
         actions: list[dict[str, Any]],
     ) -> ValidateProposalResult:
+        org_powers = self._actor_org_powers(actor_id, org_id)
         if len(actions) == 1 and actions[0].get("type") == "create_activity_bundle":
             sessions = actions[0].get("sessions") or []
-            if sessions:
+            blockers: list[str] = []
+            if not sessions:
+                blockers.append("Add at least one session to publish")
+            if org_powers is not None and "activity.publish" not in org_powers:
+                blockers.append("Missing activity.publish permission.")
+            if blockers:
                 return ValidateProposalResult(
                     valid=True,
-                    allowed_variants=["publish", "draft"],
+                    allowed_variants=["draft"],
+                    publish_blockers=blockers,
                 )
             return ValidateProposalResult(
                 valid=True,
-                allowed_variants=["draft"],
-                publish_blockers=["Add at least one session to publish"],
+                allowed_variants=["publish", "draft"],
             )
 
         expected_versions: dict[str, str] = {}
@@ -331,7 +355,15 @@ class FakeCore:
             raw_actor = request.headers.get("x-campusly-actor-id")
             actor = raw_actor.strip() if raw_actor and raw_actor.strip() else None
             self.recorded_actors.append((path, actor))
-            if uid in self.revoked_users or (actor and actor in self.revoked_users):
+            if actor is None:
+                return httpx.Response(
+                    400, json={"error": "actor_required", "message": "Missing actor header"}
+                )
+            if actor != uid:
+                return httpx.Response(
+                    403, json={"error": "permission_denied", "message": "Actor mismatch"}
+                )
+            if uid in self.revoked_users or actor in self.revoked_users:
                 return httpx.Response(
                     403, json={"error": "permission_denied", "message": "Access revoked"}
                 )
@@ -351,6 +383,15 @@ class FakeCore:
             if a_err is not None or actor is None:
                 return a_err or httpx.Response(400)
             org_id = int(m.group(1))
+            org_powers = self._actor_org_powers(actor, org_id)
+            if org_powers is not None and "activity.read_internal" not in org_powers:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing activity.read_internal",
+                    },
+                )
             qs = parse_qs(request.url.query.decode("utf-8"))
             q = (qs.get("q", [""])[0]).strip().lower()
             statuses_raw = qs.get("statuses", [""])[0]
@@ -384,13 +425,14 @@ class FakeCore:
             detail = self.activity_details.get(int(m.group(1)))
             if detail is None:
                 return httpx.Response(404, json={"error": "activity_not_found"})
-            actor_ctx = self.organizer_contexts.get(actor)
-            if actor_ctx is not None and detail.org_id not in {
-                o.org_id for o in actor_ctx.organizations
-            }:
+            org_powers = self._actor_org_powers(actor, detail.org_id)
+            if org_powers is not None and "activity.read_internal" not in org_powers:
                 return httpx.Response(
                     403,
-                    json={"error": "permission_denied", "message": "Foreign organization activity"},
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing activity.read_internal",
+                    },
                 )
             payload = detail.model_dump(mode="json")
             payload.update(self.extra_v2_fields.get("activity_detail", {}))
@@ -407,13 +449,11 @@ class FakeCore:
             report = self.attendance_reports.get(int(m.group(1)))
             if report is None:
                 return httpx.Response(404, json={"error": "not_found"})
-            actor_ctx = self.organizer_contexts.get(actor)
-            if actor_ctx is not None and report.org_id not in {
-                o.org_id for o in actor_ctx.organizations
-            }:
+            org_powers = self._actor_org_powers(actor, report.org_id)
+            if org_powers is not None and "attendance.read_stats" not in org_powers:
                 return httpx.Response(
                     403,
-                    json={"error": "permission_denied", "message": "Foreign organization report"},
+                    json={"error": "permission_denied", "message": "Missing attendance.read_stats"},
                 )
             payload = report.model_dump(mode="json")
             payload.update(self.extra_v2_fields.get("attendance_report", {}))
@@ -428,6 +468,12 @@ class FakeCore:
             if a_err is not None or actor is None:
                 return a_err or httpx.Response(400)
             org_id = int(m.group(1))
+            org_powers = self._actor_org_powers(actor, org_id)
+            if org_powers is not None and "attendance.read_stats" not in org_powers:
+                return httpx.Response(
+                    403,
+                    json={"error": "permission_denied", "message": "Missing attendance.read_stats"},
+                )
             qs = parse_qs(request.url.query.decode("utf-8"))
             sdate_raw = qs.get("session_date", [None])[0]
             aids_raw = qs.get("activity_ids", [None])[0]
@@ -458,6 +504,17 @@ class FakeCore:
             actor, a_err = self._require_v2_actor(request)
             if a_err is not None or actor is None:
                 return a_err or httpx.Response(400)
+            all_powers = self._actor_all_powers(actor)
+            if all_powers is not None and not (
+                all_powers & {"volunteer.manage", "registration.review"}
+            ):
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing volunteer.manage or registration.review",
+                    },
+                )
             qs = parse_qs(request.url.query.decode("utf-8"))
             q = (qs.get("q", [""])[0]).strip()
             limit = int(qs.get("limit", ["10"])[0])
@@ -488,6 +545,32 @@ class FakeCore:
             if self.validate_handler is not None:
                 res = self.validate_handler(actor, org_id, actions)
             else:
+                org_powers = self._actor_org_powers(actor, org_id)
+                if org_powers is not None:
+                    action_power_map = {
+                        "create_activity_bundle": "activity.create",
+                        "update_activity": "activity.edit",
+                        "add_session": "activity.edit",
+                        "update_session": "activity.edit",
+                        "delete_session": "activity.edit",
+                        "publish_activity": "activity.publish",
+                        "create_attendance_window": "attendance.manage",
+                        "extend_attendance_window": "attendance.manage",
+                        "activate_attendance_window": "attendance.manage",
+                        "deactivate_attendance_window": "attendance.manage",
+                        "assign_session_volunteers": "volunteer.manage",
+                        "remove_session_volunteer": "volunteer.manage",
+                    }
+                    for act in actions:
+                        req_power = action_power_map.get(str(act.get("type", "")))
+                        if req_power and req_power not in org_powers:
+                            return httpx.Response(
+                                403,
+                                json={
+                                    "error": "permission_denied",
+                                    "message": f"Missing {req_power} permission",
+                                },
+                            )
                 res = self._default_validate(actor, org_id, actions)
             payload = res.model_dump(mode="json")
             payload.update(self.extra_v2_fields.get("validate_proposal", {}))
