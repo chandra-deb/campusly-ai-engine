@@ -17,15 +17,19 @@ from campusly_ai.api.groups import require_scope
 from campusly_ai.auth.core_tokens import CoreClaims
 from campusly_ai.db.models import Group, KnowledgeItem
 from campusly_ai.knowledge.store import (
+    KnowledgeClientKeyConflictError,
     KnowledgeInactiveError,
     KnowledgeNotFoundError,
     active_items,
-    add_manual_item,
+    add_manual_item_idempotent,
     supersede_manual,
     undo_item,
 )
 
 router = APIRouter(prefix="/v1/groups/{group_id}/knowledge", tags=["Knowledge"])
+
+_CLIENT_KEY_PATTERN = r"^[A-Za-z0-9._-]{1,128}$"
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 
 KnowledgeStatus = Literal["answer", "pending"]
 KnowledgeSourceKind = Literal["chat", "manual"]
@@ -66,6 +70,7 @@ class CreateKnowledgeInput(BaseModel):
     status: KnowledgeStatus = "answer"
     activity_id: int | None = Field(default=None, ge=1)
     author_sub: str | None = Field(default=None, max_length=128)
+    client_key: str | None = Field(default=None, pattern=_CLIENT_KEY_PATTERN)
 
     @model_validator(mode="after")
     def _normalize(self) -> CreateKnowledgeInput:
@@ -92,6 +97,7 @@ class UpdateKnowledgeInput(BaseModel):
     status: KnowledgeStatus | None = None
     activity_id: int | None = Field(default=None, ge=1)
     author_sub: str | None = Field(default=None, max_length=128)
+    client_key: str | None = Field(default=None, pattern=_CLIENT_KEY_PATTERN)
 
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateKnowledgeInput:
@@ -187,14 +193,17 @@ async def create_knowledge(
     group_id: str,
     body: CreateKnowledgeInput,
     request: Request,
+    response: Response,
     claims: CoreClaims = Depends(require_scope("knowledge:write")),
 ) -> KnowledgeItemOut | JSONResponse:
-    """Manually add a local knowledge item from the Leader Panel."""
+    """Manually add a local knowledge item (idempotent `200 OK` on `client_key` replay)."""
+    response.headers["Cache-Control"] = "no-store"
     resolved_author = body.author_sub or (claims.actor_id.strip() if claims.actor_id else None)
     if not resolved_author:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"error": "author_required"},
+            headers=_NO_STORE_HEADERS,
         )
 
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
@@ -208,9 +217,11 @@ async def create_knowledge(
             ).scalar_one_or_none()
             if group is None:
                 return JSONResponse(
-                    status_code=status.HTTP_404_NOT_FOUND, content={"error": "group_not_found"}
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": "group_not_found"},
+                    headers=_NO_STORE_HEADERS,
                 )
-            item = await add_manual_item(
+            item, created = await add_manual_item_idempotent(
                 session,
                 group.id,
                 org_id=group.org_id,
@@ -220,7 +231,10 @@ async def create_knowledge(
                 status=body.status,
                 author_sub=resolved_author,
                 stated_at=clock(),
+                client_key=body.client_key,
             )
+            if not created:
+                response.status_code = status.HTTP_200_OK
             return _to_item_out(item)
 
 
@@ -230,9 +244,11 @@ async def update_knowledge(
     item_id: int,
     body: UpdateKnowledgeInput,
     request: Request,
+    response: Response,
     claims: CoreClaims = Depends(require_scope("knowledge:write")),
 ) -> UpdateKnowledgeOut | JSONResponse:
     """Edit an active local knowledge item by superseding it with a manual replacement."""
+    response.headers["Cache-Control"] = "no-store"
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     clock: Callable[[], datetime] = request.app.state.clock
     actor_id = claims.actor_id.strip() if claims.actor_id else None
@@ -247,7 +263,9 @@ async def update_knowledge(
             ).scalar_one_or_none()
             if group is None:
                 return JSONResponse(
-                    status_code=status.HTTP_404_NOT_FOUND, content={"error": "group_not_found"}
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": "group_not_found"},
+                    headers=_NO_STORE_HEADERS,
                 )
             try:
                 new_item, closed_conflict_ids = await supersede_manual(
@@ -260,6 +278,7 @@ async def update_knowledge(
                     activity_id=body.activity_id,
                     update_activity_id="activity_id" in body.model_fields_set,
                     author_sub=resolved_author,
+                    client_key=body.client_key,
                     now=clock(),
                     actor_id=actor_id,
                 )
@@ -267,11 +286,19 @@ async def update_knowledge(
                 return JSONResponse(
                     status_code=status.HTTP_404_NOT_FOUND,
                     content={"error": "knowledge_not_found"},
+                    headers=_NO_STORE_HEADERS,
+                )
+            except KnowledgeClientKeyConflictError:
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={"error": "client_key_conflict"},
+                    headers=_NO_STORE_HEADERS,
                 )
             except KnowledgeInactiveError:
                 return JSONResponse(
                     status_code=status.HTTP_409_CONFLICT,
                     content={"error": "knowledge_inactive"},
+                    headers=_NO_STORE_HEADERS,
                 )
             return UpdateKnowledgeOut(
                 item=_to_item_out(new_item),

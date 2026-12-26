@@ -117,31 +117,32 @@ def create_app(
     app.state.draft_rate_limiter = ActorRateLimiter(window_seconds=60)
     app.state.draft_in_flight = 0
 
+    def _is_no_store_path(path: str) -> bool:
+        return (
+            path.startswith("/v1/personal-dms")
+            or path.startswith("/v1/proposals")
+            or path.startswith("/v1/draft-reply")
+            or (
+                path.startswith("/v1/groups/")
+                and ("/escalations" in path or "/knowledge" in path or "/conflicts" in path)
+            )
+        )
+
     @app.middleware("http")
     async def _v2_no_store_middleware(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         resp = await call_next(request)
-        path = request.url.path
-        if (
-            path.startswith("/v1/personal-dms")
-            or path.startswith("/v1/proposals")
-            or path.startswith("/v1/draft-reply")
-        ):
+        if _is_no_store_path(request.url.path):
             resp.headers["Cache-Control"] = "no-store"
         return resp
 
     @app.exception_handler(AuthError)
     async def _handle_auth_error(request: Request, exc: AuthError) -> JSONResponse:
-        path = request.url.path
-        headers: dict[str, str] | None = None
-        if (
-            path.startswith("/v1/personal-dms")
-            or path.startswith("/v1/proposals")
-            or path.startswith("/v1/draft-reply")
-        ):
-            headers = {"Cache-Control": "no-store"}
+        headers: dict[str, str] | None = (
+            {"Cache-Control": "no-store"} if _is_no_store_path(request.url.path) else None
+        )
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.code},

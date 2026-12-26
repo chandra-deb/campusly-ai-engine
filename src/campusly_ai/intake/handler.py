@@ -9,9 +9,9 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 
-from campusly_ai.db.models import Group, PersonalDm, Proposal, ProposalRevision, Run
+from campusly_ai.db.models import Group, PersonalDm, Run
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import (
     cancel_pending_message,
@@ -21,9 +21,14 @@ from campusly_ai.execution.queue import (
     enqueue_personal_dm_turn,
     enqueue_question,
 )
-from campusly_ai.intake.triggers import Trigger, classify
+from campusly_ai.intake.triggers import (
+    Trigger,
+    classify,
+    should_skip_knowledge_extraction,
+)
 from campusly_ai.knowledge.store import remove_items_by_source_message
 from campusly_ai.messaging.models import ChatMessage
+from campusly_ai.proposals.store import cancel_open_proposals_for_removed_dm
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +152,9 @@ async def ingest_messages(
                     processed += 1
                     continue
                 if skip_already_seen and msg.seq <= group.cursor_seq:
+                    continue
+                if should_skip_knowledge_extraction(msg):
+                    processed += 1
                     continue
 
                 classification = classify(
@@ -324,34 +332,6 @@ async def handle_personal_dm_removed(user_id: str, deps: Deps, *, now: datetime)
     """Remove a Personal DM registration and cancel pending DM runs and open proposals."""
     async with deps.session_factory() as session:
         async with session.begin():
-            open_proposals = list(
-                (
-                    await session.execute(
-                        select(Proposal)
-                        .where(
-                            Proposal.owner_user_id == user_id,
-                            Proposal.status == "pending_approval",
-                        )
-                        .with_for_update()
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for prop in open_proposals:
-                prop.status = "cancelled"
-                prop.decision = "cancel"
-                prop.decided_variant = None
-                prop.decided_at = now
-                prop.updated_at = now
-                await session.execute(
-                    update(ProposalRevision)
-                    .where(
-                        ProposalRevision.proposal_id == prop.id,
-                        ProposalRevision.revision == prop.current_revision,
-                        ProposalRevision.status == "pending_approval",
-                    )
-                    .values(status="cancelled")
-                )
+            await cancel_open_proposals_for_removed_dm(session, user_id, now=now)
             await cancel_pending_personal_dm_runs(session, user_id, now=now)
             await session.execute(delete(PersonalDm).where(PersonalDm.user_id == user_id))

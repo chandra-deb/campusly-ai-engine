@@ -115,6 +115,14 @@ def _parse_pause_minutes(text: str) -> int:
     return min(amount, 24 * 60)
 
 
+def should_skip_knowledge_extraction(msg: ChatMessage) -> bool:
+    """Return True for V3-M2 org notices, escalation replies, and conflict clarifications."""
+    meta = msg.metadata
+    if not isinstance(meta, dict):
+        return False
+    return meta.get("kind") == "org_notice" or meta.get("skipKnowledgeExtraction") is True
+
+
 def classify(
     msg: ChatMessage,
     *,
@@ -125,10 +133,12 @@ def classify(
     has_single_activity: bool = False,
 ) -> Classification:
     """Classify one group message using chatter-first, mode-gated rules."""
-    # 0. Redacted tombstones and agent messages never trigger anything.
+    # 0. Redacted tombstones, agent messages, and V3-M2 org_notice/skip messages never trigger.
     if msg.is_redacted or msg.text is None:
         return Classification(triggers=frozenset())
     if msg.kind == "agent":
+        return Classification(triggers=frozenset())
+    if should_skip_knowledge_extraction(msg):
         return Classification(triggers=frozenset())
 
     text = msg.text.strip()

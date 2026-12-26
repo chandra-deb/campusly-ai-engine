@@ -7,9 +7,9 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -22,6 +22,8 @@ from campusly_ai.knowledge.store import (
     ConflictResolutionError,
     EscalationAlreadyClosedError,
     EscalationNotFoundError,
+    EscalationNotQuestionError,
+    answer_escalation,
     dismiss_escalation,
     is_core_conflict,
     list_escalations,
@@ -29,6 +31,9 @@ from campusly_ai.knowledge.store import (
 )
 
 router = APIRouter(prefix="/v1/groups/{group_id}", tags=["Escalations"])
+
+_IDEM_KEY_PATTERN = r"^[A-Za-z0-9._-]{1,128}$"
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 
 EscalationStatus = Literal["open", "closed"]
 EscalationStatusFilter = Literal["open", "closed", "all"]
@@ -113,6 +118,66 @@ class DismissEscalationOut(BaseModel):
     closed_by: str | None
 
 
+class AnswerEscalationInput(BaseModel):
+    """Strict body for POST /v1/groups/{group_id}/escalations/{escalation_id}/answer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(pattern=_IDEM_KEY_PATTERN)
+    reply_text: str = Field(min_length=1, max_length=2000)
+    post_reply_to_group: bool = True
+    save_to_knowledge: bool = True
+    topic: str | None = Field(default=None, max_length=120)
+    statement: str | None = Field(default=None, max_length=1000)
+    activity_id: int | None = Field(default=None, ge=1)
+    author_sub: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> AnswerEscalationInput:
+        self.reply_text = self.reply_text.strip()
+        if not self.reply_text:
+            raise ValueError("'reply_text' must not be blank")
+        if self.topic is not None:
+            self.topic = self.topic.strip()
+            if not self.topic:
+                raise ValueError("'topic' must not be blank")
+        if self.statement is not None:
+            self.statement = self.statement.strip()
+            if not self.statement:
+                raise ValueError("'statement' must not be blank")
+        if self.author_sub is not None:
+            self.author_sub = self.author_sub.strip()
+            if not self.author_sub:
+                raise ValueError("'author_sub' must not be blank")
+        if not self.save_to_knowledge and (
+            self.topic is not None or self.statement is not None or self.activity_id is not None
+        ):
+            raise ValueError(
+                "'topic', 'statement', and 'activity_id' must be omitted or null when "
+                "save_to_knowledge is false"
+            )
+        return self
+
+
+class AnswerEscalationOut(BaseModel):
+    """Response body for POST /v1/groups/{group_id}/escalations/{escalation_id}/answer."""
+
+    escalation_id: int
+    group_id: str
+    message_seq: int
+    status: Literal["closed"]
+    closed_reason: Literal["answered"]
+    closed_at: datetime
+    closed_by: str | None
+    knowledge_item_id: int | None
+
+
+SingleEscalationOut = Annotated[
+    QuestionEscalationOut | ConflictEscalationOut,
+    Field(discriminator="kind"),
+]
+
+
 class ChooseItemResolutionInput(BaseModel):
     """Pick a winning knowledge item to resolve a leader-vs-leader conflict."""
 
@@ -120,6 +185,7 @@ class ChooseItemResolutionInput(BaseModel):
 
     action: Literal["choose_item"]
     winning_item_id: int = Field(ge=1)
+    idempotency_key: str | None = Field(default=None, pattern=_IDEM_KEY_PATTERN)
 
 
 class ConfirmCoreResolutionInput(BaseModel):
@@ -128,6 +194,7 @@ class ConfirmCoreResolutionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["confirm_core"]
+    idempotency_key: str | None = Field(default=None, pattern=_IDEM_KEY_PATTERN)
 
 
 ResolveConflictInput = Annotated[
@@ -266,6 +333,149 @@ async def get_group_escalations(
     )
 
 
+@router.get("/escalations/{escalation_id}", response_model=SingleEscalationOut)
+async def get_group_escalation(
+    group_id: str,
+    escalation_id: int,
+    request: Request,
+    response: Response,
+    _claims: CoreClaims = Depends(require_scope("escalations:read")),
+) -> QuestionEscalationOut | ConflictEscalationOut | JSONResponse:
+    """Fetch one local question or conflict escalation (with sibling redaction on conflicts)."""
+    response.headers["Cache-Control"] = "no-store"
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    async with session_factory() as session:
+        group = (
+            await session.execute(select(Group).where(Group.id == group_id))
+        ).scalar_one_or_none()
+        if group is None:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"error": "group_not_found"},
+                headers=_NO_STORE_HEADERS,
+            )
+
+        esc = (
+            await session.execute(
+                select(Escalation).where(
+                    Escalation.id == escalation_id,
+                    Escalation.group_id == group.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if esc is None:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"error": "escalation_not_found"},
+                headers=_NO_STORE_HEADERS,
+            )
+
+        if esc.kind == "question":
+            return _to_question_out(esc)
+
+        items_by_id: dict[int, KnowledgeItem] = {}
+        if esc.knowledge_item_ids:
+            rows = (
+                await session.execute(
+                    select(KnowledgeItem).where(
+                        KnowledgeItem.id.in_(list(esc.knowledge_item_ids)),
+                        KnowledgeItem.org_id == group.org_id,
+                    )
+                )
+            ).scalars()
+            items_by_id = {item.id: item for item in rows.all()}
+        return _to_conflict_out(esc, items_by_id, viewer_group_id=group.id)
+
+
+@router.post(
+    "/escalations/{escalation_id}/answer",
+    response_model=AnswerEscalationOut,
+)
+async def answer_group_escalation(
+    group_id: str,
+    escalation_id: int,
+    body: AnswerEscalationInput,
+    request: Request,
+    response: Response,
+    claims: CoreClaims = Depends(require_scope("escalations:write")),
+) -> AnswerEscalationOut | JSONResponse:
+    """Close-first idempotent answer for an open question escalation."""
+    response.headers["Cache-Control"] = "no-store"
+    actor_id = claims.actor_id.strip() if claims.actor_id else None
+    resolved_author = body.author_sub or actor_id
+    if body.save_to_knowledge and not resolved_author:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"error": "author_required"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    clock: Callable[[], datetime] = request.app.state.clock
+
+    async with session_factory() as session:
+        async with session.begin():
+            group = (
+                await session.execute(
+                    select(Group).where(Group.id == group_id).with_for_update(key_share=True)
+                )
+            ).scalar_one_or_none()
+            if group is None:
+                return JSONResponse(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": "group_not_found"},
+                    headers=_NO_STORE_HEADERS,
+                )
+            try:
+                result = await answer_escalation(
+                    session,
+                    group.id,
+                    escalation_id,
+                    org_id=group.org_id,
+                    idempotency_key=body.idempotency_key,
+                    reply_text=body.reply_text,
+                    post_reply_to_group=body.post_reply_to_group,
+                    save_to_knowledge=body.save_to_knowledge,
+                    topic=body.topic,
+                    statement=body.statement,
+                    activity_id=body.activity_id,
+                    author_sub=resolved_author,
+                    now=clock(),
+                    actor_id=actor_id,
+                )
+            except EscalationNotFoundError:
+                return JSONResponse(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": "escalation_not_found"},
+                    headers=_NO_STORE_HEADERS,
+                )
+            except EscalationNotQuestionError:
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={"error": "escalation_not_question"},
+                    headers=_NO_STORE_HEADERS,
+                )
+            except EscalationAlreadyClosedError:
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={"error": "escalation_already_closed"},
+                    headers=_NO_STORE_HEADERS,
+                )
+
+            esc = result.escalation
+            closed_at = esc.closed_at if esc.closed_at is not None else clock()
+            return AnswerEscalationOut(
+                escalation_id=esc.id,
+                group_id=esc.group_id,
+                message_seq=esc.message_seq,
+                status="closed",
+                closed_reason="answered",
+                closed_at=closed_at,
+                closed_by=esc.closed_by,
+                knowledge_item_id=result.knowledge_item_id,
+            )
+
+
 @router.post(
     "/escalations/{escalation_id}/dismiss",
     response_model=DismissEscalationOut,
@@ -331,9 +541,11 @@ async def resolve_group_conflict(
     conflict_id: int,
     body: ResolveConflictInput,
     request: Request,
+    response: Response,
     claims: CoreClaims = Depends(require_scope("escalations:write")),
 ) -> ResolveConflictOut | JSONResponse:
     """Resolve an open local conflict DB-only and return an editable clarification suggestion."""
+    response.headers["Cache-Control"] = "no-store"
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     clock: Callable[[], datetime] = request.app.state.clock
     actor_id = claims.actor_id.strip() if claims.actor_id else None
@@ -349,7 +561,9 @@ async def resolve_group_conflict(
             ).scalar_one_or_none()
             if group is None:
                 return JSONResponse(
-                    status_code=status.HTTP_404_NOT_FOUND, content={"error": "group_not_found"}
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    content={"error": "group_not_found"},
+                    headers=_NO_STORE_HEADERS,
                 )
             try:
                 result = await resolve_conflict(
@@ -359,6 +573,7 @@ async def resolve_group_conflict(
                     org_id=group.org_id,
                     action=body.action,
                     winning_item_id=winning_item_id,
+                    idempotency_key=body.idempotency_key,
                     now=clock(),
                     actor_id=actor_id,
                 )
@@ -366,16 +581,19 @@ async def resolve_group_conflict(
                 return JSONResponse(
                     status_code=status.HTTP_404_NOT_FOUND,
                     content={"error": "conflict_not_found"},
+                    headers=_NO_STORE_HEADERS,
                 )
             except ConflictAlreadyClosedError:
                 return JSONResponse(
                     status_code=status.HTTP_409_CONFLICT,
                     content={"error": "conflict_already_closed"},
+                    headers=_NO_STORE_HEADERS,
                 )
             except ConflictResolutionError as exc:
                 return JSONResponse(
                     status_code=status.HTTP_409_CONFLICT,
                     content={"error": exc.code},
+                    headers=_NO_STORE_HEADERS,
                 )
             esc = result.conflict
             closed_at = esc.closed_at if esc.closed_at is not None else clock()

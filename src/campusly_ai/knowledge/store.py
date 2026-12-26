@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import BigInteger, and_, cast, or_, select, update
+from sqlalchemy import BigInteger, and_, cast, or_, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,12 +31,20 @@ class KnowledgeInactiveError(KnowledgeError):
     """Raised when a mutation targets a superseded or removed knowledge item."""
 
 
+class KnowledgeClientKeyConflictError(KnowledgeError):
+    """Raised when a PATCH client_key collides with an unrelated knowledge item."""
+
+
 class EscalationNotFoundError(KnowledgeError):
     """Raised when a target escalation does not exist in the specified group."""
 
 
+class EscalationNotQuestionError(KnowledgeError):
+    """Raised when attempting to answer a non-question (e.g. conflict) escalation."""
+
+
 class EscalationAlreadyClosedError(KnowledgeError):
-    """Raised when attempting to dismiss an escalation already closed for another reason."""
+    """Raised when attempting to dismiss or answer an escalation already closed."""
 
 
 class ConflictNotFoundError(KnowledgeError):
@@ -62,6 +70,14 @@ class ResolvedConflictResult:
     conflict: Escalation
     clarification_suggestion: str
     closed_related_conflict_ids: list[int]
+
+
+@dataclass(frozen=True)
+class AnswerEscalationResult:
+    """Outcome of close-first escalation answering."""
+
+    escalation: Escalation
+    knowledge_item_id: int | None
 
 
 def is_core_conflict(esc: Escalation) -> bool:
@@ -195,6 +211,53 @@ async def add_item(
     return item
 
 
+async def active_items_for_groups(
+    session: AsyncSession,
+    group_ids: Sequence[str],
+    *,
+    q: str | None = None,
+    limit: int = 100,
+) -> list[KnowledgeItem]:
+    """Return active knowledge items across authorized `group_ids` with optional text filter."""
+    unique_ids = list(dict.fromkeys(group_ids))
+    if not unique_ids:
+        return []
+    stmt = select(KnowledgeItem).where(
+        KnowledgeItem.group_id.in_(unique_ids),
+        KnowledgeItem.superseded_by.is_(None),
+        KnowledgeItem.removed_at.is_(None),
+    )
+    if q is not None and q.strip():
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{escaped}%"
+        stmt = stmt.where(
+            or_(
+                KnowledgeItem.topic.ilike(pat, escape="\\"),
+                KnowledgeItem.statement.ilike(pat, escape="\\"),
+            )
+        )
+    stmt = stmt.order_by(KnowledgeItem.group_id.asc(), KnowledgeItem.id.asc()).limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def list_escalations_for_groups(
+    session: AsyncSession,
+    group_ids: Sequence[str],
+    *,
+    status: Literal["open", "closed", "all"] = "open",
+    limit: int = 100,
+) -> list[Escalation]:
+    """Return escalations across authorized `group_ids`, ordered deterministically."""
+    unique_ids = list(dict.fromkeys(group_ids))
+    if not unique_ids:
+        return []
+    stmt = select(Escalation).where(Escalation.group_id.in_(unique_ids))
+    if status != "all":
+        stmt = stmt.where(Escalation.status == status)
+    stmt = stmt.order_by(Escalation.id.asc()).limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def add_manual_item(
     session: AsyncSession,
     group_id: str,
@@ -206,6 +269,7 @@ async def add_manual_item(
     status: str,
     author_sub: str,
     stated_at: datetime,
+    client_key: str | None = None,
 ) -> KnowledgeItem:
     """Insert a new active manual knowledge item created from the Leader Panel."""
     if status not in ("answer", "pending"):
@@ -222,10 +286,85 @@ async def add_manual_item(
         source_seq=None,
         author_sub=author_sub,
         stated_at=stated_at,
+        client_key=client_key,
     )
     session.add(item)
     await session.flush()
     return item
+
+
+async def add_manual_item_idempotent(
+    session: AsyncSession,
+    group_id: str,
+    *,
+    org_id: str,
+    activity_id: int | None,
+    topic: str,
+    statement: str,
+    status: str,
+    author_sub: str,
+    stated_at: datetime,
+    client_key: str | None = None,
+) -> tuple[KnowledgeItem, bool]:
+    """Insert a manual knowledge item idempotently when `client_key` is provided.
+
+    Returns `(item, created)` where `created=False` indicates replay of an existing
+    `(group_id, client_key)` row.
+    """
+    if status not in ("answer", "pending"):
+        raise KnowledgeError(f"invalid status {status!r}")
+    if client_key is None:
+        item = await add_manual_item(
+            session,
+            group_id,
+            org_id=org_id,
+            activity_id=activity_id,
+            topic=topic,
+            statement=statement,
+            status=status,
+            author_sub=author_sub,
+            stated_at=stated_at,
+        )
+        return item, True
+
+    insert_stmt = (
+        pg_insert(KnowledgeItem)
+        .values(
+            org_id=org_id,
+            group_id=group_id,
+            activity_id=activity_id,
+            topic=topic,
+            statement=statement,
+            status=status,
+            source_kind="manual",
+            source_message_id=None,
+            source_seq=None,
+            author_sub=author_sub,
+            stated_at=stated_at,
+            client_key=client_key,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[KnowledgeItem.group_id, KnowledgeItem.client_key],
+            index_where=text("client_key IS NOT NULL"),
+        )
+        .returning(KnowledgeItem.id)
+    )
+    inserted_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+    if inserted_id is not None:
+        row = (
+            await session.execute(select(KnowledgeItem).where(KnowledgeItem.id == inserted_id))
+        ).scalar_one()
+        return row, True
+
+    existing = (
+        await session.execute(
+            select(KnowledgeItem).where(
+                KnowledgeItem.group_id == group_id,
+                KnowledgeItem.client_key == client_key,
+            )
+        )
+    ).scalar_one()
+    return existing, False
 
 
 async def _load_active_for_group(
@@ -282,11 +421,47 @@ async def supersede_manual(
     activity_id: int | None = None,
     update_activity_id: bool = False,
     author_sub: str | None = None,
+    client_key: str | None = None,
     now: datetime,
     actor_id: str | None = None,
 ) -> tuple[KnowledgeItem, list[int]]:
-    """Supersede an active local item with a manual Leader Panel edit and resolve org conflicts."""
-    old = await _load_active_for_group(session, group_id, old_id)
+    """Supersede an active local item with a manual Leader Panel edit and resolve org conflicts.
+
+    When `client_key` is provided and `old_id` was already superseded by a replacement carrying
+    the same `client_key`, returns that replacement idempotently (`closed_conflict_ids=[]`).
+    """
+    stmt = select(KnowledgeItem).where(KnowledgeItem.id == old_id).with_for_update()
+    old = (await session.execute(stmt)).scalar_one_or_none()
+    if old is None or old.group_id != group_id:
+        raise KnowledgeNotFoundError("knowledge item not found in this group")
+    if old.superseded_by is not None:
+        if client_key is not None:
+            replacement = (
+                await session.execute(
+                    select(KnowledgeItem).where(
+                        KnowledgeItem.id == old.superseded_by,
+                        KnowledgeItem.group_id == group_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if replacement is not None and replacement.client_key == client_key:
+                return replacement, []
+        raise KnowledgeInactiveError("knowledge item is no longer active")
+    if old.removed_at is not None:
+        raise KnowledgeInactiveError("knowledge item is no longer active")
+
+    if client_key is not None:
+        collision = (
+            await session.execute(
+                select(KnowledgeItem.id).where(
+                    KnowledgeItem.group_id == group_id,
+                    KnowledgeItem.client_key == client_key,
+                )
+            )
+        ).scalar_one_or_none()
+        if collision is not None:
+            raise KnowledgeClientKeyConflictError("client_key already belongs to another item")
+
     new_item = await add_manual_item(
         session,
         group_id,
@@ -297,6 +472,7 @@ async def supersede_manual(
         status=status if status is not None else old.status,
         author_sub=author_sub if author_sub is not None else old.author_sub,
         stated_at=now,
+        client_key=client_key,
     )
     old.superseded_by = new_item.id
     await session.flush()
@@ -740,6 +916,110 @@ async def dismiss_escalation(
     return esc
 
 
+async def answer_escalation(
+    session: AsyncSession,
+    group_id: str,
+    escalation_id: int,
+    *,
+    org_id: str,
+    idempotency_key: str,
+    reply_text: str,
+    post_reply_to_group: bool,
+    save_to_knowledge: bool,
+    topic: str | None = None,
+    statement: str | None = None,
+    activity_id: int | None = None,
+    author_sub: str | None = None,
+    now: datetime,
+    actor_id: str | None = None,
+) -> AnswerEscalationResult:
+    """Close an open question escalation first, optionally saving knowledge idempotently.
+
+    Follows strict canonical lock order (`groups` locked by caller -> `knowledge_items` ->
+    `escalations`) and replays `200 OK` when `resolution["idempotency_key"] == idempotency_key`.
+    """
+    existing_kb = (
+        await session.execute(
+            select(KnowledgeItem)
+            .where(
+                KnowledgeItem.group_id == group_id,
+                KnowledgeItem.client_key == idempotency_key,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    esc = (
+        await session.execute(
+            select(Escalation)
+            .where(Escalation.id == escalation_id, Escalation.group_id == group_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if esc is None:
+        raise EscalationNotFoundError("escalation not found in this group")
+    if esc.kind != "question":
+        raise EscalationNotQuestionError("escalation is not a question")
+
+    if esc.status == "closed":
+        if (
+            esc.closed_reason == "answered"
+            and isinstance(esc.resolution, dict)
+            and esc.resolution.get("idempotency_key") == idempotency_key
+        ):
+            raw_kb_id = esc.resolution.get("knowledge_item_id")
+            kb_id = int(raw_kb_id) if isinstance(raw_kb_id, int) else None
+            return AnswerEscalationResult(escalation=esc, knowledge_item_id=kb_id)
+        raise EscalationAlreadyClosedError("escalation already closed")
+
+    knowledge_item_id: int | None = None
+    if save_to_knowledge:
+        if existing_kb is not None:
+            knowledge_item_id = existing_kb.id
+        else:
+            resolved_topic = (topic if topic is not None else esc.topic).strip()[:120]
+            if not resolved_topic:
+                resolved_topic = "General"
+            if statement is not None:
+                resolved_statement = statement.strip()[:1000]
+            else:
+                cleaned_reply = reply_text.strip()
+                resolved_statement = (
+                    cleaned_reply[:999].rstrip() + "…"
+                    if len(cleaned_reply) > 1000
+                    else cleaned_reply
+                )
+            resolved_author = (author_sub or actor_id or "").strip()
+            if not resolved_author:
+                raise KnowledgeError("author_sub or actor_id is required to save knowledge")
+            kb_item = await add_manual_item(
+                session,
+                group_id,
+                org_id=org_id,
+                activity_id=activity_id if activity_id is not None else esc.activity_id,
+                topic=resolved_topic,
+                statement=resolved_statement,
+                status="answer",
+                author_sub=resolved_author,
+                stated_at=now,
+                client_key=idempotency_key,
+            )
+            knowledge_item_id = kb_item.id
+
+    esc.status = "closed"
+    esc.closed_reason = "answered"
+    esc.closed_at = now
+    esc.closed_by = actor_id
+    esc.resolution = {
+        "idempotency_key": idempotency_key,
+        "knowledge_item_id": knowledge_item_id,
+        "post_reply_to_group": post_reply_to_group,
+        "save_to_knowledge": save_to_knowledge,
+    }
+    await session.flush()
+    return AnswerEscalationResult(escalation=esc, knowledge_item_id=knowledge_item_id)
+
+
 async def resolve_conflict(
     session: AsyncSession,
     group_id: str,
@@ -748,6 +1028,7 @@ async def resolve_conflict(
     org_id: str,
     action: Literal["choose_item", "confirm_core"],
     winning_item_id: int | None = None,
+    idempotency_key: str | None = None,
     now: datetime,
     actor_id: str | None = None,
 ) -> ResolvedConflictResult:
@@ -825,6 +1106,47 @@ async def resolve_conflict(
     if conflict is None:
         raise ConflictNotFoundError("conflict not found in this group")
     if conflict.status != "open":
+        if (
+            idempotency_key is not None
+            and conflict.status == "closed"
+            and conflict.closed_reason == "resolved"
+            and isinstance(conflict.resolution, dict)
+            and conflict.resolution.get("idempotency_key") == idempotency_key
+        ):
+            stored_suggestion = conflict.resolution.get("clarification_suggestion")
+            if isinstance(stored_suggestion, str) and stored_suggestion.strip():
+                replay_suggestion = stored_suggestion
+            else:
+                res_action = conflict.resolution.get("action")
+                if res_action == "choose_item":
+                    raw_winner = conflict.resolution.get("winning_item_id")
+                    winner_item = (
+                        items_by_id.get(raw_winner) if isinstance(raw_winner, int) else None
+                    )
+                    replay_suggestion = build_clarification_suggestion(
+                        topic=conflict.topic,
+                        action="choose_item",
+                        winning_statement=winner_item.statement if winner_item is not None else "",
+                    )
+                else:
+                    details = conflict.conflict_details or {}
+                    replay_suggestion = build_clarification_suggestion(
+                        topic=conflict.topic,
+                        action="confirm_core",
+                        core_field=details.get("core_field"),
+                        core_value=details.get("core_value"),
+                    )
+            raw_related = conflict.resolution.get("closed_related_conflict_ids")
+            replay_related = (
+                [x for x in raw_related if isinstance(x, int)]
+                if isinstance(raw_related, list)
+                else []
+            )
+            return ResolvedConflictResult(
+                conflict=conflict,
+                clarification_suggestion=replay_suggestion,
+                closed_related_conflict_ids=replay_related,
+            )
         raise ConflictAlreadyClosedError("conflict is already closed")
 
     superseded_item_ids: list[int] = []
@@ -908,6 +1230,9 @@ async def resolve_conflict(
             core_value=details.get("core_value"),
         )
 
+    if idempotency_key is not None:
+        resolution["idempotency_key"] = idempotency_key
+
     conflict.status = "closed"
     conflict.closed_reason = "resolved"
     conflict.closed_at = now
@@ -927,6 +1252,17 @@ async def resolve_conflict(
             closed_by=actor_id,
             exclude_conflict_ids=(conflict.id,),
         )
+
+    # When an idempotency_key is supplied, persist clarification_suggestion and
+    # closed_related_conflict_ids inside resolution for exact idempotent replay
+    # while keeping keyless V1 Leader Panel resolution payloads unchanged.
+    if idempotency_key is not None:
+        conflict.resolution = {
+            **resolution,
+            "clarification_suggestion": suggestion,
+            "closed_related_conflict_ids": closed_related_ids,
+        }
+        await session.flush()
 
     return ResolvedConflictResult(
         conflict=conflict,
