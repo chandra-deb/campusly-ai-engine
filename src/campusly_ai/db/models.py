@@ -79,13 +79,14 @@ class Run(Base):
     __table_args__ = (
         CheckConstraint(
             "kind IN ('question', 'leader_statement', 'activity_recheck', "
-            "'personal_dm_turn', 'personal_dm_confirmation')",
+            "'personal_dm_turn', 'personal_dm_confirmation', 'personal_dm_inbound_card')",
             name="ck_runs_kind",
         ),
         CheckConstraint(
             "(kind IN ('question', 'leader_statement', 'activity_recheck') "
             "AND group_id IS NOT NULL AND personal_dm_user_id IS NULL) "
-            "OR (kind IN ('personal_dm_turn', 'personal_dm_confirmation') "
+            "OR (kind IN ('personal_dm_turn', 'personal_dm_confirmation', "
+            "'personal_dm_inbound_card') "
             "AND personal_dm_user_id IS NOT NULL AND group_id IS NULL)",
             name="ck_runs_target_scope",
         ),
@@ -160,6 +161,10 @@ class KnowledgeItem(Base):
             "OR (source_kind = 'manual' AND source_message_id IS NULL AND source_seq IS NULL)",
             name="ck_knowledge_items_source_pair",
         ),
+        CheckConstraint(
+            "client_key IS NULL OR client_key ~ '^[A-Za-z0-9._-]{1,128}$'",
+            name="ck_knowledge_items_client_key",
+        ),
         Index(
             "ix_knowledge_active_org_activity",
             "org_id",
@@ -167,6 +172,13 @@ class KnowledgeItem(Base):
             postgresql_where=text("superseded_by IS NULL AND removed_at IS NULL"),
         ),
         Index("ix_knowledge_group_source_msg", "group_id", "source_message_id"),
+        Index(
+            "uq_knowledge_items_group_client_key",
+            "group_id",
+            "client_key",
+            unique=True,
+            postgresql_where=text("client_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -188,6 +200,7 @@ class KnowledgeItem(Base):
     )
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     removed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    client_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -305,11 +318,31 @@ class Proposal(Base):
             "decided_variant IS NULL OR decided_variant IN ('publish', 'draft', 'execute')",
             name="ck_proposals_decided_variant",
         ),
+        CheckConstraint(
+            "origin IN ('self', 'member_request')",
+            name="ck_proposals_origin",
+        ),
         Index(
             "uq_proposals_active_owner",
             "owner_user_id",
             unique=True,
-            postgresql_where=text("status IN ('pending_approval', 'executing')"),
+            postgresql_where=text(
+                "origin = 'self' AND status IN ('pending_approval', 'executing')"
+            ),
+        ),
+        Index(
+            "uq_proposals_source_proposal_id",
+            "source_proposal_id",
+            unique=True,
+            postgresql_where=text("source_proposal_id IS NOT NULL"),
+        ),
+        Index(
+            "idx_proposals_member_request_open",
+            "requested_by_user_id",
+            "org_id",
+            postgresql_where=text(
+                "origin = 'member_request' AND status IN ('pending_approval', 'executing')"
+            ),
         ),
         Index("ix_proposals_owner_updated", "owner_user_id", "updated_at"),
         Index(
@@ -328,6 +361,11 @@ class Proposal(Base):
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'self'"))
+    requested_by_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_by_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_proposal_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     conversation_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
     org_id: Mapped[int] = mapped_column(Integer, nullable=False)
     org_name: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
