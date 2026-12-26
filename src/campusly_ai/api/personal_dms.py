@@ -10,16 +10,16 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.api.groups import require_scope
 from campusly_ai.auth.core_tokens import CoreClaims
-from campusly_ai.db.models import Group, PersonalDm, Proposal, ProposalRevision
+from campusly_ai.db.models import Group, PersonalDm
 from campusly_ai.execution.queue import cancel_pending_personal_dm_runs
-from campusly_ai.metrics import METRICS
+from campusly_ai.proposals.store import cancel_open_proposals_for_removed_dm
 
 router = APIRouter(prefix="/v1/personal-dms", tags=["Personal DMs"])
 
@@ -166,37 +166,7 @@ async def delete_personal_dm(
 
     async with session_factory() as session:
         async with session.begin():
-            open_proposals = list(
-                (
-                    await session.execute(
-                        select(Proposal)
-                        .where(
-                            Proposal.owner_user_id == user_id,
-                            Proposal.status == "pending_approval",
-                        )
-                        .with_for_update()
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for prop in open_proposals:
-                prop.status = "cancelled"
-                prop.decision = "cancel"
-                prop.decided_variant = None
-                prop.decided_at = now
-                prop.updated_at = now
-                await session.execute(
-                    update(ProposalRevision)
-                    .where(
-                        ProposalRevision.proposal_id == prop.id,
-                        ProposalRevision.revision == prop.current_revision,
-                        ProposalRevision.status == "pending_approval",
-                    )
-                    .values(status="cancelled")
-                )
-                METRICS.inc("campusly_ai_proposals_cancelled_total")
-
+            await cancel_open_proposals_for_removed_dm(session, user_id, now=now)
             await cancel_pending_personal_dm_runs(session, user_id, now=now)
             await session.execute(delete(PersonalDm).where(PersonalDm.user_id == user_id))
 

@@ -508,3 +508,183 @@ async def test_migration_0003_to_0004_upgrade_and_non_destructive_downgrade(
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
         await admin_engine.dispose()
+
+
+async def test_migration_0004_to_0005_upgrade_constraints_and_non_destructive_downgrade(
+    db_url: str,
+) -> None:
+    """Verify real PostgreSQL 0004 -> 0005 upgrade, narrowed partial unique index, and downgrade."""
+    parsed = make_url(db_url)
+    temp_db = f"campusly_ai_mig5_{uuid4().hex[:10]}"
+    admin_url = parsed.set(database="postgres")
+    temp_url = parsed.set(database=temp_db)
+    temp_url_str = temp_url.render_as_string(hide_password=False)
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", temp_url_str)
+
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
+
+        await asyncio.to_thread(command.upgrade, cfg, "0004_v2_personal_assistant")
+        temp_engine = create_async_engine(temp_url)
+        try:
+            dm_conv = uuid4()
+            grp_conv = uuid4()
+            self_prop_id = uuid4()
+            now = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+            async with temp_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO groups (id, org_id, conversation_id, agent_sub) "
+                        "VALUES ('grp-5', '12', :conv, 'org-12-assistant')"
+                    ),
+                    {"conv": grp_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO personal_dms (user_id, conversation_id, agent_sub) "
+                        "VALUES ('u-pres-5', :conv, 'pa-u-pres-5')"
+                    ),
+                    {"conv": dm_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO proposals "
+                        "(id, owner_user_id, conversation_id, org_id, kind, title, summary, "
+                        "expires_at) "
+                        "VALUES (:pid, 'u-pres-5', :conv, 12, 'create_activity_bundle', "
+                        "'Self Draft', '1 session', :now)"
+                    ),
+                    {"pid": self_prop_id, "conv": dm_conv, "now": now},
+                )
+
+            # Upgrade 0004 -> 0005 (head).
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+
+            async with temp_engine.begin() as conn:
+                origin_val = (
+                    await conn.execute(
+                        text("SELECT origin FROM proposals WHERE id = :pid"),
+                        {"pid": self_prop_id},
+                    )
+                ).scalar_one()
+                assert origin_val == "self"
+
+                # Multiple active member_request proposals coexist with active self proposal!
+                for idx in range(2):
+                    await conn.execute(
+                        text(
+                            "INSERT INTO proposals "
+                            "(id, owner_user_id, conversation_id, org_id, origin, "
+                            "requested_by_user_id, requested_by_name, request_reason, "
+                            "source_proposal_id, kind, title, summary, expires_at) "
+                            "VALUES (:pid, 'u-pres-5', :conv, 12, 'member_request', "
+                            "'u-mem-1', 'Alice', 'Please approve', :src, "
+                            "'publish_activity', 'Req', 'Summary', :now)"
+                        ),
+                        {
+                            "pid": uuid4(),
+                            "conv": dm_conv,
+                            "src": f"src-prop-{idx}",
+                            "now": now,
+                        },
+                    )
+
+                # Knowledge client_key unique index + format check work.
+                await conn.execute(
+                    text(
+                        "INSERT INTO knowledge_items "
+                        "(org_id, group_id, topic, statement, status, source_kind, "
+                        "author_sub, stated_at, client_key) "
+                        "VALUES ('12', 'grp-5', 'Venue', 'Room B201', 'answer', 'manual', "
+                        "'human:u-pres-5', :now, 'notice-kb-valid-1')"
+                    ),
+                    {"now": now},
+                )
+
+                # personal_dm_inbound_card run kind works with personal_dm_user_id set.
+                await conn.execute(
+                    text(
+                        "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                        "sender, payload, status, not_before) "
+                        "VALUES (NULL, 'u-pres-5', 'personal_dm_inbound_card', 'card-1', "
+                        "'core', '{}'::jsonb, 'pending', :now)"
+                    ),
+                    {"now": now},
+                )
+
+            # Second active 'self' proposal for same owner is STILL blocked!
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO proposals "
+                            "(id, owner_user_id, conversation_id, org_id, origin, kind, "
+                            "title, summary, expires_at) "
+                            "VALUES (:pid, 'u-pres-5', :conv, 12, 'self', 'publish_activity', "
+                            "'Dup Self', 'Dup', :now)"
+                        ),
+                        {"pid": uuid4(), "conv": dm_conv, "now": now},
+                    )
+
+            # Colon in knowledge client_key rejected by check constraint.
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO knowledge_items "
+                            "(org_id, group_id, topic, statement, status, source_kind, "
+                            "author_sub, stated_at, client_key) "
+                            "VALUES ('12', 'grp-5', 'Bad', 'Colon', 'answer', 'manual', "
+                            "'human:u-pres-5', :now, 'bad:colon')"
+                        ),
+                        {"now": now},
+                    )
+
+            # Duplicate (group_id, client_key) rejected by partial unique index.
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO knowledge_items "
+                            "(org_id, group_id, topic, statement, status, source_kind, "
+                            "author_sub, stated_at, client_key) "
+                            "VALUES ('12', 'grp-5', 'Dup', 'Dup', 'answer', 'manual', "
+                            "'human:u-pres-5', :now, 'notice-kb-valid-1')"
+                        ),
+                        {"now": now},
+                    )
+
+            # Non-destructive downgrade refuses while V3-M2 data exists!
+            with pytest.raises((IntegrityError, DBAPIError)):
+                await asyncio.to_thread(command.downgrade, cfg, "0004_v2_personal_assistant")
+
+            # Clearing V3-M2 rows allows clean downgrade & re-upgrade on disposable DBs.
+            async with temp_engine.begin() as conn:
+                await conn.execute(text("DELETE FROM runs WHERE kind = 'personal_dm_inbound_card'"))
+                await conn.execute(text("DELETE FROM proposals WHERE origin = 'member_request'"))
+                await conn.execute(
+                    text(
+                        "UPDATE knowledge_items SET client_key = NULL WHERE client_key IS NOT NULL"
+                    )
+                )
+
+            await asyncio.to_thread(command.downgrade, cfg, "0004_v2_personal_assistant")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+        finally:
+            await temp_engine.dispose()
+    finally:
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": temp_db},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
+        await admin_engine.dispose()

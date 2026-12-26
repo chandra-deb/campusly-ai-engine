@@ -16,6 +16,10 @@ from campusly_ai.core.v2_models import (
     OrganizerActivityDetail,
     OrganizerOrgContext,
     OrgAttendanceReport,
+    OrgGroupsListOut,
+    OrgMemberListOut,
+    OrgPowerAuditOut,
+    PowerCatalogOut,
     ProposalStatus,
     ProposalVariant,
     StudentSearchResult,
@@ -171,6 +175,36 @@ class PersonalAssistantTools(Protocol):
     ) -> OrgAttendanceReport: ...
 
     async def search_students(self, query: str, *, limit: int = 10) -> StudentSearchResult: ...
+
+    async def list_org_groups(self, org_id: int, *, limit: int = 25) -> OrgGroupsListOut: ...
+
+    async def list_org_escalations(
+        self,
+        org_id: int,
+        *,
+        group_id: str | None = None,
+        status: Literal["open", "closed", "all"] = "open",
+    ) -> dict[str, Any]: ...
+
+    async def list_group_knowledge(
+        self,
+        org_id: int,
+        *,
+        group_id: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def list_org_members(self, org_id: int) -> OrgMemberListOut: ...
+
+    async def get_org_power_audit(
+        self,
+        org_id: int,
+        *,
+        student_id: int | None = None,
+        limit: int = 20,
+    ) -> OrgPowerAuditOut: ...
+
+    async def get_power_catalog(self) -> PowerCatalogOut: ...
 
     async def validate_proposal(
         self,

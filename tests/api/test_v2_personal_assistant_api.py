@@ -1195,7 +1195,16 @@ async def test_proposal_detail_and_finalize_emit_revision_hydrated_entities(
                     .values(hydrated_entities={"students": [{"unexpected": "corrupt"}]})
                 )
 
-        empty_expected = {"activities": [], "sessions": [], "students": []}
+        empty_expected = {
+            "activities": [],
+            "sessions": [],
+            "students": [],
+            "groups": [],
+            "escalations": [],
+            "knowledge_items": [],
+            "org_members": [],
+            "presets": [],
+        }
         monkeypatch.setattr(
             logging.getLogger("campusly_ai.proposals.store"),
             "disabled",

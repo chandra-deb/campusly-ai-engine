@@ -12,8 +12,16 @@ from campusly_ai.agents.personal_models import (
     ReportMetric,
 )
 from campusly_ai.core.v2_models import (
+    AddOrgGroupLeaderAction,
+    AddOrgMemberAction,
+    AssignActingPresidentAction,
     AssignSessionVolunteersAction,
+    ProposalOrigin,
+    RemoveOrgMemberAction,
+    RevokeActingPresidentAction,
     StudentSearchItem,
+    UpdateOrgMemberPowersAction,
+    UpdateOrgMemberTitleAction,
     V2Action,
 )
 from campusly_ai.messaging.models import MAX_METADATA_BYTES, ChatMessage, validate_metadata
@@ -66,13 +74,18 @@ def _fit_metadata_budget(metadata: dict[str, Any]) -> dict[str, Any]:
         )
 
     if _byte_len(metadata) > MAX_METADATA_BYTES:
-        # Progressively trim suggestions, metrics, summary, and body while preserving pointers.
+        # Progressively trim suggestions, metrics, requester name, summary, and body
+        # while preserving card pointers.
         if "suggestions" in metadata and metadata["suggestions"]:
             metadata["suggestions"] = metadata["suggestions"][:2]
         if _byte_len(metadata) > MAX_METADATA_BYTES and "suggestions" in metadata:
             metadata["suggestions"] = []
         if _byte_len(metadata) > MAX_METADATA_BYTES and "metrics" in metadata:
             metadata["metrics"] = metadata["metrics"][:4]
+        if _byte_len(metadata) > MAX_METADATA_BYTES and isinstance(
+            metadata.get("requestedByName"), str
+        ):
+            metadata["requestedByName"] = _truncate(metadata["requestedByName"], 48)
         if _byte_len(metadata) > MAX_METADATA_BYTES and isinstance(metadata.get("summary"), str):
             metadata["summary"] = _truncate(metadata["summary"], 120)
         if _byte_len(metadata) > MAX_METADATA_BYTES and isinstance(metadata.get("body"), str):
@@ -91,6 +104,8 @@ def build_v2_proposal_metadata(
     proposal_kind: str,
     summary: str,
     suggestions: Sequence[PersonalSuggestion] = (),
+    origin: ProposalOrigin = "self",
+    requested_by_name: str | None = None,
 ) -> dict[str, Any]:
     """Build Messaging Schema v6-validated `metadata` v2 (`kind: 'proposal'`)."""
     metadata: dict[str, Any] = {
@@ -104,6 +119,10 @@ def build_v2_proposal_metadata(
         "summary": _truncate(summary, MAX_V2_SUMMARY_CHARS),
         "suggestions": _serialize_suggestions(suggestions),
     }
+    if origin == "member_request":
+        metadata["origin"] = "member_request"
+        if requested_by_name and requested_by_name.strip():
+            metadata["requestedByName"] = _truncate(requested_by_name, 80)
     return _fit_metadata_budget(metadata)
 
 
@@ -171,9 +190,24 @@ def check_ambiguous_volunteer_selection(
     university ID, exact full name, or numeric student_id. Otherwise returns `None`.
     """
     selected_ids: list[int] = []
+    has_volunteer_action = False
     for action in actions:
         if isinstance(action, AssignSessionVolunteersAction):
             selected_ids.extend(action.student_ids)
+            has_volunteer_action = True
+        elif isinstance(
+            action,
+            (
+                AddOrgMemberAction,
+                UpdateOrgMemberPowersAction,
+                UpdateOrgMemberTitleAction,
+                RemoveOrgMemberAction,
+                AssignActingPresidentAction,
+                RevokeActingPresidentAction,
+                AddOrgGroupLeaderAction,
+            ),
+        ):
+            selected_ids.append(action.student_id)
     if not selected_ids:
         return None
 
@@ -225,9 +259,10 @@ def check_ambiguous_volunteer_selection(
                     )
                     for c in candidates[:MAX_V2_SUGGESTIONS]
                 ]
+                target_phrase = "assign as volunteer" if has_volunteer_action else "select"
                 prompt = (
                     f'I found {len(candidates)} students matching "{query}". '
-                    "Tap the one you want to assign as volunteer:"
+                    f"Tap the one you want to {target_phrase}:"
                 )
                 return prompt, chips
 

@@ -27,6 +27,7 @@ AcademicLevelLiteral = Literal["BACHELOR", "MASTER", "PHD"]
 PlatformTypeLiteral = Literal["HACKERRANK", "LEETCODE", "CODEFORCES", "CODECHEF", "CUSTOM"]
 
 ProposalVariant = Literal["publish", "draft", "execute"]
+ProposalOrigin = Literal["self", "member_request"]
 ProposalStatus = Literal[
     "pending_approval",
     "superseded",
@@ -38,12 +39,145 @@ ProposalStatus = Literal[
 ]
 
 _VALID_DEPARTMENTS: frozenset[str] = frozenset({"CST", "IET", "AI", "EIE", "OTHERS"})
+_MAX_NOTICE_TITLE_BYTES = 360
+_MAX_WIRE_TEXT_BYTES = 7600
+_MAX_REASON_BYTES = 1500
+_DERIVED_PA_POWER = "personal_assistant.use"
+
+# Lockstep with CAMS `app/services/power_catalog.py`
+_VALID_OPERATIONAL_POWERS: frozenset[str] = frozenset(
+    {
+        "activity.read_internal",
+        "activity.create",
+        "activity.edit",
+        "activity.publish",
+        "attendance.read_stats",
+        "attendance.manage",
+        "volunteer.manage",
+        "registration.read",
+        "registration.review",
+        "group_assistant.manage",
+        "group_notice.send",
+    }
+)
+_VALID_POWER_PRESETS: frozenset[str] = frozenset(
+    {
+        "event_ops",
+        "applications_reviewer",
+        "activity_drafter",
+        "event_manager",
+    }
+)
 
 
 def _ensure_utc(dt: datetime, field_name: str) -> datetime:
-    if dt.tzinfo is None:
+    if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"'{field_name}' must be timezone-aware")
     return dt.astimezone(UTC)
+
+
+def _validate_uuid_str(value: str, field_name: str) -> str:
+    try:
+        return str(UUID(value.strip()))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(f"'{field_name}' must be a valid UUID string") from exc
+
+
+def _validate_distinct_uuids(
+    values: Sequence[str],
+    field_name: str,
+    *,
+    min_len: int = 1,
+    max_len: int = 10,
+) -> list[str]:
+    if not (min_len <= len(values) <= max_len):
+        raise ValueError(f"'{field_name}' must contain between {min_len} and {max_len} UUIDs")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        uid = _validate_uuid_str(raw, field_name)
+        if uid in seen:
+            raise ValueError(f"Duplicate UUID {uid!r} in '{field_name}'")
+        seen.add(uid)
+        cleaned.append(uid)
+    return cleaned
+
+
+def _clean_non_blank(
+    value: str,
+    field_name: str,
+    *,
+    min_len: int = 1,
+    max_len: int | None = None,
+    max_bytes: int | None = None,
+) -> str:
+    trimmed = value.strip()
+    if len(trimmed) < min_len:
+        raise ValueError(f"'{field_name}' must not be blank")
+    if max_len is not None and len(trimmed) > max_len:
+        raise ValueError(f"'{field_name}' must be at most {max_len} characters")
+    if max_bytes is not None and len(trimmed.encode("utf-8")) > max_bytes:
+        raise ValueError(f"'{field_name}' exceeds {max_bytes} UTF-8 bytes")
+    return trimmed
+
+
+def _clean_optional_non_blank(
+    value: str | None,
+    field_name: str,
+    *,
+    max_len: int | None = None,
+    max_bytes: int | None = None,
+) -> str | None:
+    if value is None:
+        return None
+    return _clean_non_blank(value, field_name, min_len=1, max_len=max_len, max_bytes=max_bytes)
+
+
+def _clean_optional_display_title(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not trimmed:
+        return None
+    if len(trimmed) > 64:
+        raise ValueError("'display_title' must be at most 64 characters")
+    return trimmed
+
+
+def _validate_power_preset(value: str | None) -> str | None:
+    cleaned = _clean_optional_non_blank(value, "preset_id", max_len=64)
+    if cleaned is None:
+        return None
+    if cleaned not in _VALID_POWER_PRESETS:
+        raise ValueError(f"Unknown power preset {cleaned!r}")
+    return cleaned
+
+
+def _validate_grantable_powers(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        p = raw.strip()
+        if not p:
+            raise ValueError("power IDs must not be blank")
+        if p == _DERIVED_PA_POWER:
+            raise ValueError(f"'{_DERIVED_PA_POWER}' is a derived power and cannot be granted")
+        if p not in _VALID_OPERATIONAL_POWERS:
+            raise ValueError(f"Unknown operational power {p!r}")
+        if p in seen:
+            raise ValueError(f"Duplicate power {p!r} in 'powers'")
+        seen.add(p)
+        cleaned.append(p)
+    return cleaned
+
+
+def format_notice_wire_text(title: str | None, text: str) -> str:
+    """Build canonical plain-text wire body matching `core-command-center-v3-m2.md` §2."""
+    if title:
+        return f"**{title}**\n\n{text}"
+    return text
 
 
 def _normalize_departments(values: Sequence[str]) -> list[str]:
@@ -542,6 +676,481 @@ class RemoveSessionVolunteerAction(BaseModel):
     student_id: int = Field(..., ge=1)
 
 
+# ------------------------------------------------------------------
+# 15 New V3-M2 Command Center Actions (`extra="forbid"`)
+# ------------------------------------------------------------------
+
+
+class PostGroupNoticeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["post_group_notice"]
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+    title: str | None = Field(default=None, max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    save_as_knowledge: bool = False
+    knowledge_topic: str | None = Field(default=None, max_length=120)
+    knowledge_statement: str | None = Field(default=None, max_length=1000)
+    knowledge_activity_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+
+    @model_validator(mode="after")
+    def _validate_notice(self) -> PostGroupNoticeAction:
+        self.title = _clean_optional_non_blank(
+            self.title, "title", max_len=120, max_bytes=_MAX_NOTICE_TITLE_BYTES
+        )
+        self.text = _clean_non_blank(self.text, "text", min_len=1, max_len=2000)
+        wire = format_notice_wire_text(self.title, self.text)
+        if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+            raise ValueError(f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes")
+        self.knowledge_topic = _clean_optional_non_blank(
+            self.knowledge_topic, "knowledge_topic", max_len=120
+        )
+        self.knowledge_statement = _clean_optional_non_blank(
+            self.knowledge_statement, "knowledge_statement", max_len=1000
+        )
+        if not self.save_as_knowledge and (
+            self.knowledge_topic is not None
+            or self.knowledge_statement is not None
+            or self.knowledge_activity_id is not None
+        ):
+            raise ValueError(
+                "knowledge_topic, knowledge_statement, and knowledge_activity_id must be "
+                "omitted or null when save_as_knowledge is false"
+            )
+        return self
+
+
+class AnswerGroupEscalationAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["answer_group_escalation"]
+    group_id: str
+    escalation_id: int = Field(..., ge=1)
+    reply_text: str = Field(..., min_length=1, max_length=2000)
+    post_reply_to_group: bool = True
+    save_to_knowledge: bool = True
+    knowledge_topic: str | None = Field(default=None, max_length=120)
+    knowledge_statement: str | None = Field(default=None, max_length=1000)
+    knowledge_activity_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("group_id")
+    @classmethod
+    def _val_gid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "group_id")
+
+    @model_validator(mode="after")
+    def _validate_answer(self) -> AnswerGroupEscalationAction:
+        self.reply_text = _clean_non_blank(
+            self.reply_text,
+            "reply_text",
+            min_len=1,
+            max_len=2000,
+            max_bytes=_MAX_WIRE_TEXT_BYTES,
+        )
+        self.knowledge_topic = _clean_optional_non_blank(
+            self.knowledge_topic, "knowledge_topic", max_len=120
+        )
+        self.knowledge_statement = _clean_optional_non_blank(
+            self.knowledge_statement, "knowledge_statement", max_len=1000
+        )
+        if not self.save_to_knowledge and (
+            self.knowledge_topic is not None
+            or self.knowledge_statement is not None
+            or self.knowledge_activity_id is not None
+        ):
+            raise ValueError(
+                "knowledge_topic, knowledge_statement, and knowledge_activity_id must be "
+                "omitted or null when save_to_knowledge is false"
+            )
+        return self
+
+
+class ResolveGroupConflictAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["resolve_group_conflict"]
+    group_id: str
+    conflict_id: int = Field(..., ge=1)
+    resolution_action: Literal["choose_item", "confirm_core"]
+    winning_item_id: int | None = Field(default=None, ge=1)
+    post_clarification_to_group: bool = False
+    clarification_text: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("group_id")
+    @classmethod
+    def _val_gid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "group_id")
+
+    @model_validator(mode="after")
+    def _validate_conflict(self) -> ResolveGroupConflictAction:
+        if self.resolution_action == "choose_item":
+            if self.winning_item_id is None:
+                raise ValueError("winning_item_id is required when resolution_action='choose_item'")
+        elif self.winning_item_id is not None:
+            raise ValueError(
+                "winning_item_id must be omitted when resolution_action='confirm_core'"
+            )
+
+        if self.post_clarification_to_group:
+            if self.clarification_text is None:
+                raise ValueError(
+                    "clarification_text is required when post_clarification_to_group is true"
+                )
+            self.clarification_text = _clean_non_blank(
+                self.clarification_text,
+                "clarification_text",
+                min_len=1,
+                max_len=2000,
+                max_bytes=_MAX_WIRE_TEXT_BYTES,
+            )
+        elif self.clarification_text is not None:
+            raise ValueError(
+                "clarification_text must be omitted or null when "
+                "post_clarification_to_group is false"
+            )
+        return self
+
+
+class DismissGroupEscalationAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["dismiss_group_escalation"]
+    group_id: str
+    escalation_id: int = Field(..., ge=1)
+
+    @field_validator("group_id")
+    @classmethod
+    def _val_gid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "group_id")
+
+
+class AddGroupKnowledgeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["add_group_knowledge"]
+    group_ids: list[str] = Field(..., min_length=1, max_length=10)
+    topic: str = Field(..., min_length=1, max_length=120)
+    statement: str = Field(..., min_length=1, max_length=1000)
+    status: Literal["answer", "pending"] = "answer"
+    activity_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("group_ids")
+    @classmethod
+    def _val_gids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "group_ids", min_len=1, max_len=10)
+
+    @model_validator(mode="after")
+    def _clean(self) -> AddGroupKnowledgeAction:
+        self.topic = _clean_non_blank(self.topic, "topic", min_len=1, max_len=120)
+        self.statement = _clean_non_blank(self.statement, "statement", min_len=1, max_len=1000)
+        return self
+
+
+class UpdateGroupKnowledgeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_group_knowledge"]
+    group_id: str
+    item_id: int = Field(..., ge=1)
+    topic: str | None = Field(default=None, max_length=120)
+    statement: str | None = Field(default=None, max_length=1000)
+    status: Literal["answer", "pending"] | None = None
+    activity_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("group_id")
+    @classmethod
+    def _val_gid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "group_id")
+
+    @model_validator(mode="after")
+    def _validate_patch(self) -> UpdateGroupKnowledgeAction:
+        mutable = {"topic", "statement", "status", "activity_id"}
+        if not (self.model_fields_set & mutable):
+            raise ValueError("At least one of topic, statement, status, or activity_id is required")
+        if "topic" in self.model_fields_set:
+            if self.topic is None:
+                raise ValueError("'topic' cannot be null")
+            self.topic = _clean_non_blank(self.topic, "topic", min_len=1, max_len=120)
+        if "statement" in self.model_fields_set:
+            if self.statement is None:
+                raise ValueError("'statement' cannot be null")
+            self.statement = _clean_non_blank(self.statement, "statement", min_len=1, max_len=1000)
+        if "status" in self.model_fields_set and self.status is None:
+            raise ValueError("'status' cannot be null")
+        return self
+
+
+class RemoveGroupKnowledgeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["remove_group_knowledge"]
+    group_id: str
+    item_id: int = Field(..., ge=1)
+
+    @field_validator("group_id")
+    @classmethod
+    def _val_gid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "group_id")
+
+
+class AddOrgMemberAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["add_org_member"]
+    student_id: int = Field(..., ge=1)
+    display_title: str | None = Field(default=None, max_length=64)
+    preset_id: str | None = Field(default=None, max_length=64)
+    powers: list[str] | None = None
+    expires_at: datetime | None = None
+
+    @field_validator("display_title")
+    @classmethod
+    def _val_title(cls, v: str | None) -> str | None:
+        return _clean_optional_display_title(v)
+
+    @field_validator("preset_id")
+    @classmethod
+    def _val_preset(cls, v: str | None) -> str | None:
+        return _validate_power_preset(v)
+
+    @field_validator("powers")
+    @classmethod
+    def _val_powers(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_grantable_powers(v)
+
+    @field_validator("expires_at")
+    @classmethod
+    def _val_expires(cls, v: datetime | None) -> datetime | None:
+        return _ensure_utc(v, "expires_at") if v is not None else None
+
+    @model_validator(mode="after")
+    def _check_exclusive(self) -> AddOrgMemberAction:
+        if self.preset_id is not None and self.powers is not None:
+            raise ValueError("Cannot provide both 'preset_id' and 'powers'")
+        return self
+
+
+class UpdateOrgMemberPowersAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_org_member_powers"]
+    student_id: int = Field(..., ge=1)
+    mode: Literal["replace", "add", "revoke"] = "replace"
+    preset_id: str | None = Field(default=None, max_length=64)
+    powers: list[str] | None = None
+    expires_at: datetime | None = None
+
+    @field_validator("preset_id")
+    @classmethod
+    def _val_preset(cls, v: str | None) -> str | None:
+        return _validate_power_preset(v)
+
+    @field_validator("powers")
+    @classmethod
+    def _val_powers(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_grantable_powers(v)
+
+    @field_validator("expires_at")
+    @classmethod
+    def _val_expires(cls, v: datetime | None) -> datetime | None:
+        return _ensure_utc(v, "expires_at") if v is not None else None
+
+    @model_validator(mode="after")
+    def _check_mode_matrix(self) -> UpdateOrgMemberPowersAction:
+        if self.mode == "replace":
+            if (self.preset_id is None) == (self.powers is None):
+                raise ValueError("mode='replace' requires exactly one of 'preset_id' or 'powers'")
+        elif self.mode == "add":
+            if (self.preset_id is None) == (self.powers is None):
+                raise ValueError("mode='add' requires exactly one of 'preset_id' or 'powers'")
+            if self.powers is not None and len(self.powers) < 1:
+                raise ValueError("mode='add' with 'powers' requires at least 1 power")
+        else:
+            if self.powers is None or len(self.powers) < 1:
+                raise ValueError("mode='revoke' requires non-empty 'powers'")
+            if self.preset_id is not None:
+                raise ValueError("mode='revoke' cannot specify 'preset_id'")
+            if self.expires_at is not None:
+                raise ValueError("mode='revoke' cannot specify 'expires_at'")
+        return self
+
+
+class UpdateOrgMemberTitleAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_org_member_title"]
+    student_id: int = Field(..., ge=1)
+    display_title: str | None = Field(..., max_length=64)
+
+    @field_validator("display_title")
+    @classmethod
+    def _val_title(cls, v: str | None) -> str | None:
+        return _clean_optional_display_title(v)
+
+
+class RemoveOrgMemberAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["remove_org_member"]
+    student_id: int = Field(..., ge=1)
+
+
+class AssignActingPresidentAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["assign_acting_president"]
+    student_id: int = Field(..., ge=1)
+
+
+class RevokeActingPresidentAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["revoke_acting_president"]
+    student_id: int = Field(..., ge=1)
+
+
+class AddOrgGroupLeaderAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["add_org_group_leader"]
+    student_id: int = Field(..., ge=1)
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+
+
+class PublishActivityRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["publish_activity"]
+    activity_id: int = Field(..., ge=1)
+    expected_version: str = Field(..., min_length=1, max_length=64)
+    create_group: bool = True
+
+    @field_validator("expected_version")
+    @classmethod
+    def _val_ver(cls, v: str) -> str:
+        return _clean_non_blank(v, "expected_version", min_len=1, max_len=64)
+
+
+class GrantPowerRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["grant_org_member_powers"]
+    preset_id: str | None = Field(default=None, max_length=64)
+    powers: list[str] | None = None
+    expires_at: datetime | None = None
+
+    @field_validator("preset_id")
+    @classmethod
+    def _val_preset(cls, v: str | None) -> str | None:
+        return _validate_power_preset(v)
+
+    @field_validator("powers")
+    @classmethod
+    def _val_powers(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_grantable_powers(v)
+
+    @field_validator("expires_at")
+    @classmethod
+    def _val_expires(cls, v: datetime | None) -> datetime | None:
+        return _ensure_utc(v, "expires_at") if v is not None else None
+
+    @model_validator(mode="after")
+    def _check_add_rules(self) -> GrantPowerRequestPayload:
+        if (self.preset_id is None) == (self.powers is None):
+            raise ValueError("Provide exactly one of 'preset_id' or 'powers'")
+        if self.powers is not None and len(self.powers) < 1:
+            raise ValueError("'powers' must contain at least 1 power")
+        return self
+
+
+class GroupLeaderRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["add_org_group_leader"]
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+
+
+class PostNoticeRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["post_group_notice"]
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+    title: str | None = Field(default=None, max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    save_as_knowledge: bool = False
+    knowledge_topic: str | None = Field(default=None, max_length=120)
+    knowledge_statement: str | None = Field(default=None, max_length=1000)
+    knowledge_activity_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+
+    @model_validator(mode="after")
+    def _validate_notice(self) -> PostNoticeRequestPayload:
+        self.title = _clean_optional_non_blank(
+            self.title, "title", max_len=120, max_bytes=_MAX_NOTICE_TITLE_BYTES
+        )
+        self.text = _clean_non_blank(self.text, "text", min_len=1, max_len=2000)
+        wire = format_notice_wire_text(self.title, self.text)
+        if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+            raise ValueError(f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes")
+        self.knowledge_topic = _clean_optional_non_blank(
+            self.knowledge_topic, "knowledge_topic", max_len=120
+        )
+        self.knowledge_statement = _clean_optional_non_blank(
+            self.knowledge_statement, "knowledge_statement", max_len=1000
+        )
+        if not self.save_as_knowledge and (
+            self.knowledge_topic is not None
+            or self.knowledge_statement is not None
+            or self.knowledge_activity_id is not None
+        ):
+            raise ValueError(
+                "knowledge_topic, knowledge_statement, and knowledge_activity_id must be "
+                "omitted or null when save_as_knowledge is false"
+            )
+        return self
+
+
+MemberRequestInnerAction = Annotated[
+    PublishActivityRequestPayload
+    | GrantPowerRequestPayload
+    | GroupLeaderRequestPayload
+    | PostNoticeRequestPayload,
+    Field(discriminator="type"),
+]
+
+
+class SubmitPresidentRequestAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["submit_president_request"]
+    reason: str = Field(..., min_length=1, max_length=500)
+    requested_action: MemberRequestInnerAction
+
+    @field_validator("reason")
+    @classmethod
+    def _val_reason(cls, v: str) -> str:
+        return _clean_non_blank(v, "reason", min_len=1, max_len=500, max_bytes=_MAX_REASON_BYTES)
+
+
 V2Action = Annotated[
     CreateActivityBundleAction
     | UpdateActivityAction
@@ -554,18 +1163,49 @@ V2Action = Annotated[
     | ActivateAttendanceWindowAction
     | DeactivateAttendanceWindowAction
     | AssignSessionVolunteersAction
-    | RemoveSessionVolunteerAction,
+    | RemoveSessionVolunteerAction
+    | PostGroupNoticeAction
+    | AnswerGroupEscalationAction
+    | ResolveGroupConflictAction
+    | DismissGroupEscalationAction
+    | AddGroupKnowledgeAction
+    | UpdateGroupKnowledgeAction
+    | RemoveGroupKnowledgeAction
+    | AddOrgMemberAction
+    | UpdateOrgMemberPowersAction
+    | UpdateOrgMemberTitleAction
+    | RemoveOrgMemberAction
+    | AssignActingPresidentAction
+    | RevokeActingPresidentAction
+    | AddOrgGroupLeaderAction
+    | SubmitPresidentRequestAction,
     Field(discriminator="type"),
 ]
 
 _V2_ACTION_ADAPTER: TypeAdapter[V2Action] = TypeAdapter(V2Action)
 
+SOLE_ACTION_TYPES: frozenset[str] = frozenset(
+    {"create_activity_bundle", "post_group_notice", "submit_president_request"}
+)
+EXTERNAL_GROUP_OPS_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        "answer_group_escalation",
+        "resolve_group_conflict",
+        "dismiss_group_escalation",
+        "add_group_knowledge",
+        "update_group_knowledge",
+        "remove_group_knowledge",
+        "add_org_group_leader",
+    }
+)
+
 
 def serialize_v2_action(action: V2Action) -> dict[str, Any]:
     """Serialize one typed V2Action to canonical JSON-compatible dict for Core & C7 hashing.
 
-    Crucially uses `exclude_unset=True` on `UpdateActivityAction.patch` so unset fields are
-    omitted rather than serialized as nulls that would violate Core's `ActivityUpdateRequest`.
+    Crucially uses `exclude_unset=True` on `UpdateActivityAction.patch` and
+    `UpdateGroupKnowledgeAction` so unset fields are omitted while explicit `null` values
+    (such as `activity_id: null` to clear a knowledge link) are preserved deterministically.
     """
     if isinstance(action, UpdateActivityAction):
         return {
@@ -574,26 +1214,40 @@ def serialize_v2_action(action: V2Action) -> dict[str, Any]:
             "expected_version": action.expected_version,
             "patch": action.patch.model_dump(mode="json", exclude_unset=True),
         }
+    if isinstance(action, UpdateGroupKnowledgeAction):
+        dumped = action.model_dump(mode="json", exclude_unset=True)
+        dumped["type"] = "update_group_knowledge"
+        dumped["group_id"] = action.group_id
+        dumped["item_id"] = action.item_id
+        return dumped
     return action.model_dump(mode="json")
 
 
 def canonicalize_v2_actions(
     actions: Sequence[V2Action | dict[str, Any]],
 ) -> tuple[list[V2Action], list[dict[str, Any]]]:
-    """Validate 1..10 actions (enforcing bundle rules) and return `(typed, canonical_dicts)`."""
+    """Validate 1..10 actions (enforcing V2 + V3-M2 bundle rules) and return `(typed, dicts)`."""
     if not (1 <= len(actions) <= 10):
         raise ValueError("Proposal must contain between 1 and 10 actions")
     typed: list[V2Action] = []
     for raw in actions:
-        if isinstance(raw, BaseModel):
-            action = _V2_ACTION_ADAPTER.validate_python(raw)
-        else:
-            action = _V2_ACTION_ADAPTER.validate_python(raw)
+        action = _V2_ACTION_ADAPTER.validate_python(raw)
         typed.append(action)
 
-    has_create_bundle = any(isinstance(a, CreateActivityBundleAction) for a in typed)
-    if has_create_bundle and len(typed) != 1:
-        raise ValueError("create_activity_bundle must be the sole action in a proposal")
+    for sole_type in SOLE_ACTION_TYPES:
+        if any(a.type == sole_type for a in typed) and len(typed) != 1:
+            raise ValueError(f"{sole_type} must be the sole action in a proposal")
+
+    has_external = any(a.type in EXTERNAL_GROUP_OPS_ACTION_TYPES for a in typed)
+    has_core_db = any(
+        a.type not in EXTERNAL_GROUP_OPS_ACTION_TYPES and a.type not in SOLE_ACTION_TYPES
+        for a in typed
+    )
+    if has_external and has_core_db:
+        raise ValueError(
+            "mixed_execution_bundle: cannot mix Core DB actions with external group/messaging "
+            "actions in one proposal"
+        )
 
     serialized = [serialize_v2_action(a) for a in typed]
     return typed, serialized
@@ -613,6 +1267,138 @@ class OrganizerOrgContext(BaseModel):
     is_acting: bool
     display_title: str | None = None
     powers: list[str]
+    can_manage_members: bool = False
+    can_manage_acting_presidents: bool = False
+
+
+class OrgGroupSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str
+    conversation_id: str
+    name: str
+    activity_id: int | None = None
+    assistant_enabled: bool
+    linked_activity_ids: list[int] = Field(default_factory=list)
+    member_count: int | None = None
+    caller_is_member: bool
+    caller_role: Literal["manager", "member"] | None = None
+    can_post_notice: bool
+    can_manage_assistant: bool
+    membership_lookup_failed: bool = False
+
+
+class OrgGroupsListOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org_id: int
+    groups: list[OrgGroupSummaryOut] = Field(default_factory=list)
+
+
+class PowerCatalogItemOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    category: str
+    label: str
+    description: str
+    implies: list[str] = Field(default_factory=list)
+    risk_level: Literal["low", "medium", "high"]
+
+
+class PowerPresetOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str
+    description: str
+    direct_powers: list[str] = Field(default_factory=list)
+    effective_powers: list[str] = Field(default_factory=list)
+
+
+class PowerCatalogOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    powers: list[PowerCatalogItemOut] = Field(default_factory=list)
+    presets: list[PowerPresetOut] = Field(default_factory=list)
+
+
+class OrgPresidentSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    student_id: int
+    university_id: str
+    name: str
+    display_title: str | None = None
+    assigned_at: datetime | None = None
+
+
+class ActingPresidentDetailOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    student_id: int
+    university_id: str
+    name: str
+    assigned_by_user_id: str | None = None
+    assigned_at: datetime | None = None
+
+
+class MemberPowerGrantItemOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    power: str
+    granted_at: datetime
+    expires_at: datetime | None = None
+
+
+class OrgMemberDetailOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    student_id: int
+    university_id: str
+    name: str
+    department: str
+    year: int
+    display_title: str | None = None
+    is_also_acting_president: bool = False
+    assigned_at: datetime | None = None
+    direct_powers: list[MemberPowerGrantItemOut] = Field(default_factory=list)
+    effective_powers: list[str] = Field(default_factory=list)
+
+
+class OrgMemberListOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org_id: int
+    can_manage_members: bool
+    president: OrgPresidentSummaryOut | None = None
+    acting_presidents: list[ActingPresidentDetailOut] = Field(default_factory=list)
+    members: list[OrgMemberDetailOut] = Field(default_factory=list)
+
+
+class OrgPowerAuditEntryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    student_id: int
+    student_name: str
+    university_id: str
+    power: str
+    granted_by_user_id: str | None = None
+    granted_by_name: str | None = None
+    granted_at: datetime
+    expires_at: datetime | None = None
+    revoked_by_user_id: str | None = None
+    revoked_by_name: str | None = None
+    revoked_at: datetime | None = None
+    revoke_reason: str | None = None
+
+
+class OrgPowerAuditOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org_id: int
+    entries: list[OrgPowerAuditEntryOut] = Field(default_factory=list)
 
 
 class OrganizerContext(BaseModel):
@@ -828,12 +1614,69 @@ class HydratedSession(BaseModel):
     location: str | None = None
 
 
+class HydratedGroupOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str
+    conversation_id: str
+    name: str
+    activity_id: int | None = None
+    assistant_enabled: bool
+    member_count: int | None = None
+
+
+class HydratedEscalationOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    group_id: str
+    conversation_id: str
+    kind: Literal["question", "conflict"]
+    topic: str
+    summary: str
+    message_seq: int | None = None
+
+
+class HydratedKnowledgeOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    group_id: str
+    conversation_id: str
+    topic: str
+    statement: str
+
+
+class HydratedOrgMemberOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    student_id: int
+    display_title: str | None = None
+    is_acting_president: bool = False
+    direct_powers: list[str] = Field(default_factory=list)
+    effective_powers: list[str] = Field(default_factory=list)
+
+
+class HydratedPowerPresetOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str
+    direct_powers: list[str] = Field(default_factory=list)
+    effective_powers: list[str] = Field(default_factory=list)
+
+
 class HydratedEntities(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     activities: list[HydratedActivity] = Field(default_factory=list)
     sessions: list[HydratedSession] = Field(default_factory=list)
     students: list[StudentSearchItem] = Field(default_factory=list)
+    groups: list[HydratedGroupOut] = Field(default_factory=list)
+    escalations: list[HydratedEscalationOut] = Field(default_factory=list)
+    knowledge_items: list[HydratedKnowledgeOut] = Field(default_factory=list)
+    org_members: list[HydratedOrgMemberOut] = Field(default_factory=list)
+    presets: list[HydratedPowerPresetOut] = Field(default_factory=list)
 
 
 class ValidateProposalResult(BaseModel):
@@ -868,6 +1711,29 @@ class ProposalDecisionSummaryOut(BaseModel):
     decided_at: datetime
 
 
+class GroupDeliveryItemOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str
+    conversation_id: str
+    name: str
+    message_id: str | None = None
+    seq: int | None = None
+    knowledge_saved: bool | None = None
+    knowledge_item_id: int | None = None
+    knowledge_error: str | None = None
+
+
+class GroupDeliveryErrorOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str
+    conversation_id: str
+    name: str
+    error_code: str
+    error: str
+
+
 class ProposalExecutionResultOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -878,6 +1744,14 @@ class ProposalExecutionResultOut(BaseModel):
     created_window_ids: list[int] = Field(default_factory=list)
     assigned_volunteer_student_ids: list[int] = Field(default_factory=list)
     group_conversation_id: str | None = None
+    delivered_groups: list[GroupDeliveryItemOut] = Field(default_factory=list)
+    failed_groups: list[GroupDeliveryErrorOut] = Field(default_factory=list)
+    affected_student_ids: list[int] = Field(default_factory=list)
+    closed_escalation_ids: list[int] = Field(default_factory=list)
+    closed_conflict_ids: list[int] = Field(default_factory=list)
+    knowledge_item_ids: list[int] = Field(default_factory=list)
+    handed_off_proposal_id: str | None = None
+    follow_up_suggestions: list[str] = Field(default_factory=list, max_length=3)
 
 
 class ProposalErrorOut(BaseModel):
@@ -896,6 +1770,10 @@ class ProposalDetailOut(BaseModel):
     org_name: str
     revision: int
     status: ProposalStatus
+    origin: ProposalOrigin = "self"
+    requested_by_user_id: str | None = None
+    requested_by_name: str | None = None
+    request_reason: str | None = None
     kind: str
     title: str
     summary: str
@@ -926,6 +1804,10 @@ class BeginDecisionOut(BaseModel):
     org_id: int
     revision: int
     status: ProposalStatus
+    origin: ProposalOrigin = "self"
+    requested_by_user_id: str | None = None
+    requested_by_name: str | None = None
+    request_reason: str | None = None
     decision: Literal["approve", "cancel"]
     variant: ProposalVariant | None = None
     content_hash: str | None = None

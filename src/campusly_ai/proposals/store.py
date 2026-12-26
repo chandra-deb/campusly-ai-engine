@@ -9,7 +9,7 @@ from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.core.v2_models import (
@@ -20,20 +20,31 @@ from campusly_ai.core.v2_models import (
     ProposalDetailOut,
     ProposalErrorOut,
     ProposalExecutionResultOut,
+    ProposalOrigin,
     ProposalStatus,
     ProposalVariant,
+    canonicalize_v2_actions,
     compute_proposal_content_hash,
 )
 from campusly_ai.db.models import PersonalDm, Proposal, ProposalRevision
-from campusly_ai.execution.queue import enqueue_personal_dm_confirmation
+from campusly_ai.execution.queue import (
+    enqueue_personal_dm_confirmation,
+    enqueue_personal_dm_inbound_card,
+)
 from campusly_ai.metrics import METRICS
 from campusly_ai.proposals.diff import compute_changes_from_previous
 
 logger = logging.getLogger(__name__)
 
+MEMBER_REQUEST_OPEN_LIMIT = 5
+
 
 class ProposalNotFoundError(Exception):
     """Proposal does not exist or belongs to another organizer (`404 proposal_not_found`)."""
+
+
+class PersonalDmNotFoundError(Exception):
+    """Target owner does not have a registered PersonalDm (`404 personal_dm_not_found`)."""
 
 
 class ProposalExecutingError(Exception):
@@ -56,6 +67,17 @@ class ProposalValidationError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _extract_source_proposal_uuid(source_proposal_id: str | None) -> str | None:
+    """Extract canonical member source proposal UUID prefix from `<uuid>:<revision>`."""
+    if not source_proposal_id:
+        return None
+    prefix = source_proposal_id.split(":", 1)[0].strip()
+    try:
+        return str(UUID(prefix))
+    except (ValueError, TypeError):
+        return None
 
 
 def proposal_to_detail_out(
@@ -120,6 +142,10 @@ def proposal_to_detail_out(
         org_name=proposal.org_name,
         revision=rev.revision,
         status=effective_status,
+        origin=cast(ProposalOrigin, proposal.origin),
+        requested_by_user_id=proposal.requested_by_user_id,
+        requested_by_name=proposal.requested_by_name,
+        request_reason=proposal.request_reason,
         kind=proposal.kind,
         title=rev.title,
         summary=rev.summary,
@@ -171,12 +197,13 @@ async def get_active_proposal(
     *,
     now: datetime,
 ) -> tuple[Proposal, ProposalRevision] | None:
-    """Return the organizer's single active (`pending_approval` or `executing`) proposal."""
+    """Return the organizer's single active `origin='self'` proposal."""
     proposal = (
         await session.execute(
             select(Proposal)
             .where(
                 Proposal.owner_user_id == owner_user_id,
+                Proposal.origin == "self",
                 Proposal.status.in_(("pending_approval", "executing")),
             )
             .with_for_update()
@@ -406,13 +433,14 @@ async def get_revision_by_source_message(
     owner_user_id: str,
     source_message_id: UUID,
 ) -> tuple[Proposal, ProposalRevision] | None:
-    """Return an existing proposal revision already created for `source_message_id`, if any."""
+    """Return an existing `origin='self'` proposal revision created for `source_message_id`."""
     row = (
         await session.execute(
             select(Proposal, ProposalRevision)
             .join(ProposalRevision, ProposalRevision.proposal_id == Proposal.id)
             .where(
                 Proposal.owner_user_id == owner_user_id,
+                Proposal.origin == "self",
                 ProposalRevision.source_message_id == source_message_id,
             )
             .order_by(ProposalRevision.id.desc())
@@ -439,6 +467,288 @@ async def set_revision_posted_message(
         )
         .values(posted_message_id=message_id)
     )
+
+
+async def count_open_member_requests(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    org_id: int,
+    requested_by_user_id: str,
+    now: datetime,
+) -> int:
+    """Non-mutating count of open non-expired member requests for `(org_id, requester)`."""
+    async with session_factory() as session:
+        count = (
+            await session.execute(
+                select(func.count(Proposal.id)).where(
+                    Proposal.origin == "member_request",
+                    Proposal.org_id == org_id,
+                    Proposal.requested_by_user_id == requested_by_user_id,
+                    Proposal.status.in_(("pending_approval", "executing")),
+                    Proposal.expires_at > now,
+                )
+            )
+        ).scalar_one()
+        return int(count)
+
+
+async def create_member_request_proposal(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    source_proposal_id: str,
+    owner_user_id: str,
+    conversation_id: UUID,
+    org_id: int,
+    org_name: str,
+    requested_by_user_id: str,
+    requested_by_name: str,
+    request_reason: str,
+    kind: str,
+    title: str,
+    summary: str,
+    actions: list[dict[str, Any]],
+    allowed_variants: list[ProposalVariant],
+    preferred_variant: ProposalVariant,
+    expected_versions: dict[str, str],
+    hydrated_entities: HydratedEntities,
+    warnings: list[str],
+    ttl_hours: int = 24,
+    limit: int = MEMBER_REQUEST_OPEN_LIMIT,
+    now: datetime,
+) -> tuple[ProposalDetailOut, bool]:
+    """Atomically persist an independent `origin='member_request'` proposal and enqueue card.
+
+    Acquires `pg_advisory_xact_lock(hashtext('mreq:' || org_id || ':' || requester))` to enforce
+    the `<= 5` anti-spam cap under concurrent requests, supports idempotent replay on
+    `source_proposal_id`, and NEVER touches `origin='self'` drafts owned by `owner_user_id`.
+    """
+    _, canonical_actions = canonicalize_v2_actions(actions)
+
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"mreq:{org_id}:{requested_by_user_id}"},
+            )
+
+            existing = (
+                await session.execute(
+                    select(Proposal)
+                    .where(Proposal.source_proposal_id == source_proposal_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                if (
+                    existing.org_id != org_id
+                    or existing.owner_user_id != owner_user_id
+                    or existing.requested_by_user_id != requested_by_user_id
+                ):
+                    raise ProposalConflictError(
+                        "source_proposal_conflict",
+                        "source_proposal_id already exists with different org or principals",
+                    )
+                await _expire_if_needed(session, existing, now=now)
+                existing_rev = (
+                    await session.execute(
+                        select(ProposalRevision).where(
+                            ProposalRevision.proposal_id == existing.id,
+                            ProposalRevision.revision == existing.current_revision,
+                        )
+                    )
+                ).scalar_one()
+                return proposal_to_detail_out(existing, existing_rev), False
+
+            owner_dm = (
+                await session.execute(select(PersonalDm).where(PersonalDm.user_id == owner_user_id))
+            ).scalar_one_or_none()
+            if owner_dm is None:
+                raise PersonalDmNotFoundError("Target owner Personal DM is not registered")
+            if owner_dm.conversation_id != conversation_id:
+                raise ProposalConflictError(
+                    "personal_dm_conflict",
+                    "conversation_id does not match the registered Personal DM for owner_user_id",
+                )
+
+            # Lazily expire stale open member requests before checking the anti-spam cap.
+            open_rows = list(
+                (
+                    await session.execute(
+                        select(Proposal)
+                        .where(
+                            Proposal.origin == "member_request",
+                            Proposal.org_id == org_id,
+                            Proposal.requested_by_user_id == requested_by_user_id,
+                            Proposal.status.in_(("pending_approval", "executing")),
+                        )
+                        .with_for_update()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            active_open_count = 0
+            for row in open_rows:
+                if await _expire_if_needed(session, row, now=now):
+                    continue
+                if row.expires_at > now:
+                    active_open_count += 1
+            if active_open_count >= limit:
+                raise ProposalConflictError(
+                    "request_limit_reached",
+                    f"Maximum of {limit} open approval requests reached for this organization",
+                )
+
+            prop_id = uuid4()
+            expires_at = now + timedelta(hours=ttl_hours)
+            content_hashes = {
+                variant: compute_proposal_content_hash(
+                    proposal_id=prop_id,
+                    revision=1,
+                    org_id=org_id,
+                    variant=variant,
+                    actions=canonical_actions,
+                )
+                for variant in allowed_variants
+            }
+            proposal = Proposal(
+                id=prop_id,
+                owner_user_id=owner_user_id,
+                origin="member_request",
+                requested_by_user_id=requested_by_user_id,
+                requested_by_name=requested_by_name,
+                request_reason=request_reason,
+                source_proposal_id=source_proposal_id,
+                conversation_id=conversation_id,
+                org_id=org_id,
+                org_name=org_name,
+                current_revision=1,
+                status="pending_approval",
+                kind=kind,
+                title=title,
+                summary=summary,
+                preferred_variant=preferred_variant,
+                expires_at=expires_at,
+                created_at=now,
+                updated_at=now,
+            )
+            rev = ProposalRevision(
+                proposal_id=prop_id,
+                revision=1,
+                status="pending_approval",
+                title=title,
+                summary=summary,
+                actions=canonical_actions,
+                allowed_variants=list(allowed_variants),
+                preferred_variant=preferred_variant,
+                publish_blockers=[],
+                warnings=list(warnings),
+                changes_from_previous=[],
+                expected_versions=dict(expected_versions),
+                hydrated_entities=hydrated_entities.model_dump(mode="json"),
+                content_hashes=content_hashes,
+                source_message_id=None,
+                created_at=now,
+            )
+            session.add(proposal)
+            await session.flush()
+            session.add(rev)
+            await session.flush()
+
+            await enqueue_personal_dm_inbound_card(
+                session,
+                owner_user_id,
+                proposal_id=prop_id,
+                revision=1,
+                now=now,
+            )
+            METRICS.inc("campusly_ai_proposals_created_total")
+            return proposal_to_detail_out(proposal, rev), True
+
+
+async def cancel_open_proposals_for_removed_dm(
+    session: AsyncSession,
+    owner_user_id: str,
+    *,
+    now: datetime,
+) -> int:
+    """Cancel open proposals owned by `owner_user_id` and notify affected member requesters."""
+    open_proposals = list(
+        (
+            await session.execute(
+                select(Proposal)
+                .where(
+                    Proposal.owner_user_id == owner_user_id,
+                    Proposal.status == "pending_approval",
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    requester_ids_to_check = {
+        p.requested_by_user_id
+        for p in open_proposals
+        if p.origin == "member_request"
+        and p.requested_by_user_id
+        and p.requested_by_user_id != owner_user_id
+    }
+    existing_requester_dms: set[str] = set()
+    if requester_ids_to_check:
+        dm_rows = (
+            await session.execute(
+                select(PersonalDm.user_id).where(
+                    PersonalDm.user_id.in_(sorted(requester_ids_to_check))
+                )
+            )
+        ).scalars()
+        existing_requester_dms = set(dm_rows.all())
+
+    for prop in open_proposals:
+        prop.status = "cancelled"
+        prop.decision = "cancel"
+        prop.decided_variant = None
+        prop.decided_at = now
+        prop.updated_at = now
+        await session.execute(
+            update(ProposalRevision)
+            .where(
+                ProposalRevision.proposal_id == prop.id,
+                ProposalRevision.revision == prop.current_revision,
+                ProposalRevision.status == "pending_approval",
+            )
+            .values(status="cancelled")
+        )
+        METRICS.inc("campusly_ai_proposals_cancelled_total")
+
+        if (
+            prop.origin == "member_request"
+            and prop.requested_by_user_id
+            and prop.requested_by_user_id in existing_requester_dms
+        ):
+            await enqueue_personal_dm_confirmation(
+                session,
+                prop.requested_by_user_id,
+                proposal_id=prop.id,
+                revision=prop.current_revision,
+                receipt_id=None,
+                proposal_status="cancelled",
+                summary=(
+                    "Your request couldn't be completed because the organization President's "
+                    "assistant session was reset. Please resubmit if still needed."
+                ),
+                recipient_role="requester",
+                source_proposal_id=_extract_source_proposal_uuid(prop.source_proposal_id),
+                dedupe_key_override=(
+                    f"dm_confirm:{prop.id}:{prop.current_revision}:dm_removed:"
+                    f"{prop.requested_by_user_id}"
+                ),
+                headline_override="Request closed",
+                now=now,
+            )
+
+    return len(open_proposals)
 
 
 async def cancel_active_proposal(
@@ -557,6 +867,10 @@ async def begin_proposal_decision(
                             org_id=proposal.org_id,
                             revision=rev.revision,
                             status="cancelled",
+                            origin=cast(ProposalOrigin, proposal.origin),
+                            requested_by_user_id=proposal.requested_by_user_id,
+                            requested_by_name=proposal.requested_by_name,
+                            request_reason=proposal.request_reason,
                             decision="cancel",
                             variant=None,
                             content_hash=None,
@@ -589,6 +903,10 @@ async def begin_proposal_decision(
                                 org_id=proposal.org_id,
                                 revision=rev.revision,
                                 status="executing",
+                                origin=cast(ProposalOrigin, proposal.origin),
+                                requested_by_user_id=proposal.requested_by_user_id,
+                                requested_by_name=proposal.requested_by_name,
+                                request_reason=proposal.request_reason,
                                 decision="approve",
                                 variant=variant,
                                 content_hash=canonical_hash,
@@ -717,6 +1035,36 @@ async def finalize_proposal_decision(
                     proposal.receipt_id = receipt_id
                     proposal.updated_at = now
                     await session.flush()
+                    if (
+                        proposal.origin == "member_request"
+                        and proposal.requested_by_user_id
+                        and proposal.requested_by_user_id != proposal.owner_user_id
+                    ):
+                        req_dm_exists = (
+                            await session.execute(
+                                select(PersonalDm.user_id).where(
+                                    PersonalDm.user_id == proposal.requested_by_user_id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if req_dm_exists is not None:
+                            await enqueue_personal_dm_confirmation(
+                                session,
+                                proposal.requested_by_user_id,
+                                proposal_id=proposal.id,
+                                revision=revision,
+                                receipt_id=receipt_id,
+                                proposal_status="cancelled",
+                                summary=(
+                                    f"Your organization President declined your request: "
+                                    f"{rev.title}."
+                                ),
+                                recipient_role="requester",
+                                source_proposal_id=_extract_source_proposal_uuid(
+                                    proposal.source_proposal_id
+                                ),
+                                now=now,
+                            )
                     return proposal_to_detail_out(proposal, rev)
                 raise ProposalConflictError(
                     "proposal_already_decided",
@@ -838,19 +1186,30 @@ async def finalize_proposal_decision(
                         )
                     )
                 ).scalar_one_or_none()
+                if execution_status == "succeeded":
+                    confirm_summary = (
+                        execution_result.summary
+                        if execution_result is not None and execution_result.summary.strip()
+                        else f"Completed: {rev.title}."
+                    )
+                else:
+                    confirm_summary = (
+                        error.message
+                        if error is not None and error.message.strip()
+                        else f"Couldn't apply {rev.title}."
+                    )
+                act_id = execution_result.activity_id if execution_result is not None else None
+                grp_cid = (
+                    execution_result.group_conversation_id if execution_result is not None else None
+                )
+                follow_ups = (
+                    list(execution_result.follow_up_suggestions)
+                    if execution_status == "succeeded"
+                    and execution_result is not None
+                    and execution_result.follow_up_suggestions
+                    else None
+                )
                 if dm_exists is not None:
-                    if execution_status == "succeeded":
-                        confirm_summary = (
-                            execution_result.summary
-                            if execution_result is not None and execution_result.summary.strip()
-                            else f"Completed: {rev.title}."
-                        )
-                    else:
-                        confirm_summary = (
-                            error.message
-                            if error is not None and error.message.strip()
-                            else f"Couldn't apply {rev.title}."
-                        )
                     await enqueue_personal_dm_confirmation(
                         session,
                         proposal.owner_user_id,
@@ -859,13 +1218,75 @@ async def finalize_proposal_decision(
                         receipt_id=receipt_id,
                         proposal_status=mapped_status,
                         summary=confirm_summary,
-                        activity_id=(
-                            execution_result.activity_id if execution_result is not None else None
+                        activity_id=act_id,
+                        group_conversation_id=grp_cid,
+                        recipient_role="owner",
+                        suggestions=follow_ups,
+                        now=now,
+                    )
+                if (
+                    proposal.origin == "member_request"
+                    and proposal.requested_by_user_id
+                    and proposal.requested_by_user_id != proposal.owner_user_id
+                ):
+                    req_dm_exists = (
+                        await session.execute(
+                            select(PersonalDm.user_id).where(
+                                PersonalDm.user_id == proposal.requested_by_user_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if req_dm_exists is not None:
+                        req_summary = (
+                            f"Your organization President approved your request ({rev.title}): "
+                            f"{confirm_summary}"
+                            if execution_status == "succeeded"
+                            else f"Your request ({rev.title}) couldn't be applied: "
+                            f"{confirm_summary}"
+                        )
+                        await enqueue_personal_dm_confirmation(
+                            session,
+                            proposal.requested_by_user_id,
+                            proposal_id=proposal.id,
+                            revision=revision,
+                            receipt_id=receipt_id,
+                            proposal_status=mapped_status,
+                            summary=req_summary,
+                            activity_id=act_id,
+                            group_conversation_id=grp_cid,
+                            recipient_role="requester",
+                            source_proposal_id=_extract_source_proposal_uuid(
+                                proposal.source_proposal_id
+                            ),
+                            now=now,
+                        )
+            elif (
+                execution_status == "cancelled"
+                and proposal.origin == "member_request"
+                and proposal.requested_by_user_id
+                and proposal.requested_by_user_id != proposal.owner_user_id
+            ):
+                req_dm_exists = (
+                    await session.execute(
+                        select(PersonalDm.user_id).where(
+                            PersonalDm.user_id == proposal.requested_by_user_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if req_dm_exists is not None:
+                    await enqueue_personal_dm_confirmation(
+                        session,
+                        proposal.requested_by_user_id,
+                        proposal_id=proposal.id,
+                        revision=revision,
+                        receipt_id=receipt_id,
+                        proposal_status="cancelled",
+                        summary=(
+                            f"Your organization President declined your request: {rev.title}."
                         ),
-                        group_conversation_id=(
-                            execution_result.group_conversation_id
-                            if execution_result is not None
-                            else None
+                        recipient_role="requester",
+                        source_proposal_id=_extract_source_proposal_uuid(
+                            proposal.source_proposal_id
                         ),
                         now=now,
                     )

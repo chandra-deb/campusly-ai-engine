@@ -7,7 +7,7 @@ import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
@@ -353,6 +353,110 @@ class PydanticAIGateway:
                 res = await ctx.deps.tools.search_students(query, limit=limit)
             except (ValueError, ValidationError, CoreContractError) as exc:
                 raise ModelRetry(f"search_students error: {exc}") from exc
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def list_org_groups(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            limit: int = 25,
+        ) -> dict[str, Any]:
+            """List active org-bound groups with live membership and posting/assistant flags."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("list_org_groups", org_id=org_id)
+                if denied is not None:
+                    return denied
+            try:
+                res = await ctx.deps.tools.list_org_groups(org_id, limit=limit)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"list_org_groups error: {exc}") from exc
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def list_org_escalations(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            group_id: str | None = None,
+            status: Literal["open", "closed", "all"] = "open",
+        ) -> dict[str, Any]:
+            """List open student questions & conflicts across authorized org groups."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("list_org_escalations", org_id=org_id)
+                if denied is not None:
+                    return denied
+            try:
+                return await ctx.deps.tools.list_org_escalations(
+                    org_id, group_id=group_id, status=status
+                )
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"list_org_escalations error: {exc}") from exc
+
+        @self._personal_agent.tool
+        async def list_group_knowledge(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            group_id: str | None = None,
+            q: str | None = None,
+        ) -> dict[str, Any]:
+            """List active group assistant knowledge items across authorized org groups."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("list_group_knowledge", org_id=org_id)
+                if denied is not None:
+                    return denied
+            try:
+                return await ctx.deps.tools.list_group_knowledge(org_id, group_id=group_id, q=q)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"list_group_knowledge error: {exc}") from exc
+
+        @self._personal_agent.tool
+        async def list_org_members(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+        ) -> dict[str, Any]:
+            """List the organization's real president, acting presidents, and delegated members."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("list_org_members", org_id=org_id)
+                if denied is not None:
+                    return denied
+            try:
+                res = await ctx.deps.tools.list_org_members(org_id)
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"list_org_members error: {exc}") from exc
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def get_org_power_audit(
+            ctx: RunContext[_PersonalDeps],
+            org_id: int,
+            student_id: int | None = None,
+            limit: int = 20,
+        ) -> dict[str, Any]:
+            """Inspect organization power grant and revocation audit history."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("get_org_power_audit", org_id=org_id)
+                if denied is not None:
+                    return denied
+            try:
+                res = await ctx.deps.tools.get_org_power_audit(
+                    org_id, student_id=student_id, limit=limit
+                )
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"get_org_power_audit error: {exc}") from exc
+            return res.model_dump(mode="json")
+
+        @self._personal_agent.tool
+        async def get_power_catalog(
+            ctx: RunContext[_PersonalDeps],
+        ) -> dict[str, Any]:
+            """Fetch the live operational power catalog and UX presets."""
+            if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                denied = ctx.deps.tools.tool_permission_error("get_power_catalog")
+                if denied is not None:
+                    return denied
+            try:
+                res = await ctx.deps.tools.get_power_catalog()
+            except (ValueError, ValidationError, CoreContractError) as exc:
+                raise ModelRetry(f"get_power_catalog error: {exc}") from exc
             return res.model_dump(mode="json")
 
         @self._personal_agent.tool

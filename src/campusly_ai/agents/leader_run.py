@@ -23,6 +23,7 @@ from campusly_ai.core.models import PublicActivity
 from campusly_ai.db.models import Escalation, Group, KnowledgeItem
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import GroupResyncInProgressError, Lease
+from campusly_ai.intake.triggers import should_skip_knowledge_extraction
 from campusly_ai.knowledge.store import (
     active_items,
     active_org_activity_items,
@@ -127,6 +128,8 @@ async def run_leader_statement(lease: Lease, deps: Deps, *, now: datetime) -> No
         return
     msg = lease.messages[0]
     if msg.is_redacted or msg.text is None:
+        return
+    if should_skip_knowledge_extraction(msg):
         return
 
     async with deps.session_factory() as session:
