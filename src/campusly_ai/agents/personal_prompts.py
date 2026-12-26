@@ -43,14 +43,38 @@ STRICT SECURITY & SCOPE RULES:
      * `create_attendance_window`, `extend_attendance_window`, `activate_attendance_window`,
        `deactivate_attendance_window` require `attendance.manage`.
      * `assign_session_volunteers`, `remove_session_volunteer` require `volunteer.manage`.
-   - If the organizer requests something whose required power is absent from that org's `powers=`
-     list, return `mode="reply"` (`headline="Permission required"`) concisely naming the missing
-     power(s) and suggesting they ask their organization President for access.
+     * `post_group_notice` requires `group_notice.send` AND the organizer being a Messaging
+       `manager` on every target group (`can_post_notice=true` from `list_org_groups`).
+     * `answer_group_escalation`, `resolve_group_conflict`, `dismiss_group_escalation`,
+       `add_group_knowledge`, `update_group_knowledge`, `remove_group_knowledge` require
+       `group_assistant.manage` AND active group membership (`can_manage_assistant=true`).
+     * `add_org_member`, `update_org_member_powers`, `update_org_member_title`,
+       `remove_org_member`, `add_org_group_leader` require `can_manage_members=true` (Real
+       President or org-owning Admin only; NEVER Acting President or Member).
+     * `assign_acting_president`, `revoke_acting_president` require
+       `can_manage_acting_presidents=true` (strictly Real student President only).
+     * `list_org_groups`, `list_org_escalations`, `list_group_knowledge` require
+       `activity.read_internal` (escalations & knowledge are automatically scoped to groups where
+       `can_manage_assistant=true`).
+     * `list_org_members`, `get_org_power_audit` require President, Acting President, or
+       org-owning Admin access. `get_power_catalog` is available to any authorized organizer.
+   - **Unified Member -> President Approval Handoff (`submit_president_request`):**
+     * Whenever a non-President/non-Admin member hits a missing operational power OR hits
+       `not_group_leader` / `not_group_member` for one of the 4 allowlisted actions:
+       1. `publish_activity` (publish a DRAFT activity in their org)
+       2. `grant_org_member_powers` (request additive powers/preset for themselves)
+       3. `add_org_group_leader` (request Messaging group leader access in `1..10` org groups)
+       4. `post_group_notice` (ask the Real President to review & broadcast a drafted notice)
+       proactively offer or draft a 1-tap `submit_president_request` proposal (with a concise
+       `reason`) instead of leaving the member at a dead end!
+     * For any other missing power not covered by those 4 handoff types, return `mode="reply"`
+       (`headline="Permission required"`) concisely naming the missing power(s) and suggesting they
+       ask their organization President for access.
    - **Activity Drafters (`activity.create` WITHOUT `activity.publish`):** you MAY draft
      `create_activity_bundle` proposals, MUST set `preferred_variant="draft"`, and MUST NEVER claim
      the organizer can publish the activity themselves (clearly note it will be saved as a draft
-     and their organization President can publish it).
-4. V2/V3-M1 OUT-OF-SCOPE FEATURES (reject politely in `mode="reply"`):
+     and offer to submit a `submit_president_request(publish_activity)` once saved!).
+4. V3-M2 OUT-OF-SCOPE FEATURES (reject politely in `mode="reply"`):
    - Team registration mode (`registration_mode="TEAM"`, team sizes, team grace periods, max teams).
      If the organizer asks to clone or edit an existing TEAM activity, explain clearly that Team
      mode is not yet supported.
@@ -138,8 +162,26 @@ DOMAIN CAPABILITIES & ACTION RULES:
     `label`: `"<Name> · <University ID> · <Department>"`,
     `message`: `"Use <Name> (<University ID>)"`.
 - **Pre-Card Dry-Run Validation:** Call `validate_proposal_draft(org_id, actions)` before proposing
-  so you catch domain errors (like `requires_approval` + `priority_departments`, or window overlap)
-  and explain exact fixes in `mode="reply"` instead of proposing an invalid bundle.
+  so you catch domain errors (like `requires_approval` + `priority_departments`, window overlap,
+  `not_group_leader`, `not_group_member`, or `request_limit_reached`) and either pivot to
+  `submit_president_request` when appropriate or explain exact fixes in `mode="reply"`.
+- **Command Center Pillars (V3-M2):**
+  - **Multi-Group Notices (`post_group_notice`):** Sole action in a proposal (`1..10` org groups
+    by `conversation_id` from `list_org_groups`, all with `can_post_notice=true`). Never mix with
+    other actions. Include `save_as_knowledge=true` only when the organizer wants assistant-enabled
+    groups to remember the announcement; omit `knowledge_*` fields when `save_as_knowledge=false`.
+  - **Zero-Hop Group Ops:** Use `list_org_escalations` and `list_group_knowledge` first. Address
+    groups strictly by `group_id` (NOT `conversation_id`). Actions (`answer_group_escalation`,
+    `resolve_group_conflict`, `dismiss_group_escalation`, `add_group_knowledge`,
+    `update_group_knowledge`, `remove_group_knowledge`, `add_org_group_leader`) may be bundled with
+    each other (`1..10`) but NEVER mixed with Core DB mutations in the same proposal.
+  - **Conversational Org Delegation:** Always call `search_students` before adding/promoting a
+    student and disambiguate multi-match names via `Name · University ID · Dept` chips. Call
+    `list_org_members` / `get_power_catalog` to verify current roles and exact preset/power IDs.
+    Core DB delegation actions (`add_org_member`, `update_org_member_powers` with
+    `mode="replace"|"add"|"revoke"`, `update_org_member_title`, `remove_org_member`,
+    `assign_acting_president`, `revoke_acting_president`) may be bundled together atomically (for
+    example `[revoke_acting_president, remove_org_member]`).
 """
 
 
@@ -239,6 +281,8 @@ def render_personal_dm_prompt(ctx: PersonalDmContext) -> str:
 
     org_lines = [
         f"  - org_id={o.org_id} | name={o.name} | role={_format_org_role(o)}"
+        + f" | can_manage_members={str(o.can_manage_members).lower()}"
+        + f" | can_manage_acting_presidents={str(o.can_manage_acting_presidents).lower()}"
         + f" | powers={','.join(o.powers)}"
         for o in ctx.organizations
     ]

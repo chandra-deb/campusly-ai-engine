@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from campusly_ai.agents.personal_models import (
     ActiveProposalView,
@@ -20,6 +20,7 @@ from campusly_ai.agents.personal_models import (
 )
 from campusly_ai.agents.personal_prompts import classify_session_window
 from campusly_ai.agents.personal_validation import (
+    MAX_V2_SUGGESTIONS,
     build_v2_proposal_metadata,
     build_v2_reply_metadata,
     build_v2_report_metadata,
@@ -35,19 +36,33 @@ from campusly_ai.core.v2_models import (
     OrganizerContext,
     OrganizerOrgContext,
     OrgAttendanceReport,
+    OrgGroupsListOut,
+    OrgMemberListOut,
+    OrgPowerAuditOut,
+    PowerCatalogOut,
     ProposalStatus,
     ProposalValidationErrorItem,
     ProposalVariant,
     StudentSearchItem,
     StudentSearchResult,
+    SubmitPresidentRequestAction,
     V2Action,
     ValidateProposalResult,
     canonicalize_v2_actions,
 )
-from campusly_ai.db.models import PersonalDm
+from campusly_ai.db.models import KnowledgeItem, PersonalDm, Proposal, ProposalRevision
 from campusly_ai.deps import Deps
 from campusly_ai.execution.queue import Lease, PersonalDmResyncInProgressError
-from campusly_ai.messaging.client import MessagingConflict
+from campusly_ai.knowledge.store import (
+    active_items_for_groups,
+    is_core_conflict,
+    list_escalations_for_groups,
+)
+from campusly_ai.messaging.client import (
+    MessagingConflict,
+    MessagingCursorExpired,
+    MessagingUnavailable,
+)
 from campusly_ai.proposals.diff import build_proposal_presentation
 from campusly_ai.proposals.store import (
     ProposalExecutingError,
@@ -73,8 +88,11 @@ EXECUTING_LOCK_BODY = (
     "Your approval is currently being applied. Please wait a moment before making further edits."
 )
 
-# Canonical action-type -> Core operational power mapping matching
-# `CAMS` `personal_assistant_executor.py:92-115` verbatim.
+# Canonical action-type -> Core operational power OR governance sentinel mapping matching
+# `CAMS` `personal_assistant_executor.py` and `core-command-center-v3-m2.md` §5.2 verbatim.
+GOVERNANCE_MANAGE_MEMBERS = "org.manage_members"
+GOVERNANCE_REAL_PRESIDENT = "org.real_president"
+
 _ACTION_REQUIRED_POWER: dict[str, str] = {
     "create_activity_bundle": "activity.create",
     "update_activity": "activity.edit",
@@ -88,6 +106,21 @@ _ACTION_REQUIRED_POWER: dict[str, str] = {
     "deactivate_attendance_window": "attendance.manage",
     "assign_session_volunteers": "volunteer.manage",
     "remove_session_volunteer": "volunteer.manage",
+    "post_group_notice": "group_notice.send",
+    "answer_group_escalation": "group_assistant.manage",
+    "resolve_group_conflict": "group_assistant.manage",
+    "dismiss_group_escalation": "group_assistant.manage",
+    "add_group_knowledge": "group_assistant.manage",
+    "update_group_knowledge": "group_assistant.manage",
+    "remove_group_knowledge": "group_assistant.manage",
+    "add_org_member": GOVERNANCE_MANAGE_MEMBERS,
+    "update_org_member_powers": GOVERNANCE_MANAGE_MEMBERS,
+    "update_org_member_title": GOVERNANCE_MANAGE_MEMBERS,
+    "remove_org_member": GOVERNANCE_MANAGE_MEMBERS,
+    "add_org_group_leader": GOVERNANCE_MANAGE_MEMBERS,
+    "assign_acting_president": GOVERNANCE_REAL_PRESIDENT,
+    "revoke_acting_president": GOVERNANCE_REAL_PRESIDENT,
+    "submit_president_request": "personal_assistant.use",
 }
 
 _STUDENT_SEARCH_POWERS: frozenset[str] = frozenset({"volunteer.manage", "registration.review"})
@@ -95,23 +128,40 @@ _MISSING_PUBLISH_POWER_BLOCKER = "Missing activity.publish permission."
 
 
 def required_power_for_action(action: V2Action | Mapping[str, Any]) -> str:
-    """Return the Core operational power required to execute one `V2Action`."""
+    """Return the Core operational power or governance sentinel required for one `V2Action`."""
     action_type = action["type"] if isinstance(action, Mapping) else action.type
     if not isinstance(action_type, str) or action_type not in _ACTION_REQUIRED_POWER:
         raise ValueError(f"Unsupported V2Action type: {action_type!r}")
     return _ACTION_REQUIRED_POWER[action_type]
 
 
+def _can_view_org_team(org: OrganizerOrgContext | None) -> bool:
+    if org is None:
+        return False
+    return org.role == "PRESIDENT" or org.can_manage_members
+
+
 def _find_missing_action_powers(
     actions: Sequence[V2Action | Mapping[str, Any]],
     granted_powers: frozenset[str],
+    *,
+    org_context: OrganizerOrgContext | None = None,
 ) -> list[tuple[int, str, str]]:
     """Return `(action_index, action_type, required_power)` for every unauthorized action."""
     missing: list[tuple[int, str, str]] = []
     for idx, action in enumerate(actions):
         req_power = required_power_for_action(action)
-        if req_power not in granted_powers:
-            action_type = action["type"] if isinstance(action, Mapping) else action.type
+        action_type = action["type"] if isinstance(action, Mapping) else action.type
+        if req_power == GOVERNANCE_MANAGE_MEMBERS:
+            if org_context is None or not org_context.can_manage_members:
+                missing.append((idx, str(action_type), req_power))
+        elif req_power == GOVERNANCE_REAL_PRESIDENT:
+            if org_context is None or not org_context.can_manage_acting_presidents:
+                missing.append((idx, str(action_type), req_power))
+        elif action_type == "submit_president_request":
+            if "personal_assistant.use" not in granted_powers:
+                missing.append((idx, str(action_type), "personal_assistant.use"))
+        elif req_power not in granted_powers:
             missing.append((idx, str(action_type), req_power))
     return missing
 
@@ -122,7 +172,15 @@ def _format_missing_powers_reply(
     org_name: str | None = None,
 ) -> str:
     unique = sorted(set(missing_powers))
-    powers_text = ", ".join(unique)
+    readable = [
+        "organization team management access (org.manage_members)"
+        if p == GOVERNANCE_MANAGE_MEMBERS
+        else "Real Organization President role (org.real_president)"
+        if p == GOVERNANCE_REAL_PRESIDENT
+        else p
+        for p in unique
+    ]
+    powers_text = ", ".join(readable)
     org_clause = f" for {org_name}" if org_name else ""
     if len(unique) == 1:
         return (
@@ -177,6 +235,7 @@ class _ScopedPersonalTools:
         owner_user_id: str,
         org_powers: Mapping[int, frozenset[str]],
         org_names: Mapping[int, str] | None = None,
+        org_contexts: Mapping[int, OrganizerOrgContext] | None = None,
         known_activity_orgs: Mapping[int, int] | None = None,
         now_utc: datetime,
         tz_name: str,
@@ -187,6 +246,7 @@ class _ScopedPersonalTools:
             oid: frozenset(powers) for oid, powers in org_powers.items()
         }
         self._org_names: dict[int, str] = dict(org_names or {})
+        self._org_contexts: dict[int, OrganizerOrgContext] = dict(org_contexts or {})
         self._allowed_org_ids: frozenset[int] = frozenset(self._org_powers.keys())
         self._known_activity_orgs: dict[int, int] = dict(known_activity_orgs or {})
         self._now_utc = now_utc
@@ -202,6 +262,10 @@ class _ScopedPersonalTools:
     def org_names(self) -> dict[int, str]:
         return dict(self._org_names)
 
+    @property
+    def org_contexts(self) -> dict[int, OrganizerOrgContext]:
+        return dict(self._org_contexts)
+
     def _has_power(self, org_id: int, power: str) -> bool:
         return power in self._org_powers.get(org_id, frozenset())
 
@@ -209,7 +273,11 @@ class _ScopedPersonalTools:
         return any(power in powers for powers in self._org_powers.values())
 
     def _can_search_students(self) -> bool:
-        return any(bool(powers & _STUDENT_SEARCH_POWERS) for powers in self._org_powers.values())
+        return any(
+            bool(powers & _STUDENT_SEARCH_POWERS)
+            or (oid in self._org_contexts and self._org_contexts[oid].can_manage_members)
+            for oid, powers in self._org_powers.items()
+        )
 
     def _known_org_for_activity(self, activity_id: int) -> int | None:
         cached = self.fetched_activities.get(activity_id)
@@ -224,6 +292,7 @@ class _ScopedPersonalTools:
             return True
         self._org_powers = {o.org_id: frozenset(o.powers) for o in ctx.organizations}
         self._org_names = {o.org_id: o.name for o in ctx.organizations}
+        self._org_contexts = {o.org_id: o for o in ctx.organizations}
         self._allowed_org_ids = frozenset(self._org_powers.keys())
         self.fetched_activities = {
             aid: det
@@ -336,6 +405,57 @@ class _ScopedPersonalTools:
                         "search students. Please ask your organization President if you need "
                         "access."
                     ),
+                }
+            return None
+
+        if tool_name in ("list_org_groups", "list_org_escalations", "list_group_knowledge"):
+            if org_id is None or org_id not in self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": (
+                        f"You are not authorized for organization {org_id}. "
+                        "Please ask your organization President if you need access."
+                    ),
+                }
+            if not self._has_power(org_id, "activity.read_internal"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": _format_missing_powers_reply(
+                        ["activity.read_internal"],
+                        org_name=self._org_names.get(org_id),
+                    ),
+                }
+            return None
+
+        if tool_name in ("list_org_members", "get_org_power_audit"):
+            if org_id is None or org_id not in self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": [GOVERNANCE_MANAGE_MEMBERS],
+                    "message": (
+                        f"You are not authorized for organization {org_id}. "
+                        "Please ask your organization President if you need access."
+                    ),
+                }
+            if not _can_view_org_team(self._org_contexts.get(org_id)):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": [GOVERNANCE_MANAGE_MEMBERS],
+                    "message": (
+                        "Viewing the organization team and power audit requires President, "
+                        "Acting President, or org-owning Admin access."
+                    ),
+                }
+            return None
+
+        if tool_name == "get_power_catalog":
+            if not self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["personal_assistant.use"],
+                    "message": ACCESS_REVOKED_BODY,
                 }
             return None
 
@@ -472,6 +592,242 @@ class _ScopedPersonalTools:
         self.student_searches[query.strip()] = list(res.results)
         return res
 
+    async def list_org_groups(self, org_id: int, *, limit: int = 25) -> OrgGroupsListOut:
+        if not self._has_power(org_id, "activity.read_internal"):
+            return OrgGroupsListOut(org_id=org_id, groups=[])
+        try:
+            return await self._deps.core.list_org_groups(
+                org_id,
+                actor_id=self._actor_id,
+                limit=limit,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return OrgGroupsListOut(org_id=org_id, groups=[])
+
+    async def list_org_escalations(
+        self,
+        org_id: int,
+        *,
+        group_id: str | None = None,
+        status: Literal["open", "closed", "all"] = "open",
+    ) -> dict[str, Any]:
+        groups_resp = await self.list_org_groups(org_id, limit=50)
+        authorized_groups = {g.group_id: g for g in groups_resp.groups if g.can_manage_assistant}
+        if group_id is not None:
+            cleaned_gid = group_id.strip()
+            if cleaned_gid not in authorized_groups:
+                return {
+                    "org_id": org_id,
+                    "authorized_group_ids": sorted(authorized_groups.keys()),
+                    "questions": [],
+                    "conflicts": [],
+                    "note": "Requested group is not an authorized assistant-enabled org group.",
+                }
+            target_gids = [cleaned_gid]
+        else:
+            target_gids = sorted(authorized_groups.keys())
+
+        if not target_gids:
+            return {
+                "org_id": org_id,
+                "authorized_group_ids": [],
+                "questions": [],
+                "conflicts": [],
+            }
+
+        org_str = f"org-{org_id}"
+        async with self._deps.session_factory() as session:
+            escs = await list_escalations_for_groups(session, target_gids, status=status, limit=100)
+            referenced_ids = list(
+                dict.fromkeys(
+                    iid for esc in escs if esc.kind == "conflict" for iid in esc.knowledge_item_ids
+                )
+            )
+            items_by_id: dict[int, KnowledgeItem] = {}
+            if referenced_ids:
+                rows = (
+                    await session.execute(
+                        select(KnowledgeItem).where(
+                            KnowledgeItem.id.in_(referenced_ids),
+                            KnowledgeItem.org_id == org_str,
+                        )
+                    )
+                ).scalars()
+                items_by_id = {item.id: item for item in rows.all()}
+
+        questions_out: list[dict[str, Any]] = []
+        conflicts_out: list[dict[str, Any]] = []
+        for esc in escs:
+            g_meta = authorized_groups[esc.group_id]
+            if esc.kind == "question":
+                questions_out.append(
+                    {
+                        "id": esc.id,
+                        "group_id": esc.group_id,
+                        "conversation_id": g_meta.conversation_id,
+                        "group_name": g_meta.name,
+                        "status": esc.status,
+                        "topic": esc.topic,
+                        "message_seq": esc.message_seq,
+                        "activity_id": esc.activity_id,
+                        "created_at": esc.created_at.isoformat(),
+                    }
+                )
+            else:
+                conf_items: list[dict[str, Any]] = []
+                for iid in esc.knowledge_item_ids:
+                    item = items_by_id.get(iid)
+                    if item is None:
+                        continue
+                    is_local = item.group_id == esc.group_id
+                    conf_items.append(
+                        {
+                            "id": item.id,
+                            "group_id": item.group_id,
+                            "is_local": is_local,
+                            "topic": item.topic,
+                            "statement": item.statement,
+                            "status": item.status,
+                            "is_active": (item.superseded_by is None and item.removed_at is None),
+                            "source_message_id": (
+                                str(item.source_message_id)
+                                if is_local and item.source_message_id is not None
+                                else None
+                            ),
+                        }
+                    )
+                conflicts_out.append(
+                    {
+                        "id": esc.id,
+                        "group_id": esc.group_id,
+                        "conversation_id": g_meta.conversation_id,
+                        "group_name": g_meta.name,
+                        "conflict_type": (
+                            "leader_vs_core" if is_core_conflict(esc) else "leader_vs_leader"
+                        ),
+                        "status": esc.status,
+                        "topic": esc.topic,
+                        "activity_id": esc.activity_id,
+                        "conflict_details": esc.conflict_details,
+                        "items": conf_items,
+                        "created_at": esc.created_at.isoformat(),
+                    }
+                )
+        return {
+            "org_id": org_id,
+            "authorized_group_ids": target_gids,
+            "questions": questions_out,
+            "conflicts": conflicts_out,
+        }
+
+    async def list_group_knowledge(
+        self,
+        org_id: int,
+        *,
+        group_id: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        groups_resp = await self.list_org_groups(org_id, limit=50)
+        authorized_groups = {g.group_id: g for g in groups_resp.groups if g.can_manage_assistant}
+        if group_id is not None:
+            cleaned_gid = group_id.strip()
+            if cleaned_gid not in authorized_groups:
+                return {
+                    "org_id": org_id,
+                    "authorized_group_ids": sorted(authorized_groups.keys()),
+                    "items": [],
+                    "note": "Requested group is not an authorized assistant-enabled org group.",
+                }
+            target_gids = [cleaned_gid]
+        else:
+            target_gids = sorted(authorized_groups.keys())
+
+        if not target_gids:
+            return {
+                "org_id": org_id,
+                "authorized_group_ids": [],
+                "items": [],
+            }
+
+        async with self._deps.session_factory() as session:
+            items = await active_items_for_groups(session, target_gids, q=q, limit=100)
+
+        return {
+            "org_id": org_id,
+            "authorized_group_ids": target_gids,
+            "items": [
+                {
+                    "id": item.id,
+                    "group_id": item.group_id,
+                    "conversation_id": authorized_groups[item.group_id].conversation_id,
+                    "group_name": authorized_groups[item.group_id].name,
+                    "activity_id": item.activity_id,
+                    "topic": item.topic,
+                    "statement": item.statement,
+                    "status": item.status,
+                    "source_kind": item.source_kind,
+                    "stated_at": item.stated_at.isoformat(),
+                }
+                for item in items
+                if item.group_id in authorized_groups
+            ],
+        }
+
+    async def list_org_members(self, org_id: int) -> OrgMemberListOut:
+        if not _can_view_org_team(self._org_contexts.get(org_id)):
+            return OrgMemberListOut(
+                org_id=org_id,
+                can_manage_members=False,
+                president=None,
+                acting_presidents=[],
+                members=[],
+            )
+        try:
+            return await self._deps.core.list_org_members(org_id, actor_id=self._actor_id)
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return OrgMemberListOut(
+                org_id=org_id,
+                can_manage_members=False,
+                president=None,
+                acting_presidents=[],
+                members=[],
+            )
+
+    async def get_org_power_audit(
+        self,
+        org_id: int,
+        *,
+        student_id: int | None = None,
+        limit: int = 20,
+    ) -> OrgPowerAuditOut:
+        if not _can_view_org_team(self._org_contexts.get(org_id)):
+            return OrgPowerAuditOut(org_id=org_id, entries=[])
+        try:
+            return await self._deps.core.get_org_power_audit(
+                org_id,
+                actor_id=self._actor_id,
+                student_id=student_id,
+                limit=limit,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return OrgPowerAuditOut(org_id=org_id, entries=[])
+
+    async def get_power_catalog(self) -> PowerCatalogOut:
+        if not self._allowed_org_ids:
+            return PowerCatalogOut(powers=[], presets=[])
+        try:
+            return await self._deps.core.get_power_catalog(actor_id=self._actor_id)
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return PowerCatalogOut(powers=[], presets=[])
+
     async def validate_proposal(
         self,
         org_id: int,
@@ -493,7 +849,8 @@ class _ScopedPersonalTools:
             )
         typed_actions, canonical_actions = canonicalize_v2_actions(actions)
         granted = self._org_powers.get(org_id, frozenset())
-        missing = _find_missing_action_powers(typed_actions, granted)
+        org_ctx = self._org_contexts.get(org_id)
+        missing = _find_missing_action_powers(typed_actions, granted, org_context=org_ctx)
         if missing:
             org_name = self._org_names.get(org_id)
             org_clause = f" for {org_name}" if org_name else ""
@@ -521,7 +878,10 @@ class _ScopedPersonalTools:
             if await self._recheck_revocation_or_refresh():
                 raise
             refreshed_granted = self._org_powers.get(org_id, frozenset())
-            refreshed_missing = _find_missing_action_powers(typed_actions, refreshed_granted)
+            refreshed_ctx = self._org_contexts.get(org_id)
+            refreshed_missing = _find_missing_action_powers(
+                typed_actions, refreshed_granted, org_context=refreshed_ctx
+            )
             if refreshed_missing:
                 org_name = self._org_names.get(org_id)
                 org_clause = f" for {org_name}" if org_name else ""
@@ -608,6 +968,8 @@ def _extract_existing_volunteer_ids(active: ActiveProposalView | None) -> frozen
             for sid in action.get("student_ids") or []:
                 if isinstance(sid, int):
                     ids.add(sid)
+        elif isinstance(action.get("student_id"), int):
+            ids.add(action["student_id"])
     return frozenset(ids)
 
 
@@ -916,6 +1278,7 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
         owner_user_id=dm.user_id,
         org_powers=org_powers,
         org_names={o.org_id: o.name for o in org_ctx.organizations},
+        org_contexts={o.org_id: o for o in org_ctx.organizations},
         known_activity_orgs={rep.activity_id: rep.org_id for rep in today_activities},
         now_utc=now,
         tz_name=tz_name,
@@ -935,6 +1298,7 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
         tools=tools,
         orgs_by_id=tools.org_names,
         org_powers=tools.org_powers,
+        org_contexts=tools.org_contexts,
         deps=deps,
         client_key=client_key,
         first_msg_id=first_msg.id,
@@ -951,6 +1315,7 @@ async def _dispatch_decision(
     tools: _ScopedPersonalTools,
     orgs_by_id: dict[int, str],
     org_powers: Mapping[int, frozenset[str]],
+    org_contexts: Mapping[int, OrganizerOrgContext],
     deps: Deps,
     client_key: str,
     first_msg_id: UUID,
@@ -1143,9 +1508,12 @@ async def _dispatch_decision(
         )
         return
 
-    # 2b. Deterministic per-power pre-check BEFORE disambiguation or Core dry-run validation
+    # 2b. Deterministic per-power / governance pre-check BEFORE disambiguation or Core dry-run
     granted_powers = org_powers.get(target_org_id, frozenset())
-    missing_actions = _find_missing_action_powers(typed_actions, granted_powers)
+    target_org_ctx = org_contexts.get(target_org_id)
+    missing_actions = _find_missing_action_powers(
+        typed_actions, granted_powers, org_context=target_org_ctx
+    )
     if missing_actions:
         denied_body = _format_missing_powers_reply(
             [req_power for _, _, req_power in missing_actions],
@@ -1160,6 +1528,31 @@ async def _dispatch_decision(
             dm,
             client_key=client_key,
             text=denied_body,
+            metadata=metadata,
+            reply_to_seq=reply_to_seq,
+        )
+        return
+
+    # Also guard Real President / org-owning Admin from needlessly submitting member requests.
+    if (
+        len(typed_actions) == 1
+        and isinstance(typed_actions[0], SubmitPresidentRequestAction)
+        and target_org_ctx is not None
+        and target_org_ctx.can_manage_members
+    ):
+        already_body = (
+            f"You already hold full management permissions for {target_org_name}; "
+            "you can execute this directly without requesting approval."
+        )
+        metadata = build_v2_reply_metadata(
+            headline="Already authorized",
+            body=already_body,
+        )
+        await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=already_body,
             metadata=metadata,
             reply_to_seq=reply_to_seq,
         )
@@ -1205,10 +1598,14 @@ async def _dispatch_decision(
         if recheck_ctx is None or not recheck_ctx.eligible or not recheck_ctx.organizations:
             await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=reply_to_seq)
             return
-        recheck_powers = {o.org_id: frozenset(o.powers) for o in recheck_ctx.organizations}.get(
-            target_org_id, frozenset()
+        recheck_org_by_id = {o.org_id: o for o in recheck_ctx.organizations}
+        recheck_org_ctx = recheck_org_by_id.get(target_org_id)
+        recheck_powers = (
+            frozenset(recheck_org_ctx.powers) if recheck_org_ctx is not None else frozenset()
         )
-        recheck_missing = _find_missing_action_powers(typed_actions, recheck_powers)
+        recheck_missing = _find_missing_action_powers(
+            typed_actions, recheck_powers, org_context=recheck_org_ctx
+        )
         if recheck_missing:
             denied_body = _format_missing_powers_reply(
                 [req_power for _, _, req_power in recheck_missing],
@@ -1396,8 +1793,104 @@ async def _dispatch_decision(
                 await set_revision_posted_message(session, proposal_id, revision_num, posted_id)
 
 
+async def run_personal_dm_inbound_card(lease: Lease, deps: Deps, *, now: datetime) -> None:
+    """Post an independent `origin='member_request'` Proposal Card into the President's DM."""
+    if lease.personal_dm_user_id is None:
+        return
+
+    raw_pid = str(lease.payload.get("proposal_id") or "")
+    revision = int(lease.payload.get("revision") or 1)
+    try:
+        proposal_uuid = UUID(raw_pid)
+    except (ValueError, TypeError):
+        return
+
+    async with deps.session_factory() as session:
+        dm = (
+            await session.execute(
+                select(PersonalDm).where(PersonalDm.user_id == lease.personal_dm_user_id)
+            )
+        ).scalar_one_or_none()
+        if dm is None:
+            return
+        proposal = (
+            await session.execute(select(Proposal).where(Proposal.id == proposal_uuid))
+        ).scalar_one_or_none()
+        if (
+            proposal is None
+            or proposal.owner_user_id != dm.user_id
+            or proposal.status != "pending_approval"
+        ):
+            return
+        rev = (
+            await session.execute(
+                select(ProposalRevision).where(
+                    ProposalRevision.proposal_id == proposal.id,
+                    ProposalRevision.revision == revision,
+                )
+            )
+        ).scalar_one_or_none()
+        if rev is None or rev.posted_message_id is not None:
+            return
+        prop_kind = proposal.kind
+        rev_title = rev.title
+        rev_summary = rev.summary
+        req_name = proposal.requested_by_name
+        req_reason = proposal.request_reason
+
+    requester_label = (req_name or "An organization member").strip()
+    reason_clause = f' — "{req_reason.strip()}"' if req_reason and req_reason.strip() else ""
+    card_text = f"{requester_label} requested: {rev_title}{reason_clause}"
+
+    metadata = build_v2_proposal_metadata(
+        headline="Member request",
+        body=card_text,
+        proposal_id=proposal_uuid,
+        revision=revision,
+        proposal_kind=prop_kind,
+        summary=rev_summary,
+        origin="member_request",
+        requested_by_name=req_name,
+    )
+    client_key = f"mreq-{proposal_uuid}-r{revision}"
+
+    msg_client = deps.messaging_for_agent(dm.agent_sub)
+    posted_id: UUID | None = None
+    try:
+        sent = await msg_client.send(
+            dm.conversation_id,
+            client_key=client_key,
+            text=card_text,
+            reply_to_seq=None,
+            metadata=metadata,
+        )
+        posted_id = sent.id
+    except MessagingConflict:
+        logger.info("personal_dm_inbound_card_already_sent")
+        return
+    except MessagingCursorExpired:
+        deps.tokens.invalidate(dm.agent_sub)
+        async with deps.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(PersonalDm)
+                    .where(PersonalDm.user_id == dm.user_id)
+                    .values(needs_resync=True, updated_at=now)
+                )
+        logger.warning("personal_dm_inbound_card_410_resync")
+        return
+    except (MessagingUnavailable, CorePermissionDenied):
+        deps.tokens.invalidate(dm.agent_sub)
+        logger.info("personal_dm_inbound_card_delivery_unavailable")
+        return
+
+    async with deps.session_factory() as session:
+        async with session.begin():
+            await set_revision_posted_message(session, proposal_uuid, revision, posted_id)
+
+
 async def run_personal_dm_confirmation(lease: Lease, deps: Deps, *, now: datetime) -> None:
-    """Deliver a concise `metadata` v2 receipt reply in the organizer's DM after finalize."""
+    """Deliver a concise `metadata` v2 receipt reply in the organizer's or requester's DM."""
     if lease.personal_dm_user_id is None:
         return
 
@@ -1416,16 +1909,54 @@ async def run_personal_dm_confirmation(lease: Lease, deps: Deps, *, now: datetim
     summary = str(lease.payload.get("summary") or "Proposal processed.").strip()
     raw_aid = lease.payload.get("activity_id")
     activity_id = int(raw_aid) if isinstance(raw_aid, int) else None
-
-    headline = "Done" if prop_status == "executed" else "Couldn't apply"
-    metadata = build_v2_reply_metadata(
-        headline=headline,
-        body=summary,
-        activity_id=activity_id,
-        proposal_id=proposal_id or None,
-    )
+    recipient_role = str(lease.payload.get("recipient_role") or "owner")
     safe_pid = proposal_id[:36] if proposal_id else str(lease.run_id)
-    client_key = f"prop-{safe_pid}-r{revision}-{prop_status[:4]}"
+
+    if recipient_role == "requester":
+        custom_headline = lease.payload.get("headline")
+        if isinstance(custom_headline, str) and custom_headline.strip():
+            headline = custom_headline.strip()
+        elif prop_status == "executed":
+            headline = "Approved by President"
+        elif prop_status == "cancelled":
+            headline = "Declined by President"
+        else:
+            headline = "Request couldn't be applied"
+        raw_src_pid = lease.payload.get("source_proposal_id")
+        meta_proposal_id = (
+            str(raw_src_pid).strip()
+            if isinstance(raw_src_pid, str) and raw_src_pid.strip()
+            else None
+        )
+        metadata = build_v2_reply_metadata(
+            headline=headline,
+            body=summary,
+            activity_id=activity_id,
+            proposal_id=meta_proposal_id,
+        )
+        client_key = f"mreq-res-{safe_pid}-r{revision}-{prop_status[:4]}"
+    else:
+        headline = "Done" if prop_status == "executed" else "Couldn't apply"
+        raw_suggestions = lease.payload.get("suggestions")
+        suggestions: list[PersonalSuggestion] = []
+        if isinstance(raw_suggestions, list):
+            for raw_s in raw_suggestions:
+                if not isinstance(raw_s, str):
+                    continue
+                cleaned = raw_s.strip()
+                if not cleaned:
+                    continue
+                suggestions.append(PersonalSuggestion(label=cleaned[:80], message=cleaned[:240]))
+                if len(suggestions) >= MAX_V2_SUGGESTIONS:
+                    break
+        metadata = build_v2_reply_metadata(
+            headline=headline,
+            body=summary,
+            activity_id=activity_id,
+            proposal_id=proposal_id or None,
+            suggestions=suggestions,
+        )
+        client_key = f"prop-{safe_pid}-r{revision}-{prop_status[:4]}"
 
     try:
         await _send_dm_message(

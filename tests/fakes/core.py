@@ -23,6 +23,10 @@ from campusly_ai.core.v2_models import (
     OrgActivityListItem,
     OrganizerActivityDetail,
     OrganizerContext,
+    OrgGroupSummaryOut,
+    OrgMemberListOut,
+    OrgPowerAuditOut,
+    PowerCatalogOut,
     StudentSearchItem,
     ValidateProposalResult,
 )
@@ -67,6 +71,10 @@ class FakeCore:
         self.activity_details: dict[int, OrganizerActivityDetail] = {}
         self.attendance_reports: dict[int, ActivityAttendanceReport] = {}
         self.students: list[StudentSearchItem] = []
+        self.org_groups: dict[int, list[OrgGroupSummaryOut]] = {}
+        self.org_members: dict[int, OrgMemberListOut] = {}
+        self.org_power_audit: dict[int, OrgPowerAuditOut] = {}
+        self.power_catalog: PowerCatalogOut = PowerCatalogOut(powers=[], presets=[])
         self.validate_handler: ValidateHandlerFn | None = None
         self.validate_calls: list[tuple[str, int, list[dict[str, Any]]]] = []
         self.extra_v2_fields: dict[str, dict[str, Any]] = {}
@@ -530,6 +538,76 @@ class FakeCore:
                     "total": len(matches),
                 },
             )
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/groups", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "groups:manage_read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            org_powers = self._actor_org_powers(actor, org_id)
+            if org_powers is not None and "activity.read_internal" not in org_powers:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing activity.read_internal",
+                    },
+                )
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            limit = int(qs.get("limit", ["25"])[0])
+            groups = self.org_groups.get(org_id, [])[:limit]
+            return httpx.Response(
+                200,
+                json={
+                    "org_id": org_id,
+                    "groups": [g.model_dump(mode="json") for g in groups],
+                },
+            )
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/members", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "org_members:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            out = self.org_members.get(org_id)
+            if out is None:
+                out = OrgMemberListOut(
+                    org_id=org_id,
+                    can_manage_members=False,
+                    president=None,
+                    acting_presidents=[],
+                    members=[],
+                )
+            return httpx.Response(200, json=out.model_dump(mode="json"))
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/power-audit", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "org_members:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            out = self.org_power_audit.get(org_id) or OrgPowerAuditOut(org_id=org_id, entries=[])
+            return httpx.Response(200, json=out.model_dump(mode="json"))
+
+        if path == "/ai-tools/v2/power-catalog" and request.method == "GET":
+            err = self._verify_auth(request, "org_members:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            return httpx.Response(200, json=self.power_catalog.model_dump(mode="json"))
 
         if path == "/ai-tools/v2/proposals/validate" and request.method == "POST":
             err = self._verify_auth(request, "proposals:validate")

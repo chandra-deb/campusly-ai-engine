@@ -22,6 +22,11 @@ from campusly_ai.core.v2_models import (
     OrganizerActivityDetail,
     OrganizerContext,
     OrgAttendanceReport,
+    OrgGroupsListOut,
+    OrgMemberListOut,
+    OrgPowerAuditOut,
+    PowerCatalogOut,
+    ProposalValidationErrorItem,
     StudentSearchResult,
     V2Action,
     ValidateProposalResult,
@@ -87,6 +92,7 @@ class CoreClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         allow_404: bool = False,
+        allow_422: bool = False,
     ) -> httpx.Response | None:
         bearer = self._token(frozenset({scope}))
         headers = {
@@ -125,6 +131,8 @@ class CoreClient:
 
         if allow_404 and resp.status_code == 404:
             return None
+        if allow_422 and resp.status_code == 422:
+            return resp
         if resp.status_code == 403 and _extract_error_code(resp) == "permission_denied":
             raise CorePermissionDenied("core denied organizer permission")
         if resp.status_code == 429 or resp.status_code >= 500:
@@ -449,10 +457,122 @@ class CoreClient:
                 "org_id": org_id,
                 "actions": canonical_actions,
             },
+            allow_422=True,
         )
         if resp is None:
             raise CoreContractError("missing response body")
+        if resp.status_code == 422:
+            msg = "Proposal payload rejected by Core schema validation."
+            try:
+                err_body = resp.json()
+            except ValueError:
+                err_body = None
+            if isinstance(err_body, dict):
+                detail = err_body.get("detail")
+                if isinstance(detail, list) and detail:
+                    first = detail[0]
+                    if isinstance(first, dict) and isinstance(first.get("msg"), str):
+                        msg = first["msg"][:500]
+                elif isinstance(err_body.get("message"), str):
+                    msg = err_body["message"][:500]
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=0,
+                        code="validation_failed",
+                        message=msg,
+                    )
+                ],
+            )
         try:
             return ValidateProposalResult.model_validate(self._parse_json(resp))
         except ValidationError as exc:
             raise CoreContractError("invalid ValidateProposalResult payload") from exc
+
+    async def list_org_groups(
+        self,
+        org_id: int,
+        *,
+        actor_id: str,
+        limit: int = 25,
+    ) -> OrgGroupsListOut:
+        """GET /ai-tools/v2/orgs/{org_id}/groups (scope groups:manage_read)."""
+        resp = await self._request(
+            "GET",
+            f"/ai-tools/v2/orgs/{org_id}/groups",
+            scope="groups:manage_read",
+            actor_id=actor_id,
+            params={"limit": max(1, min(limit, 50))},
+        )
+        if resp is None:
+            raise CoreContractError("missing response body")
+        try:
+            return OrgGroupsListOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid OrgGroupsListOut payload") from exc
+
+    async def list_org_members(
+        self,
+        org_id: int,
+        *,
+        actor_id: str,
+    ) -> OrgMemberListOut:
+        """GET /ai-tools/v2/orgs/{org_id}/members (scope org_members:read)."""
+        resp = await self._request(
+            "GET",
+            f"/ai-tools/v2/orgs/{org_id}/members",
+            scope="org_members:read",
+            actor_id=actor_id,
+        )
+        if resp is None:
+            raise CoreContractError("missing response body")
+        try:
+            return OrgMemberListOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid OrgMemberListOut payload") from exc
+
+    async def get_org_power_audit(
+        self,
+        org_id: int,
+        *,
+        actor_id: str,
+        student_id: int | None = None,
+        limit: int = 20,
+    ) -> OrgPowerAuditOut:
+        """GET /ai-tools/v2/orgs/{org_id}/power-audit (scope org_members:read)."""
+        params: dict[str, Any] = {"limit": max(1, min(limit, 50))}
+        if student_id is not None:
+            params["student_id"] = student_id
+        resp = await self._request(
+            "GET",
+            f"/ai-tools/v2/orgs/{org_id}/power-audit",
+            scope="org_members:read",
+            actor_id=actor_id,
+            params=params,
+        )
+        if resp is None:
+            raise CoreContractError("missing response body")
+        try:
+            return OrgPowerAuditOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid OrgPowerAuditOut payload") from exc
+
+    async def get_power_catalog(
+        self,
+        *,
+        actor_id: str,
+    ) -> PowerCatalogOut:
+        """GET /ai-tools/v2/power-catalog (scope org_members:read)."""
+        resp = await self._request(
+            "GET",
+            "/ai-tools/v2/power-catalog",
+            scope="org_members:read",
+            actor_id=actor_id,
+        )
+        if resp is None:
+            raise CoreContractError("missing response body")
+        try:
+            return PowerCatalogOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid PowerCatalogOut payload") from exc

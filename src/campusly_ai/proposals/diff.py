@@ -30,7 +30,7 @@ def _fmt_val(field: str, value: Any, *, tz_name: str) -> str:
         if not value:
             return "none"
         return ", ".join(str(v) for v in value[:6])
-    if field in ("registration_open", "registration_close", "opens_at", "closes_at"):
+    if field in ("registration_open", "registration_close", "opens_at", "closes_at", "expires_at"):
         dt = _parse_iso_dt(value)
         if dt is not None:
             return format_local_dt(dt, tz_name)
@@ -66,6 +66,30 @@ _FIELD_LABELS: dict[str, str] = {
     "opens_at": "Opens at",
     "closes_at": "Closes at",
     "additional_minutes": "Additional minutes",
+    "conversation_ids": "Target groups",
+    "group_ids": "Target groups",
+    "text": "Notice text",
+    "save_as_knowledge": "Save as knowledge",
+    "save_to_knowledge": "Save to knowledge",
+    "knowledge_topic": "Knowledge topic",
+    "knowledge_statement": "Knowledge statement",
+    "knowledge_activity_id": "Linked activity",
+    "reply_text": "Reply text",
+    "post_reply_to_group": "Post reply in group",
+    "resolution_action": "Resolution",
+    "winning_item_id": "Winning item",
+    "post_clarification_to_group": "Post clarification",
+    "clarification_text": "Clarification text",
+    "topic": "Topic",
+    "statement": "Statement",
+    "status": "Status",
+    "activity_id": "Activity",
+    "display_title": "Display title",
+    "preset_id": "Preset",
+    "powers": "Powers",
+    "mode": "Mode",
+    "expires_at": "Expires at",
+    "reason": "Reason",
 }
 
 
@@ -253,6 +277,13 @@ def build_proposal_presentation(
 
     act_by_id = {a.id: a.title for a in hydrated.activities}
     student_by_id = {s.student_id: s.name for s in hydrated.students}
+    group_by_id: dict[str, str] = {}
+    for g in hydrated.groups:
+        group_by_id[g.group_id] = g.name
+        group_by_id[g.conversation_id] = g.name
+    esc_by_id = {e.id: e.topic for e in hydrated.escalations}
+    kb_by_id = {k.id: k.topic for k in hydrated.knowledge_items}
+    preset_by_id = {p.id: p.label for p in hydrated.presets}
 
     first = actions[0]
     first_type = str(first.get("type") or "action")
@@ -346,15 +377,204 @@ def build_proposal_presentation(
             sid = first.get("student_id")
             sname = student_by_id.get(sid, f"#{sid}") if isinstance(sid, int) else "volunteer"
             return kind, f"Remove volunteer ({act_name})"[:120], f"Remove {sname}"[:180]
+        if first_type == "post_group_notice":
+            cids = list(first.get("conversation_ids") or [])
+            gnames = [group_by_id.get(str(c), "Group") for c in cids[:3]]
+            more = f" +{len(cids) - 3}" if len(cids) > 3 else ""
+            notice_title = first.get("title")
+            t_str = f"Post notice: {notice_title}" if notice_title else "Post group notice"
+            kb_note = " · Save to knowledge" if first.get("save_as_knowledge") else ""
+            plural = "s" if len(cids) != 1 else ""
+            notice_summary = f"{len(cids)} group{plural}: {', '.join(gnames)}{more}{kb_note}"
+            return kind, t_str[:120], notice_summary[:180]
+        if first_type == "answer_group_escalation":
+            gid = str(first.get("group_id") or "")
+            eid = first.get("escalation_id")
+            gname = group_by_id.get(gid, "Group")
+            topic = esc_by_id.get(eid, f"Question #{eid}") if isinstance(eid, int) else "Question"
+            parts_a = [gname]
+            if first.get("post_reply_to_group", True):
+                parts_a.append("Post reply")
+            if first.get("save_to_knowledge", True):
+                parts_a.append("Save knowledge")
+            return kind, f"Answer question: {topic}"[:120], " · ".join(parts_a)[:180]
+        if first_type == "resolve_group_conflict":
+            gid = str(first.get("group_id") or "")
+            cid_i = first.get("conflict_id")
+            gname = group_by_id.get(gid, "Group")
+            topic = (
+                esc_by_id.get(cid_i, f"Conflict #{cid_i}") if isinstance(cid_i, int) else "Conflict"
+            )
+            mode_lbl = (
+                "Confirm official info"
+                if first.get("resolution_action") == "confirm_core"
+                else f"Keep item #{first.get('winning_item_id')}"
+            )
+            return kind, f"Resolve conflict: {topic}"[:120], f"{gname} · {mode_lbl}"[:180]
+        if first_type == "dismiss_group_escalation":
+            gid = str(first.get("group_id") or "")
+            eid = first.get("escalation_id")
+            gname = group_by_id.get(gid, "Group")
+            topic = (
+                esc_by_id.get(eid, f"Escalation #{eid}") if isinstance(eid, int) else "Escalation"
+            )
+            return kind, f"Dismiss escalation: {topic}"[:120], f"Dismiss in {gname}"[:180]
+        if first_type == "add_group_knowledge":
+            gids = list(first.get("group_ids") or [])
+            gnames = [group_by_id.get(str(g), "Group") for g in gids[:3]]
+            more = f" +{len(gids) - 3}" if len(gids) > 3 else ""
+            topic = str(first.get("topic") or "Fact")
+            return (
+                kind,
+                f"Add knowledge: {topic}"[:120],
+                f"{len(gids)} group{'s' if len(gids) != 1 else ''}: {', '.join(gnames)}{more}"[
+                    :180
+                ],
+            )
+        if first_type == "update_group_knowledge":
+            gid = str(first.get("group_id") or "")
+            iid = first.get("item_id")
+            gname = group_by_id.get(gid, "Group")
+            topic = str(
+                first.get("topic")
+                or (kb_by_id.get(iid) if isinstance(iid, int) else None)
+                or f"Item #{iid}"
+            )
+            return kind, f"Update knowledge: {topic}"[:120], f"Update in {gname}"[:180]
+        if first_type == "remove_group_knowledge":
+            gid = str(first.get("group_id") or "")
+            iid = first.get("item_id")
+            gname = group_by_id.get(gid, "Group")
+            topic = kb_by_id.get(iid, f"Item #{iid}") if isinstance(iid, int) else "Knowledge item"
+            return kind, f"Remove knowledge: {topic}"[:120], f"Remove from {gname}"[:180]
+        if first_type == "add_org_member":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Student"
+            preset = first.get("preset_id")
+            powers = first.get("powers") or []
+            if preset:
+                pdesc = f"Preset: {preset_by_id.get(str(preset), str(preset))}"
+            elif powers:
+                pdesc = f"{len(powers)} power{'s' if len(powers) != 1 else ''}"
+            else:
+                pdesc = "Member (no powers)"
+            return kind, f"Add {sname} to team"[:120], pdesc[:180]
+        if first_type == "update_org_member_powers":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Member"
+            pmode = str(first.get("mode") or "replace")
+            preset = first.get("preset_id")
+            powers = first.get("powers") or []
+            verb = {"add": "Grant powers to", "revoke": "Revoke powers from"}.get(
+                pmode, "Update powers for"
+            )
+            if preset:
+                pdesc = f"{pmode}: {preset_by_id.get(str(preset), str(preset))}"
+            else:
+                pdesc = f"{pmode}: {', '.join(str(p) for p in powers[:3]) or 'clear all'}"
+            return kind, f"{verb} {sname}"[:120], pdesc[:180]
+        if first_type == "update_org_member_title":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Member"
+            dtitle = first.get("display_title")
+            return (
+                kind,
+                f"Update title for {sname}"[:120],
+                f"Title: {dtitle}" if dtitle else "Clear display title",
+            )
+        if first_type == "remove_org_member":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Member"
+            return (
+                kind,
+                f"Remove {sname} from team"[:120],
+                "Revokes membership and all delegated powers",
+            )
+        if first_type == "assign_acting_president":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Student"
+            return (
+                kind,
+                f"Appoint {sname} as Acting President"[:120],
+                "Grants all current and future operational organization powers",
+            )
+        if first_type == "revoke_acting_president":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Member"
+            return (
+                kind,
+                f"Revoke Acting President ({sname})"[:120],
+                "Removes temporary acting president access",
+            )
+        if first_type == "add_org_group_leader":
+            sid = first.get("student_id")
+            sname = student_by_id.get(sid, f"Student #{sid}") if isinstance(sid, int) else "Member"
+            cids = list(first.get("conversation_ids") or [])
+            gnames = [group_by_id.get(str(c), "Group") for c in cids[:3]]
+            more = f" +{len(cids) - 3}" if len(cids) > 3 else ""
+            return (
+                kind,
+                f"Make {sname} group leader"[:120],
+                f"{len(cids)} group{'s' if len(cids) != 1 else ''}: {', '.join(gnames)}{more}"[
+                    :180
+                ],
+            )
+        if first_type == "submit_president_request":
+            inner = first.get("requested_action") or {}
+            itype = str(inner.get("type") or "")
+            if itype == "publish_activity":
+                iaid = inner.get("activity_id")
+                iname = (
+                    act_by_id.get(iaid, f"Activity #{iaid}")
+                    if isinstance(iaid, int)
+                    else "activity"
+                )
+                return (
+                    kind,
+                    f"Request to publish {iname}"[:120],
+                    f"Ask President to publish {iname}"[:180],
+                )
+            if itype == "grant_org_member_powers":
+                preset = inner.get("preset_id")
+                powers = inner.get("powers") or []
+                pdesc = (
+                    preset_by_id.get(str(preset), str(preset))
+                    if preset
+                    else ", ".join(str(p) for p in powers[:3])
+                )
+                return (
+                    kind,
+                    "Request organization permissions"[:120],
+                    f"Ask President for {pdesc}"[:180],
+                )
+            if itype == "add_org_group_leader":
+                cids = list(inner.get("conversation_ids") or [])
+                gnames = [group_by_id.get(str(c), "Group") for c in cids[:3]]
+                return (
+                    kind,
+                    "Request group leader access"[:120],
+                    f"Ask President to add you as leader in {', '.join(gnames)}"[:180],
+                )
+            if itype == "post_group_notice":
+                cids = list(inner.get("conversation_ids") or [])
+                return (
+                    kind,
+                    "Request President to post notice"[:120],
+                    f"Ask President to broadcast notice to {len(cids)} group"
+                    + ("s" if len(cids) != 1 else ""),
+                )
+            return kind, "Send request to President", str(first.get("reason") or "")[:180]
 
     # Multi-action bundle
     types = [str(a.get("type")) for a in actions]
     aid = first.get("activity_id")
-    act_name = act_by_id.get(aid, f"Activity #{aid}") if isinstance(aid, int) else "Activity"
-    if "create_attendance_window" in types and "assign_session_volunteers" in types:
+    act_name = act_by_id.get(aid, f"Activity #{aid}") if isinstance(aid, int) else None
+    if "create_attendance_window" in types and "assign_session_volunteers" in types and act_name:
         title = f"Attendance window & volunteers ({act_name})"[:120]
-    else:
+    elif act_name:
         title = f"{len(actions)} updates for {act_name}"[:120]
+    else:
+        title = f"{len(actions)} organization updates"[:120]
     summary_parts: list[str] = []
     for a in actions[:4]:
         at = a.get("type")
