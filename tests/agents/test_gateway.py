@@ -589,6 +589,146 @@ async def test_pydantic_ai_gateway_personal_assistant_tools_and_permission_propa
     assert any("YYYY-MM-DD" in msg for msg in retry_parts_seen)
 
 
+async def test_personal_assistant_gateway_returns_structured_power_denials(
+    settings: Settings,
+) -> None:
+    """With _ScopedPersonalTools, forbidden read/validate tools refuse without Core I/O."""
+    import json
+    from typing import cast
+
+    import httpx
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from campusly_ai.agents.personal_dm_run import _ScopedPersonalTools
+    from campusly_ai.agents.personal_models import PersonalDmContext
+    from campusly_ai.core.client import CoreClient
+    from campusly_ai.core.credentials import AgentTokenCache
+    from campusly_ai.core.v2_models import OrganizerOrgContext
+    from campusly_ai.deps import Deps
+    from tests.fakes.core import FakeCore
+    from tests.fakes.messaging import FakeMessaging
+    from tests.fakes.model import FakeGateway
+
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    core_client = CoreClient(
+        httpx.AsyncClient(transport=fake_core.transport),
+        "http://core.test",
+        lambda scopes: " ".join(scopes),
+    )
+    deps = Deps(
+        settings=settings,
+        session_factory=cast(async_sessionmaker[AsyncSession], None),
+        core=core_client,
+        tokens=AgentTokenCache(core_client.agent_credential),
+        http=httpx.AsyncClient(transport=fake_msg.transport),
+        gateway=FakeGateway(),
+        clock=lambda: T0,
+    )
+    drafter_tools = _ScopedPersonalTools(
+        deps=deps,
+        owner_user_id="u-drafter",
+        org_powers={
+            12: frozenset(
+                {
+                    "activity.create",
+                    "activity.edit",
+                    "activity.read_internal",
+                    "personal_assistant.use",
+                }
+            )
+        },
+        org_names={12: "CESS"},
+        now_utc=T0,
+        tz_name="Asia/Shanghai",
+    )
+
+    tool_returns: dict[str, dict[str, object]] = {}
+
+    def drafter_responder(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name="search_students", args={"query": "Rahim"}),
+                    ToolCallPart(
+                        tool_name="get_org_attendance_report",
+                        args={"org_id": 12, "session_date": "2026-12-23"},
+                    ),
+                    ToolCallPart(
+                        tool_name="validate_proposal_draft",
+                        args={
+                            "org_id": 12,
+                            "actions": [
+                                {
+                                    "type": "publish_activity",
+                                    "activity_id": 101,
+                                    "expected_version": "act-1",
+                                }
+                            ],
+                        },
+                    ),
+                ]
+            )
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart):
+                        payload = (
+                            p.content if isinstance(p.content, dict) else json.loads(str(p.content))
+                        )
+                        tool_returns[p.tool_name] = payload
+        output_tool = info.output_tools[0].name
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name=output_tool,
+                    args={
+                        "mode": "reply",
+                        "headline": "Permission required",
+                        "reply_text": "Please ask your organization President for access.",
+                    },
+                )
+            ]
+        )
+
+    msg = ChatMessage(id=uuid4(), seq=1, sender="human:u-drafter", created_at=T0, text="Publish")
+    pa_ctx = PersonalDmContext(
+        owner_user_id="u-drafter",
+        owner_name="Lin",
+        conversation_id=uuid4(),
+        default_timezone="Asia/Shanghai",
+        now_utc=T0,
+        organizations=[
+            OrganizerOrgContext(
+                org_id=12,
+                name="CESS",
+                role="MEMBER",
+                is_acting=False,
+                display_title="Activity Drafter",
+                powers=[
+                    "activity.create",
+                    "activity.edit",
+                    "activity.read_internal",
+                    "personal_assistant.use",
+                ],
+            )
+        ],
+        messages=[msg],
+        recent=[msg],
+    )
+
+    gw = PydanticAIGateway(settings, model_override=FunctionModel(drafter_responder))
+    dec = await gw.personal_assistant(pa_ctx, tools=drafter_tools)
+    assert dec.mode == "reply"
+    assert fake_core.recorded_scopes == []  # ZERO Core calls made!
+    assert tool_returns["search_students"]["error"] == "permission_denied"
+    assert tool_returns["get_org_attendance_report"]["error"] == "permission_denied"
+    assert tool_returns["validate_proposal_draft"]["valid"] is False
+    errors = cast(list[dict[str, object]], tool_returns["validate_proposal_draft"]["errors"])
+    assert errors[0]["code"] == "missing_power"
+    assert "activity.publish" in str(errors[0]["message"])
+
+
 @pytest.mark.live
 async def test_live_smoke_deepseek() -> None:
     if os.environ.get("CAMPUSLY_AI_LIVE_LLM") != "1":

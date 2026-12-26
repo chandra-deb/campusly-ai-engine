@@ -342,3 +342,101 @@ def test_canonical_c7_content_hash_and_action_schema_guardrails() -> None:
         QuestionnaireQuestion(id="q1", type="number", label="Age", min=True)
     with pytest.raises(ValidationError):
         QuestionnaireQuestion(id="q2", type="single_choice", label="Track", options=["AI", "AI"])
+
+
+async def test_v3_member_role_display_title_extra_forbid_and_user_context_actor_header() -> None:
+    """Verify V3 MEMBER role + optional display_title, strict extra='forbid', and actor header."""
+    # Direct DTO validation: MEMBER with display_title, MEMBER without display_title, ADMIN
+    member_with_title = OrganizerOrgContext.model_validate(
+        {
+            "org_id": 12,
+            "name": "CESS",
+            "role": "MEMBER",
+            "is_acting": False,
+            "display_title": "Event Ops Lead",
+            "powers": [
+                "activity.read_internal",
+                "attendance.manage",
+                "attendance.read_stats",
+                "personal_assistant.use",
+                "registration.read",
+                "volunteer.manage",
+            ],
+        }
+    )
+    assert member_with_title.role == "MEMBER"
+    assert member_with_title.display_title == "Event Ops Lead"
+
+    member_no_title = OrganizerOrgContext.model_validate(
+        {
+            "org_id": 19,
+            "name": "Robotics Club",
+            "role": "MEMBER",
+            "is_acting": False,
+            "powers": ["activity.create", "activity.read_internal", "personal_assistant.use"],
+        }
+    )
+    assert member_no_title.display_title is None
+
+    # Legacy VICE_PRESIDENT role and unknown fields are rejected fail-closed
+    with pytest.raises(ValidationError):
+        OrganizerOrgContext.model_validate(
+            {
+                "org_id": 12,
+                "name": "CESS",
+                "role": "VICE_PRESIDENT",
+                "is_acting": False,
+                "powers": ["personal_assistant.use"],
+            }
+        )
+    with pytest.raises(ValidationError):
+        OrganizerOrgContext.model_validate(
+            {
+                "org_id": 12,
+                "name": "CESS",
+                "role": "MEMBER",
+                "is_acting": False,
+                "display_title": "Event Ops Lead",
+                "powers": ["personal_assistant.use"],
+                "unexpected_field": True,
+            }
+        )
+
+    # Wire round-trip via CoreClient.user_context always sends X-Campusly-Actor-Id == user_id
+    fake = FakeCore(now=T0)
+    fake.add_organizer(
+        OrganizerContext(
+            user_id="u-member-1",
+            name="Rahim Ahmed",
+            eligible=True,
+            is_admin=False,
+            default_timezone="Asia/Shanghai",
+            organizations=[member_with_title, member_no_title],
+        )
+    )
+    client = _make_v2_client(fake)
+
+    ctx_default = await client.user_context("u-member-1")
+    assert ctx_default is not None
+    assert ctx_default.organizations[0].role == "MEMBER"
+    assert ctx_default.organizations[0].display_title == "Event Ops Lead"
+    assert ctx_default.organizations[1].display_title is None
+
+    ctx_explicit = await client.user_context("u-member-1", actor_id="u-member-1")
+    assert ctx_explicit is not None
+    assert fake.recorded_actors == [
+        ("/ai-tools/v2/users/u-member-1/context", "u-member-1"),
+        ("/ai-tools/v2/users/u-member-1/context", "u-member-1"),
+    ]
+
+    # Mismatched or blank actor_id/user_id is rejected locally before issuing HTTP call
+    with pytest.raises(ValueError, match="actor_id must match user_id"):
+        await client.user_context("u-member-1", actor_id="u-other")
+    with pytest.raises(ValueError, match="user_id must be non-blank"):
+        await client.user_context("   ")
+    assert len(fake.recorded_actors) == 2
+
+    # Extra unknown field in user_context response fails closed via CoreContractError
+    fake.extra_v2_fields["user_context"] = {"leaked_flag": True}
+    with pytest.raises(CoreContractError):
+        await client.user_context("u-member-1")

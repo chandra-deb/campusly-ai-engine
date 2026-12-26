@@ -1,0 +1,147 @@
+PASS AI Engine /readyz :: status=200
+PASS Messaging /readyz :: status=200
+PASS register president :: status=201
+PASS login president :: status=200
+PASS register acting :: status=201
+PASS login acting :: status=200
+PASS register drafter :: status=201
+PASS login drafter :: status=200
+PASS register event_ops :: status=201
+PASS login event_ops :: status=200
+PASS register group_assistant :: status=201
+PASS login group_assistant :: status=200
+PASS register regular :: status=201
+PASS login regular :: status=200
+PASS register unprivileged :: status=201
+PASS login unprivileged :: status=200
+PASS register external_reviewer :: status=201
+PASS login external_reviewer :: status=200
+PASS register applicant :: status=201
+PASS login applicant :: status=200
+PASS register volunteer :: status=201
+PASS login volunteer :: status=200
+PASS register revocation_ops :: status=201
+PASS login revocation_ops :: status=200
+PASS register revocation_manager :: status=201
+PASS login revocation_manager :: status=200
+PASS register ui_group_assistant :: status=201
+PASS login ui_group_assistant :: status=200
+PASS register browser_drafter :: status=201
+PASS login browser_drafter :: status=200
+PASS resolved all synthetic student PKs :: count=14
+PASS provision org/activities/sessions/registrations fixture :: org=6 boot=26 session=18 draft=28
+PASS power-catalog 200 + no-store + 10 powers + 4 presets :: status=200 powers=10 presets=4
+PASS event_ops preset includes registration.read :: ['attendance.manage', 'registration.read', 'volunteer.manage']
+PASS president /auth/me full sorted powers + can_manage_members=true :: role=PRESIDENT powers=11
+PASS add member Activity Drafter :: status=201 cache=no-store
+PASS drafter member direct/effective powers + display_title :: effective=['activity.create', 'activity.edit', 'activity.read_internal', 'personal_assistant.use']
+PASS add member Event Ops :: status=201 cache=no-store
+PASS event_ops member effective powers sorted + display_title :: effective=['activity.read_internal', 'attendance.manage', 'attendance.read_stats', 'personal_assistant.use', 'registration.read', 'volunteer.manage']
+PASS add member Group Assistant :: status=201 cache=no-store
+PASS group_assistant member effective powers :: ['activity.read_internal', 'group_assistant.manage', 'personal_assistant.use']
+PASS add member 0-power regular member :: status=201 cache=no-store
+PASS 0-power member has empty direct/effective powers :: effective=[]
+PASS add member Revocation Ops member :: status=201 cache=no-store
+PASS add member Revocation Manager member :: status=201 cache=no-store
+PASS add member UI Group Assistant member :: status=201 cache=no-store
+PASS add member UI Drafter member :: status=201 cache=no-store
+PASS GET members lists president, titles and all added members (no-store) :: members=8
+PASS GET power-audit 200 + no-store + real grant entries :: entries=15
+PASS assign acting president 200 :: status=200
+PASS acting president /auth/me PRESIDENT is_acting=true, powers full, can_manage=false :: is_acting=True manage=False
+PASS acting president can read /members, /power-audit, /acting-president :: members=200 audit=200 acting=200
+PASS acting POST /members 403 :: status=403
+PASS acting PATCH /members/{sid} 403 :: status=403
+PASS acting PUT /members/{sid}/powers 403 :: status=403
+PASS acting DELETE /members/{sid} 403 :: status=403
+PASS acting PUT /acting-president 403 :: status=403
+PASS acting DELETE /acting-president 403 :: status=403
+PASS DELETE active acting president member returns 409 acting_president_active (no-store) :: status=409 body={"error":"Conflict Error","message":"Revoke acting president status before removing this member.","details":{"code":"acting_president_active"}}
+PASS 403 on /members carries Cache-Control: no-store :: status=403 cache=no-store
+PASS 0-power member /auth/me shows role MEMBER powers [] can_manage_members false :: powers=[]
+PASS 0-power member personal-dm returns eligible=false :: status=200 eligible=False
+PASS drafter /auth/me exact sorted powers + can_manage_members false :: powers=['activity.create', 'activity.edit', 'activity.read_internal', 'personal_assistant.use']
+PASS drafter personal-dm provisions pa-<uid> DM role MEMBER + powers :: status=200 role=MEMBER
+PASS AI context emits MEMBER + display_title + sorted powers (no-store) :: status=200 role=MEMBER
+PASS AI context rejects missing actor (400 actor_required) and mismatch (403) :: missing=400 mismatch=403
+PASS drafter messaging token :: status=200
+PASS send DM v3-drafter-create-857068 :: status=200
+PASS drafter draft proposal card posted
+PASS drafter proposal metadata create_activity_bundle :: kind=create_activity_bundle headline=Review draft
+PASS drafter proposal is draft-only with publish_blockers + no missing_powers :: allowed=['draft'] blockers=['Missing activity.publish permission.']
+PASS drafter proposal action title matches prompt + card text warns publish :: title=V3 Draft Workshop 857068
+PASS drafter approves draft -> executed DRAFT activity (no-store) :: status=200 activity_id=31 activity_status=DRAFT
+PASS drafter opens created DRAFT via GET /activities/{id} 200 :: status=200
+PASS drafter PATCH /publish is 403 :: status=403
+PASS send DM v3-drafter-publish-857068 :: status=200
+PASS drafter chat publish request refused with activity.publish :: I can't publish it — your role in V3 E2E Org 857068 is Activity Drafter (activity.create, activity.edit, activity.read_internal), and publishing requires the `a
+PASS drafter GET /api/students/search is 403 :: status=403
+PASS drafter GET /ai-tools/v2/students/search is 403 permission_denied :: status=403
+PASS event ops /auth/me exact sorted powers + display_title + can_manage_members false :: powers=['activity.read_internal', 'attendance.manage', 'attendance.read_stats', 'personal_assistant.use', 'registration.read', 'volunteer.manage']
+PASS event ops personal-dm provisions pa-<uid> DM role MEMBER :: status=200 role=MEMBER
+PASS event ops messaging token :: status=200
+PASS send DM v3-ops-report-857068 :: status=200
+PASS event ops attendance report card posted
+PASS attendance report metadata targets bootcamp + string metrics :: activityId=None metrics=8
+PASS send DM v3-ops-window-857068 :: status=200
+PASS event ops window+volunteer proposal card posted
+PASS event ops bundle targets boot activity/session with VOLUNTEER live window :: window=VOLUNTEER volunteers=[80]
+PASS event ops bundle executed (window + volunteer assigned) :: status=200 windows=[9] volunteers=[80]
+PASS event ops GET /activities/{id}/registrations 200 roster includes students :: status=200 regs=2
+PASS event ops GET session windows 200 includes created window :: status=200 count=1
+PASS event ops GET window stats 200 :: status=200
+PASS event ops GET session stats 200 :: status=200
+PASS event ops GET /students/search 200 finds volunteer :: status=200
+PASS event ops denied 403 on activity create/edit/publish :: create=403 edit=403 publish=403
+PASS revocation manager personal-dm eligible :: status=200
+PASS revocation manager messaging token :: status=200
+PASS send DM v3-mgr-bundle-857068 :: status=200
+PASS revocation manager bundle proposal card posted
+PASS revocation manager proposal initially pending with publish+draft :: status=pending_approval allowed=['publish', 'draft'] preferred=publish
+PASS replace powers revocation manager (remove activity.publish, keep create/edit) :: status=200
+PASS GET proposal strips publish -> draft only + preferred draft + blocker :: allowed=['draft'] preferred=draft blockers=['Missing activity.publish permission.'] missing=[]
+PASS stale approve publish -> 403 permission_denied + reverted pending_approval (no-store) :: status=403 error=permission_denied current=pending_approval
+PASS GET after rejected decision still pending_approval (revert_to_pending, not failed) :: status=pending_approval
+PASS partially revoked member can Cancel cleanly -> cancelled 200 :: status=200 proposal=cancelled
+PASS replace powers revocation manager (revoke last power) :: status=200
+PASS revoking last power flips personal-dm eligible=false + pa-<uid> credential 403 :: dm_eligible=False cred_before=200 cred_after=403
+PASS revocation ops personal-dm eligible :: status=200
+PASS revocation ops messaging token :: status=200
+PASS send DM v3-rops-window-857068 :: status=200
+PASS revocation ops window proposal card posted
+PASS replace powers revocation ops (remove attendance.manage, keep volunteer/registration) :: status=200
+PASS GET partial-revoked proposal returns missing_powers=['attendance.manage'] :: missing=['attendance.manage'] status=pending_approval
+PASS partial revocation keeps personal-dm eligible=true :: eligible=True
+PASS partial-revoked approve -> 403 permission_denied + reverted pending_approval :: status=403 error=permission_denied current=pending_approval missing=['attendance.manage']
+PASS partial-revoked proposal remains pending_approval with missing_powers :: status=pending_approval missing=['attendance.manage']
+PASS president creates org-bound assistant group + active invite :: status=201 synced=True
+PASS group_assistant + UI group_assistant redeem invite as members :: ga=200 ui=200
+PASS group_assistant detail: caller_role=member, can_manage_assistant=true :: caller_role=member can_manage=True
+PASS group_assistant eligible-activities includes org activity :: status=200
+PASS group_assistant reads/updates Leader Panel settings :: get=200 patch=200
+PASS group_assistant manages knowledge (list/create/update/delete) leaving venue item :: initial=200 add=201 patch=200 del=204
+PASS group_assistant reads escalations 200 :: status=200
+PASS group_assistant led-groups includes org group (no-store) :: status=200 groups=1
+PASS group_assistant draft-reply 200 grounded in leader knowledge (no-store) :: status=200 outcome=unanswered text=
+PASS group_assistant can link (200) / unlink (204) org activity in group :: link=200 unlink=204
+PASS replace powers group_assistant (revoke group_assistant.manage) :: status=200
+PASS revoked group_assistant PATCH settings 403 :: status=403
+PASS revoked group_assistant GET knowledge 403 :: status=403
+PASS revoked group_assistant POST knowledge 403 :: status=403
+PASS revoked group_assistant GET escalations 403 :: status=403
+PASS revoked group_assistant POST link activity 403 :: status=403
+PASS revoked group_assistant DELETE unlink activity 403 :: status=403
+PASS revoked group_assistant draft-reply 403 :: status=403
+PASS all manager-gated Leader Panel proxies return 403 immediately after revocation :: statuses=[403, 403, 403, 403, 403, 403, 403]
+PASS non-gated GET settings stays member-readable (200) after revocation :: status=200
+PASS revoked led-groups empty + caller_role member + can_manage false :: led=[] caller_role=member can_manage=False
+PASS Messaging membership role remains 'member' before and after Core power revocation :: before=member after=member
+PASS unprivileged 403 on DRAFT list/detail and check-eligibility REGISTERED/WALK_IN :: list=403 detail=403 eligible_reg=403 eligible_walk=403
+PASS public GET /activities?org_id returns 200 with reviewer_emails redacted :: status=200 published=3 active_reviewers=[]
+PASS external reviewer has zero org powers + personal-dm eligible=false :: roles=[] eligible=False
+PASS external reviewer additive union: list, registrations, review, window :: list_reviewers=['985706808@nuist.edu.cn'] regs=200 detail=200 review=200 window=201
+PASS live LLM Personal Assistant turns served + metrics expose no PII :: status=200
+STATE: /tmp/opencode/v3-m1-stack/browser-state.json
+
+SUMMARY: 143 passed, 0 failed, 0 skipped
+V3_M1_LIVE_4REPO_E2E=PASS

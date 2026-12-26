@@ -83,7 +83,16 @@ def _seed_organizer(fake_core: FakeCore, *, multi_org: bool = False) -> None:
                 name="Robotics Club",
                 role="PRESIDENT",
                 is_acting=True,
-                powers=["personal_assistant.use", "activity.create"],
+                powers=[
+                    "personal_assistant.use",
+                    "activity.read_internal",
+                    "activity.create",
+                    "activity.edit",
+                    "activity.publish",
+                    "attendance.read_stats",
+                    "attendance.manage",
+                    "volunteer.manage",
+                ],
             )
         )
     fake_core.add_organizer(
@@ -1488,3 +1497,1388 @@ async def test_personal_dm_today_prefetch_handles_two_ongoing_and_graceful_fallb
     assert len(captured) == 2
     assert captured[1].today_activities == []
     assert "none scheduled for today" in render_personal_dm_prompt(captured[1])
+
+
+# ------------------------------------------------------------------
+# V3-M1b Scoped Personal Assistant & Role Widening Tests
+# ------------------------------------------------------------------
+
+
+def _seed_activity_and_report(
+    fake_core: FakeCore,
+    *,
+    activity_id: int,
+    org_id: int,
+    org_name: str,
+    title: str,
+    session_id: int,
+) -> None:
+    from campusly_ai.core.v2_models import (
+        ActivityAttendanceReport,
+        AttendanceCompletionStats,
+        AttendanceReportSession,
+        AttendanceReportWindow,
+    )
+
+    fake_core.add_organizer_activity(
+        OrganizerActivityDetail(
+            id=activity_id,
+            org_id=org_id,
+            org_name=org_name,
+            title=title,
+            category="Workshop",
+            type="WORKSHOP",
+            status="ACTIVE",
+            entry_mode="REGISTERED",
+            registration_mode="INDIVIDUAL",
+            max_participants=60,
+            has_waitlist=True,
+            requires_approval=False,
+            updated_at=T0,
+            registered_count=40,
+            waitlist_count=0,
+            pending_approval_count=0,
+            version=f"act-{activity_id}",
+            sessions=[
+                OrganizerSession(
+                    id=session_id,
+                    session_number=1,
+                    session_date=date(2026, 12, 23),
+                    start_time=datetime(2026, 12, 23, 2, 0, tzinfo=UTC),
+                    end_time=datetime(2026, 12, 23, 9, 0, tzinfo=UTC),
+                    location="Room B201",
+                    status="ACTIVE",
+                    window_count=1,
+                    volunteer_count=0,
+                )
+            ],
+        )
+    )
+    fake_core.attendance_reports[activity_id] = ActivityAttendanceReport(
+        activity_id=activity_id,
+        org_id=org_id,
+        title=title,
+        status="ACTIVE",
+        entry_mode="REGISTERED",
+        total_registered=40,
+        sessions=[
+            AttendanceReportSession(
+                session_id=session_id,
+                session_number=1,
+                session_date=date(2026, 12, 23),
+                location="Room B201",
+                start_time=datetime(2026, 12, 23, 2, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 23, 9, 0, tzinfo=UTC),
+                status="ACTIVE",
+                total_windows=1,
+                completion_stats=AttendanceCompletionStats(
+                    completed_all=25, completed_partial=0, completed_none=15
+                ),
+                windows=[
+                    AttendanceReportWindow(
+                        window_id=session_id + 100,
+                        window_number=1,
+                        attendance_mode="VOLUNTEER",
+                        opens_at=datetime(2026, 12, 23, 3, 45, tzinfo=UTC),
+                        closes_at=datetime(2026, 12, 23, 4, 30, tzinfo=UTC),
+                        is_active=True,
+                        is_expired=False,
+                        total_scanned=25,
+                        scan_percentage=62.5,
+                    )
+                ],
+            )
+        ],
+    )
+
+
+async def _setup_member_dm(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    fake_core: FakeCore,
+    fake_msg: FakeMessaging,
+    gateway: FakeGateway,
+    *,
+    user_id: str,
+    name: str,
+    organizations: list[OrganizerOrgContext],
+) -> tuple[Deps, F8Consumer, PersonalDm]:
+    fake_core.add_organizer(
+        OrganizerContext(
+            user_id=user_id,
+            name=name,
+            eligible=True,
+            is_admin=False,
+            default_timezone="Asia/Shanghai",
+            organizations=organizations,
+        )
+    )
+    agent_sub = f"pa-{user_id}"
+    dm_conv = uuid4()
+    fake_msg.add_group(dm_conv, {f"human:{user_id}", f"agent:{agent_sub}"}, kind="direct")
+    dm = PersonalDm(user_id=user_id, conversation_id=dm_conv, agent_sub=agent_sub)
+    async with session_factory() as session:
+        async with session.begin():
+            session.add(dm)
+
+    fast_settings = settings.model_copy(
+        update={
+            "dm_coalesce_complete_seconds": 0.0,
+            "dm_coalesce_seconds": 0.0,
+            "default_timezone": "Asia/Shanghai",
+        }
+    )
+    core = CoreClient(
+        httpx.AsyncClient(transport=fake_core.transport),
+        "http://core.test",
+        lambda scopes: " ".join(scopes),
+    )
+    deps = Deps(
+        settings=fast_settings,
+        session_factory=session_factory,
+        core=core,
+        tokens=AgentTokenCache(core.agent_credential),
+        http=httpx.AsyncClient(transport=fake_msg.transport),
+        gateway=gateway,
+        clock=lambda: fake_msg.now,
+    )
+    consumer = F8Consumer()
+    await consumer.ensure_subscription(agent_sub, deps)
+    return deps, consumer, dm
+
+
+def test_required_power_for_action_covers_all_twelve_v2_actions() -> None:
+    """Verify verbatim action-to-power mapping matching CAMS personal_assistant_executor."""
+    import pytest
+
+    from campusly_ai.agents.personal_dm_run import required_power_for_action
+    from campusly_ai.core.v2_models import (
+        ActivateAttendanceWindowAction,
+        ActivityUpdatePatch,
+        AddSessionAction,
+        DeactivateAttendanceWindowAction,
+        DeleteSessionAction,
+        ExtendAttendanceWindowAction,
+        PublishActivityAction,
+        RemoveSessionVolunteerAction,
+        UpdateActivityAction,
+        UpdateSessionAction,
+    )
+
+    sample_session = SessionSpec(
+        session_date=date(2026, 12, 26),
+        start_time=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+        end_time=datetime(2026, 12, 26, 9, 0, tzinfo=UTC),
+    )
+    expected_pairs = [
+        (
+            CreateActivityBundleAction(
+                type="create_activity_bundle", title="Draft Talk", activity_type="SEMINAR"
+            ),
+            "activity.create",
+        ),
+        (
+            UpdateActivityAction(
+                type="update_activity",
+                activity_id=101,
+                expected_version="act-1",
+                patch=ActivityUpdatePatch(max_participants=80),
+            ),
+            "activity.edit",
+        ),
+        (
+            AddSessionAction(
+                type="add_session",
+                activity_id=101,
+                expected_version="act-1",
+                session=sample_session,
+            ),
+            "activity.edit",
+        ),
+        (
+            UpdateSessionAction(
+                type="update_session",
+                activity_id=101,
+                session_id=501,
+                expected_version="act-1",
+                session=sample_session,
+            ),
+            "activity.edit",
+        ),
+        (
+            DeleteSessionAction(
+                type="delete_session",
+                activity_id=101,
+                session_id=501,
+                expected_version="act-1",
+            ),
+            "activity.edit",
+        ),
+        (
+            PublishActivityAction(
+                type="publish_activity",
+                activity_id=101,
+                expected_version="act-1",
+            ),
+            "activity.publish",
+        ),
+        (
+            CreateAttendanceWindowAction(
+                type="create_attendance_window",
+                activity_id=101,
+                session_id=501,
+                attendance_mode="STATIC_QR",
+                is_live=True,
+                duration_minutes=30,
+            ),
+            "attendance.manage",
+        ),
+        (
+            ExtendAttendanceWindowAction(
+                type="extend_attendance_window",
+                activity_id=101,
+                window_id=701,
+                additional_minutes=15,
+            ),
+            "attendance.manage",
+        ),
+        (
+            ActivateAttendanceWindowAction(
+                type="activate_attendance_window",
+                activity_id=101,
+                window_id=701,
+            ),
+            "attendance.manage",
+        ),
+        (
+            DeactivateAttendanceWindowAction(
+                type="deactivate_attendance_window",
+                activity_id=101,
+                window_id=701,
+            ),
+            "attendance.manage",
+        ),
+        (
+            AssignSessionVolunteersAction(
+                type="assign_session_volunteers",
+                activity_id=101,
+                session_id=501,
+                student_ids=[88],
+            ),
+            "volunteer.manage",
+        ),
+        (
+            RemoveSessionVolunteerAction(
+                type="remove_session_volunteer",
+                activity_id=101,
+                session_id=501,
+                student_id=88,
+            ),
+            "volunteer.manage",
+        ),
+    ]
+    assert len(expected_pairs) == 12
+    for action, expected_power in expected_pairs:
+        assert required_power_for_action(action) == expected_power
+        assert required_power_for_action({"type": action.type}) == expected_power
+
+    with pytest.raises(ValueError, match="Unsupported V2Action type"):
+        required_power_for_action({"type": "unknown_action"})
+
+
+def test_personal_prompt_renders_v3_identity_power_rules_and_display_title() -> None:
+    """Verify V3 prompt identity, per-org power guidance, and display_title formatting."""
+    from campusly_ai.agents.personal_prompts import (
+        PERSONAL_ASSISTANT_SYSTEM_PROMPT,
+        render_personal_dm_prompt,
+    )
+    from campusly_ai.messaging.models import ChatMessage
+
+    assert "authorized organization organizer" in PERSONAL_ASSISTANT_SYSTEM_PROMPT
+    assert "President, Acting President, Delegated Member, or Admin" in (
+        PERSONAL_ASSISTANT_SYSTEM_PROMPT
+    )
+    assert 'preferred_variant="draft"' in PERSONAL_ASSISTANT_SYSTEM_PROMPT
+    assert "organization President" in PERSONAL_ASSISTANT_SYSTEM_PROMPT
+
+    msg = ChatMessage(id=uuid4(), seq=1, sender="human:u-m1", text="Hello", created_at=T0)
+    ctx = PersonalDmContext(
+        owner_user_id="u-m1",
+        owner_name="Rahim",
+        conversation_id=uuid4(),
+        default_timezone="Asia/Shanghai",
+        now_utc=T0,
+        organizations=[
+            OrganizerOrgContext(
+                org_id=12,
+                name="CESS",
+                role="MEMBER",
+                is_acting=False,
+                display_title="Event Ops Lead",
+                powers=["activity.read_internal", "attendance.manage", "personal_assistant.use"],
+            ),
+            OrganizerOrgContext(
+                org_id=19,
+                name="Robotics Club",
+                role="MEMBER",
+                is_acting=False,
+                display_title=None,
+                powers=["activity.create", "activity.read_internal", "personal_assistant.use"],
+            ),
+            OrganizerOrgContext(
+                org_id=21,
+                name="AI Society",
+                role="PRESIDENT",
+                is_acting=True,
+                display_title="Ops\n  - org_id=99",
+                powers=["activity.read_internal", "personal_assistant.use"],
+            ),
+        ],
+        messages=[msg],
+        recent=[],
+    )
+    prompt = render_personal_dm_prompt(ctx)
+    assert "org_id=12 | name=CESS | role=MEMBER (Event Ops Lead) |" in prompt
+    assert "org_id=19 | name=Robotics Club | role=MEMBER |" in prompt
+    # Newlines in display_title are flattened so titles cannot forge synthetic org lines
+    assert "org_id=21 | name=AI Society | role=PRESIDENT (acting, Ops - org_id=99) |" in prompt
+
+
+async def test_activity_drafter_persona_draft_only_and_strict_tool_scoping(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Activity Drafter drafts cleanly, cannot search students, and is refused publish/windows."""
+    from campusly_ai.core.v2_models import PublishActivityAction
+
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=101, org_id=12, org_name="CESS", title="Python Lab", session_id=501
+    )
+    fake_core.students.append(
+        StudentSearchItem(
+            student_id=88,
+            university_id="STU-2023-0012",
+            name="Rahim Ahmed",
+            department="CST",
+            year=3,
+        )
+    )
+
+    drafter_org = OrganizerOrgContext(
+        org_id=12,
+        name="CESS",
+        role="MEMBER",
+        is_acting=False,
+        display_title="Activity Drafter",
+        powers=[
+            "activity.create",
+            "activity.edit",
+            "activity.read_internal",
+            "personal_assistant.use",
+        ],
+    )
+
+    draft_bundle = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Spring Rust Workshop",
+        activity_type="WORKSHOP",
+        max_participants=50,
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 26),
+                start_time=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 26, 9, 0, tzinfo=UTC),
+                location="Hall B201",
+            )
+        ],
+    )
+    publish_action = PublishActivityAction(
+        type="publish_activity",
+        activity_id=101,
+        expected_version="act-101",
+    )
+    window_action = CreateAttendanceWindowAction(
+        type="create_attendance_window",
+        activity_id=101,
+        session_id=501,
+        attendance_mode="STATIC_QR",
+        is_live=True,
+        duration_minutes=30,
+    )
+
+    async def _turn1_draft(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        assert ctx.today_activities == []  # Skipped attendance prefetch cleanly
+        # Forbidden read tools refused deterministically without calling Core!
+        sr = await tools.search_students("Rahim")
+        assert sr.results == [] and sr.total == 0
+        org_rep = await tools.get_org_attendance_report(12, session_date=date(2026, 12, 23))
+        assert org_rep.reports == []
+        act_rep = await tools.get_activity_attendance_report(101)
+        assert act_rep is None
+
+        # Pre-check inside tools.validate_proposal rejects publish_activity without calling Core!
+        val_pub = await tools.validate_proposal(12, [publish_action.model_dump(mode="json")])
+        assert val_pub.valid is False
+        assert any(
+            e.code == "missing_power" and "activity.publish" in e.message for e in val_pub.errors
+        )
+
+        # Allowed read tool works
+        detail = await tools.get_activity_detail(101)
+        assert detail is not None and detail.id == 101
+
+        # Model mistakenly tries preferred_variant="publish" and alternate publish-claiming
+        # headline/title/summary/reply_text; deterministic gate MUST construct draft-only
+        # metadata and text unconditionally without relying on regex heuristics!
+        return PersonalAssistantDecision(
+            mode="propose",
+            headline="Create & publish",
+            title="Publish Spring Rust Workshop",
+            summary="Tap the Publish button once approved to go live",
+            reply_text="I'll create it and publish it once you approve.",
+            preferred_variant="publish",
+            actions=[draft_bundle],
+        )
+
+    gateway = FakeGateway(
+        personal=[
+            _turn1_draft,
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Publishing Python Lab.",
+                actions=[publish_action],
+            ),
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Opening window.",
+                actions=[window_action],
+            ),
+            # Turn 4: Draft without sessions preserves BOTH Core publish_blockers verbatim!
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Saved Summer Seminar as a draft.",
+                preferred_variant="draft",
+                actions=[
+                    CreateActivityBundleAction(
+                        type="create_activity_bundle",
+                        title="Summer Seminar",
+                        activity_type="SEMINAR",
+                        sessions=[],
+                    )
+                ],
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-drafter",
+        name="Lin",
+        organizations=[drafter_org],
+    )
+
+    # Turn 1: Draft creation validates cleanly -> forced draft-only, Core publish_blockers preserved
+    fake_msg.post(dm.conversation_id, "human:u-drafter", "Create Spring Rust Workshop Saturday.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+
+    # Zero unauthorized Core calls were ever made!
+    called_paths = [p for p, _ in fake_core.recorded_scopes]
+    assert "/ai-tools/v2/students/search" not in called_paths
+    assert not any(p.endswith("/attendance-report") for p in called_paths)
+    assert len(fake_core.validate_calls) == 1
+    assert fake_core.validate_calls[0][2][0]["type"] == "create_activity_bundle"
+
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+        rev = (await session.execute(select(ProposalRevision))).scalar_one()
+    assert rev.allowed_variants == ["draft"]
+    assert prop.preferred_variant == "draft"
+    assert rev.preferred_variant == "draft"
+    assert rev.publish_blockers == ["Missing activity.publish permission."]
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["kind"] == "proposal"
+    assert msgs[-1].metadata["headline"] == "Review draft"
+    assert prop.title == "Create Spring Rust Workshop"
+    assert "publish" not in msgs[-1].metadata["summary"].lower()
+    assert "publish it once you approve" not in (msgs[-1].text or "").lower()
+    assert "Save as Draft" in (msgs[-1].text or "")
+    assert "activity.publish" in (msgs[-1].text or "")
+    assert msgs[-1].metadata["body"] == msgs[-1].text
+
+    # Turn 2: publish_activity refused deterministically BEFORE calling Core!
+    fake_msg.post(dm.conversation_id, "human:u-drafter", "Publish Python Lab now.")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["kind"] == "reply"
+    assert msgs[-1].metadata["headline"] == "Permission required"
+    assert "activity.publish" in (msgs[-1].text or "")
+    assert "President" in (msgs[-1].text or "")
+    assert len(fake_core.validate_calls) == 1  # Core validate NOT called!
+
+    # Turn 3: create_attendance_window refused deterministically BEFORE calling Core!
+    fake_msg.post(dm.conversation_id, "human:u-drafter", "Open a 30 min check-in window.")
+    assert await tick(deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Permission required"
+    assert "attendance.manage" in (msgs[-1].text or "")
+    assert "President" in (msgs[-1].text or "")
+    assert len(fake_core.validate_calls) == 1  # Core validate STILL not called!
+
+    # Turn 4: Sessionless draft preserves all Core publish_blockers verbatim!
+    fake_msg.post(dm.conversation_id, "human:u-drafter", "Draft Summer Seminar with no dates yet.")
+    assert await tick(deps, now=T0 + timedelta(seconds=15), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        latest_rev = (
+            (await session.execute(select(ProposalRevision).order_by(ProposalRevision.id.desc())))
+            .scalars()
+            .first()
+        )
+    assert latest_rev is not None
+    assert latest_rev.allowed_variants == ["draft"]
+    assert latest_rev.preferred_variant == "draft"
+    assert latest_rev.publish_blockers == [
+        "Add at least one session to publish",
+        "Missing activity.publish permission.",
+    ]
+
+
+async def test_event_ops_persona_reports_volunteers_and_blocks_activity_mutations(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Event Ops runs reports, search_students, windows/volunteers; blocked on activity writes."""
+    from campusly_ai.core.v2_models import (
+        ActivityUpdatePatch,
+        PublishActivityAction,
+        UpdateActivityAction,
+    )
+
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=101, org_id=12, org_name="CESS", title="Python Lab", session_id=501
+    )
+    fake_core.students.append(
+        StudentSearchItem(
+            student_id=88,
+            university_id="STU-2023-0012",
+            name="Rahim Ahmed",
+            department="CST",
+            year=3,
+        )
+    )
+
+    event_ops_org = OrganizerOrgContext(
+        org_id=12,
+        name="CESS",
+        role="MEMBER",
+        is_acting=False,
+        display_title="Event Ops Lead",
+        powers=[
+            "activity.read_internal",
+            "attendance.manage",
+            "attendance.read_stats",
+            "personal_assistant.use",
+            "registration.read",
+            "volunteer.manage",
+        ],
+    )
+
+    bundle_ops = [
+        CreateAttendanceWindowAction(
+            type="create_attendance_window",
+            activity_id=101,
+            session_id=501,
+            attendance_mode="VOLUNTEER",
+            is_live=True,
+            duration_minutes=30,
+        ),
+        AssignSessionVolunteersAction(
+            type="assign_session_volunteers",
+            activity_id=101,
+            session_id=501,
+            student_ids=[88],
+        ),
+    ]
+
+    async def _turn1_ops(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        assert len(ctx.today_activities) == 1
+        rep = await tools.get_activity_attendance_report(101)
+        assert rep is not None and rep.activity_id == 101
+        sr = await tools.search_students("Rahim")
+        assert sr.total == 1 and sr.results[0].student_id == 88
+        return PersonalAssistantDecision(
+            mode="propose",
+            reply_text="Ready to open Volunteer QR window and assign Rahim Ahmed.",
+            actions=bundle_ops,
+        )
+
+    gateway = FakeGateway(
+        personal=[
+            _turn1_ops,
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Creating event.",
+                actions=[
+                    CreateActivityBundleAction(
+                        type="create_activity_bundle",
+                        title="Unauthorized Talk",
+                        activity_type="SEMINAR",
+                    )
+                ],
+            ),
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Updating event.",
+                actions=[
+                    UpdateActivityAction(
+                        type="update_activity",
+                        activity_id=101,
+                        expected_version="act-101",
+                        patch=ActivityUpdatePatch(max_participants=90),
+                    )
+                ],
+            ),
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Publishing event.",
+                actions=[
+                    PublishActivityAction(
+                        type="publish_activity",
+                        activity_id=101,
+                        expected_version="act-101",
+                    )
+                ],
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-ops",
+        name="Tariq",
+        organizations=[event_ops_org],
+    )
+
+    # Turn 1: Allowed attendance report, search_students, and bundled window + volunteer proposal
+    fake_msg.post(
+        dm.conversation_id,
+        "human:u-ops",
+        "Open a 30-min Volunteer QR window and assign Rahim Ahmed.",
+    )
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["kind"] == "proposal"
+    assert len(fake_core.validate_calls) == 1
+
+    # Turns 2-4: create_activity_bundle, update_activity, publish_activity ALL refused cleanly!
+    for idx, (prompt_text, missing_power) in enumerate(
+        [
+            ("Create a new seminar.", "activity.create"),
+            ("Raise max participants to 90.", "activity.edit"),
+            ("Publish Python Lab.", "activity.publish"),
+        ],
+        start=1,
+    ):
+        fake_msg.post(dm.conversation_id, "human:u-ops", prompt_text)
+        assert await tick(deps, now=T0 + timedelta(seconds=5 * idx), f8_consumer=consumer) == 1
+        msgs = fake_msg.messages(dm.conversation_id)
+        assert msgs[-1].metadata is not None
+        assert msgs[-1].metadata["headline"] == "Permission required"
+        assert missing_power in (msgs[-1].text or "")
+        assert "President" in (msgs[-1].text or "")
+    assert len(fake_core.validate_calls) == 1  # Zero Core validate calls for refused actions!
+
+
+async def test_applications_reviewer_persona_search_and_read_skips_attendance_and_blocks_writes(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Applications Reviewer reads/searches students, skips attendance, and blocks writes."""
+    from campusly_ai.core.v2_models import ActivityUpdatePatch, UpdateActivityAction
+
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=101, org_id=12, org_name="CESS", title="Python Lab", session_id=501
+    )
+    fake_core.students.append(
+        StudentSearchItem(
+            student_id=88,
+            university_id="STU-2023-0012",
+            name="Rahim Ahmed",
+            department="CST",
+            year=3,
+        )
+    )
+
+    reviewer_org = OrganizerOrgContext(
+        org_id=12,
+        name="CESS",
+        role="MEMBER",
+        is_acting=False,
+        display_title="Applications Reviewer",
+        powers=[
+            "activity.read_internal",
+            "personal_assistant.use",
+            "registration.read",
+            "registration.review",
+        ],
+    )
+
+    async def _turn1_read_and_search(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        assert ctx.today_activities == []  # Attendance prefetch skipped cleanly!
+        acts = await tools.list_org_activities(12)
+        assert len(acts.activities) == 1 and acts.activities[0].id == 101
+        detail = await tools.get_activity_detail(101)
+        assert detail is not None and detail.title == "Python Lab"
+        sr = await tools.search_students("Rahim")
+        assert sr.total == 1 and sr.results[0].university_id == "STU-2023-0012"
+        # Attendance report tools refused deterministically without calling Core
+        assert (
+            await tools.get_org_attendance_report(12, session_date=date(2026, 12, 23))
+        ).reports == []
+        assert await tools.get_activity_attendance_report(101) is None
+        return PersonalAssistantDecision(
+            mode="reply",
+            headline="Activity info",
+            reply_text="Found Python Lab and student Rahim Ahmed.",
+        )
+
+    gateway = FakeGateway(
+        personal=[
+            _turn1_read_and_search,
+            PersonalAssistantDecision(
+                mode="propose",
+                reply_text="Editing capacity.",
+                actions=[
+                    UpdateActivityAction(
+                        type="update_activity",
+                        activity_id=101,
+                        expected_version="act-101",
+                        patch=ActivityUpdatePatch(max_participants=100),
+                    )
+                ],
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-rev",
+        name="Maya",
+        organizations=[reviewer_org],
+    )
+
+    fake_msg.post(dm.conversation_id, "human:u-rev", "Look up Python Lab and Rahim.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    called_paths = [p for p, _ in fake_core.recorded_scopes]
+    assert "/ai-tools/v2/students/search" in called_paths
+    assert "/ai-tools/v2/orgs/12/activities" in called_paths
+    assert not any(p.endswith("/attendance-report") for p in called_paths)
+
+    fake_msg.post(dm.conversation_id, "human:u-rev", "Change capacity to 100.")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Permission required"
+    assert "activity.edit" in (msgs[-1].text or "")
+    assert fake_core.validate_calls == []
+
+
+async def test_multi_org_member_strict_per_org_power_isolation(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Powers held in Org A (Event Ops) MUST NEVER leak to Org B (Activity Drafter) or Org C."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=1201, org_id=12, org_name="CESS", title="CESS Live", session_id=601
+    )
+    _seed_activity_and_report(
+        fake_core,
+        activity_id=1901,
+        org_id=19,
+        org_name="Robotics Club",
+        title="Robo Build",
+        session_id=602,
+    )
+    _seed_activity_and_report(
+        fake_core,
+        activity_id=2501,
+        org_id=25,
+        org_name="Restricted Club",
+        title="Secret Draft",
+        session_id=603,
+    )
+
+    orgs = [
+        OrganizerOrgContext(
+            org_id=12,
+            name="CESS",
+            role="MEMBER",
+            is_acting=False,
+            display_title="Event Ops",
+            powers=[
+                "activity.read_internal",
+                "attendance.manage",
+                "attendance.read_stats",
+                "personal_assistant.use",
+                "registration.read",
+                "volunteer.manage",
+            ],
+        ),
+        OrganizerOrgContext(
+            org_id=19,
+            name="Robotics Club",
+            role="MEMBER",
+            is_acting=False,
+            display_title="Activity Drafter",
+            powers=[
+                "activity.create",
+                "activity.edit",
+                "activity.read_internal",
+                "personal_assistant.use",
+            ],
+        ),
+        OrganizerOrgContext(
+            org_id=25,
+            name="Restricted Club",
+            role="MEMBER",
+            is_acting=False,
+            display_title="Limited",
+            powers=["personal_assistant.use"],
+        ),
+    ]
+
+    async def _turn1_cross_org_reads(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        # Prefetch ONLY queried Org 12 (never Org 19 or Org 25!)
+        assert [r.activity_id for r in ctx.today_activities] == [1201]
+
+        # Org 12 & 19 allow activity.read_internal; Org 25 does NOT (zero Core call!)
+        assert len((await tools.list_org_activities(12)).activities) == 1
+        assert len((await tools.list_org_activities(19)).activities) == 1
+        assert (await tools.list_org_activities(25)).activities == []
+
+        # Activity detail for Org 25 returns None (403 caught & distinguished from full revocation)
+        assert await tools.get_activity_detail(2501) is None
+
+        # Attendance reports allowed on Org 12 ONLY; Org 19 blocked BEFORE calling Core!
+        rep12 = await tools.get_org_attendance_report(12, session_date=date(2026, 12, 23))
+        assert len(rep12.reports) == 1
+        rep19 = await tools.get_org_attendance_report(19, session_date=date(2026, 12, 23))
+        assert rep19.reports == []
+        # Activity 1901's org_id (19) is now known -> activity report blocked BEFORE Core call!
+        assert await tools.get_activity_attendance_report(1901) is None
+
+        return PersonalAssistantDecision(
+            mode="reply",
+            headline="Checked",
+            reply_text="Checked your org scopes.",
+        )
+
+    window_org19 = CreateAttendanceWindowAction(
+        type="create_attendance_window",
+        activity_id=1901,
+        session_id=602,
+        attendance_mode="STATIC_QR",
+        is_live=True,
+        duration_minutes=20,
+    )
+    create_org12 = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Leak Test",
+        activity_type="SEMINAR",
+    )
+    create_org19 = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Robo Sprint Draft",
+        activity_type="WORKSHOP",
+        sessions=[
+            SessionSpec(
+                session_date=date(2026, 12, 26),
+                start_time=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+                end_time=datetime(2026, 12, 26, 8, 0, tzinfo=UTC),
+            )
+        ],
+    )
+
+    gateway = FakeGateway(
+        personal=[
+            _turn1_cross_org_reads,
+            # Attempt Org 12 power (attendance.manage) against Org 19 -> MUST REFUSE!
+            PersonalAssistantDecision(
+                mode="propose",
+                org_id=19,
+                reply_text="Opening window in Robotics Club.",
+                actions=[window_org19],
+            ),
+            # Attempt Org 19 power (activity.create) against Org 12 -> MUST REFUSE!
+            PersonalAssistantDecision(
+                mode="propose",
+                org_id=12,
+                reply_text="Creating event in CESS.",
+                actions=[create_org12],
+            ),
+            # Allowed: activity.create on Org 19 (draft-only!)
+            PersonalAssistantDecision(
+                mode="propose",
+                org_id=19,
+                reply_text="Drafted Robo Sprint Draft for Robotics Club.",
+                preferred_variant="publish",
+                actions=[create_org19],
+            ),
+        ]
+    )
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-multi",
+        name="Nadia",
+        organizations=orgs,
+    )
+
+    # Turn 1: Read isolation verified
+    fake_msg.post(dm.conversation_id, "human:u-multi", "Check my organizations.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    called_paths = [p for p, _ in fake_core.recorded_scopes]
+    assert "/ai-tools/v2/orgs/25/activities" not in called_paths
+    assert "/ai-tools/v2/orgs/19/attendance-report" not in called_paths
+    assert "/ai-tools/v2/orgs/25/attendance-report" not in called_paths
+    assert "/ai-tools/v2/activities/1901/attendance-report" not in called_paths
+
+    # Turn 2: Org 12's attendance.manage does NOT leak to Org 19
+    fake_msg.post(dm.conversation_id, "human:u-multi", "Open window for Robotics Club.")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Permission required"
+    assert "attendance.manage" in (msgs[-1].text or "")
+    assert "Robotics Club" in (msgs[-1].text or "")
+    assert fake_core.validate_calls == []
+
+    # Turn 3: Org 19's activity.create does NOT leak to Org 12
+    fake_msg.post(dm.conversation_id, "human:u-multi", "Create event for CESS.")
+    assert await tick(deps, now=T0 + timedelta(seconds=10), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None and msgs[-1].metadata["headline"] == "Permission required"
+    assert "activity.create" in (msgs[-1].text or "")
+    assert "CESS" in (msgs[-1].text or "")
+    assert fake_core.validate_calls == []
+
+    # Turn 4: Org 19 draft succeeds (clamped to draft-only!)
+    fake_msg.post(dm.conversation_id, "human:u-multi", "Draft Robo Sprint for Robotics Club.")
+    assert await tick(deps, now=T0 + timedelta(seconds=15), f8_consumer=consumer) == 1
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+        rev = (await session.execute(select(ProposalRevision))).scalar_one()
+    assert prop.org_id == 19
+    assert rev.allowed_variants == ["draft"]
+    assert prop.preferred_variant == "draft"
+
+
+async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Distinguish mid-turn partial power revocation from full DM revocation + credential 403."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=101, org_id=12, org_name="CESS", title="Python Lab", session_id=501
+    )
+
+    ops_org = OrganizerOrgContext(
+        org_id=12,
+        name="CESS",
+        role="MEMBER",
+        is_acting=False,
+        display_title="Event Ops",
+        powers=[
+            "activity.read_internal",
+            "attendance.manage",
+            "attendance.read_stats",
+            "personal_assistant.use",
+            "registration.read",
+        ],
+    )
+    window_action = CreateAttendanceWindowAction(
+        type="create_attendance_window",
+        activity_id=101,
+        session_id=501,
+        attendance_mode="STATIC_QR",
+        is_live=True,
+        duration_minutes=20,
+    )
+
+    # 1. Mid-turn partial revocation: attendance.manage revoked right before validate_proposal,
+    # while registration.read + activity.read_internal remain active!
+    async def _turn1_midflight_partial_revoke(
+        _ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        # First fetch activity 101 so it is cached in tools.fetched_activities
+        detail_before = await tools.get_activity_detail(101)
+        assert detail_before is not None and detail_before.id == 101
+
+        fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
+            user_id="u-rev-test",
+            name="Sam",
+            eligible=True,
+            is_admin=False,
+            default_timezone="Asia/Shanghai",
+            organizations=[
+                OrganizerOrgContext(
+                    org_id=12,
+                    name="CESS",
+                    role="MEMBER",
+                    is_acting=False,
+                    display_title="Event Ops",
+                    powers=[
+                        "activity.read_internal",
+                        "personal_assistant.use",
+                        "registration.read",
+                    ],
+                )
+            ],
+        )
+        # Also verify mid-turn read-tool 403 (attendance.read_stats revoked while still eligible)
+        # distinguishes partial denial from full revocation and refreshes live org_powers!
+        rep_after = await tools.get_activity_attendance_report(101)
+        assert rep_after is None
+        return PersonalAssistantDecision(
+            mode="propose",
+            org_id=12,
+            reply_text="Opening attendance window.",
+            actions=[window_action],
+        )
+
+    # 1b. Direct mid-turn validate_proposal 403 (without prior read-tool refresh):
+    async def _turn1b_direct_validate_partial_revoke(
+        _ctx: PersonalDmContext, _tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
+            user_id="u-rev-test",
+            name="Sam",
+            eligible=True,
+            is_admin=False,
+            default_timezone="Asia/Shanghai",
+            organizations=[
+                OrganizerOrgContext(
+                    org_id=12,
+                    name="CESS",
+                    role="MEMBER",
+                    is_acting=False,
+                    display_title="Event Ops",
+                    powers=[
+                        "activity.read_internal",
+                        "personal_assistant.use",
+                        "registration.read",
+                    ],
+                )
+            ],
+        )
+        return PersonalAssistantDecision(
+            mode="propose",
+            org_id=12,
+            reply_text="Opening attendance window.",
+            actions=[window_action],
+        )
+
+    gateway = FakeGateway(
+        personal=[_turn1_midflight_partial_revoke, _turn1b_direct_validate_partial_revoke]
+    )
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-rev-test",
+        name="Sam",
+        organizations=[ops_org],
+    )
+
+    # Turn 1: Read tool catches partial 403 -> refreshes powers -> _dispatch_decision refuses
+    # BEFORE hitting Core validate_proposal!
+    fake_msg.post(dm.conversation_id, "human:u-rev-test", "Open a 20 min window.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Permission required"
+    assert "attendance.manage" in (msgs[-1].text or "")
+    assert "President" in (msgs[-1].text or "")
+    assert fake_core.validate_calls == []
+    # Cached agent token remains valid because DM itself was NOT revoked!
+    assert "pa-u-rev-test" in deps.tokens._cache  # noqa: SLF001
+
+    # Turn 1b: Restore ops_org, then revoke mid-turn right before Core validate_proposal ->
+    # Core returns 403 -> _dispatch_decision rechecks user_context -> names attendance.manage!
+    fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
+        user_id="u-rev-test",
+        name="Sam",
+        eligible=True,
+        is_admin=False,
+        default_timezone="Asia/Shanghai",
+        organizations=[ops_org],
+    )
+    fake_msg.post(dm.conversation_id, "human:u-rev-test", "Try opening window again.")
+    assert await tick(deps, now=T0 + timedelta(seconds=2), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Permission required"
+    assert "attendance.manage" in (msgs[-1].text or "")
+    assert "President" in (msgs[-1].text or "")
+    assert len(fake_core.validate_calls) == 1
+    assert "pa-u-rev-test" in deps.tokens._cache  # noqa: SLF001
+
+    # 2. Full revocation while cached token is briefly still valid -> posts "Access inactive"
+    # AND invalidates cached token immediately!
+    fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
+        user_id="u-rev-test",
+        name="Sam",
+        eligible=False,
+        is_admin=False,
+        default_timezone="Asia/Shanghai",
+        organizations=[],
+    )
+    fake_msg.post(dm.conversation_id, "human:u-rev-test", "Any activities today?")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Access inactive"
+    assert "pa-u-rev-test" not in deps.tokens._cache  # noqa: SLF001
+
+    # 3. Full revocation when agent_credential minting itself returns 403 permission_denied ->
+    # invalidates token and stops cleanly with zero crash or retry!
+    from campusly_ai.db.models import Run
+    from campusly_ai.execution.queue import enqueue_personal_dm_turn
+
+    fake_core.revoked_users.add("u-rev-test")
+    msg_after = fake_msg.post(dm.conversation_id, "human:u-rev-test", "Still there?")
+    msg_count_before = len(fake_msg.messages(dm.conversation_id))
+    async with session_factory() as session:
+        async with session.begin():
+            await enqueue_personal_dm_turn(
+                session,
+                "u-rev-test",
+                msg_after,
+                now=T0 + timedelta(seconds=10),
+                coalesce_seconds=0,
+            )
+
+    assert await tick(deps, now=T0 + timedelta(seconds=10)) == 1
+    assert len(fake_msg.messages(dm.conversation_id)) == msg_count_before
+    assert "pa-u-rev-test" not in deps.tokens._cache  # noqa: SLF001
+    async with session_factory() as session:
+        latest_run = (
+            await session.execute(select(Run).order_by(Run.id.desc()).limit(1))
+        ).scalar_one()
+    assert latest_run.status == "done"
+
+
+async def test_president_sessionless_draft_preserves_model_copy_and_headline(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Users holding activity.publish keep their custom blocker prose on sessionless drafts."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_organizer(fake_core)
+
+    sessionless_bundle = CreateActivityBundleAction(
+        type="create_activity_bundle",
+        title="Spring Hack Night",
+        activity_type="WORKSHOP",
+        sessions=[],
+    )
+    custom_reply = "Saved as a draft for now — add a session before we can publish it."
+    gateway = FakeGateway(
+        personal=[
+            PersonalAssistantDecision(
+                mode="propose",
+                headline="Review sessionless draft",
+                reply_text=custom_reply,
+                preferred_variant="publish",
+                actions=[sessionless_bundle],
+            )
+        ]
+    )
+    deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Draft Spring Hack Night without a date.")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["kind"] == "proposal"
+    assert msgs[-1].metadata["headline"] == "Review sessionless draft"
+    assert msgs[-1].text == custom_reply
+    async with session_factory() as session:
+        prop = (await session.execute(select(Proposal))).scalar_one()
+        rev = (await session.execute(select(ProposalRevision))).scalar_one()
+    assert prop.preferred_variant == "draft"
+    assert rev.allowed_variants == ["draft"]
+    assert rev.publish_blockers == ["Add at least one session to publish"]
+
+
+async def test_prefetch_permission_denied_distinguishes_full_vs_partial_revocation(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Mid-turn 403 during attendance prefetch handles full revocation and refreshes partial."""
+    fake_core = FakeCore(now=T0)
+    fake_msg = FakeMessaging(now=T0)
+    _seed_activity_and_report(
+        fake_core, activity_id=101, org_id=12, org_name="CESS", title="Python Lab", session_id=501
+    )
+
+    ops_org = OrganizerOrgContext(
+        org_id=12,
+        name="CESS",
+        role="MEMBER",
+        is_acting=False,
+        display_title="Event Ops",
+        powers=[
+            "activity.create",
+            "activity.read_internal",
+            "attendance.manage",
+            "attendance.read_stats",
+            "personal_assistant.use",
+        ],
+    )
+
+    # Case A: Full revocation happens between initial user_context and org_attendance_report!
+    # Even with a mode="reply" scripted LLM (no extra Core tool calls), prefetch MUST abort
+    # the turn, post "Access inactive", and invalidate the cached agent token!
+    orig_handle = fake_core._handle  # noqa: SLF001
+    mode = {"scenario": "full_revoke"}
+    prefetch_report_calls = 0
+
+    def _intercepting_handle(request: httpx.Request) -> httpx.Response:
+        nonlocal prefetch_report_calls
+        if request.url.path == "/ai-tools/v2/orgs/12/attendance-report":
+            prefetch_report_calls += 1
+            if mode["scenario"] == "full_revoke":
+                fake_core.organizer_contexts["u-pref"] = OrganizerContext(
+                    user_id="u-pref",
+                    name="Tariq",
+                    eligible=False,
+                    is_admin=False,
+                    default_timezone="Asia/Shanghai",
+                    organizations=[],
+                )
+                return httpx.Response(
+                    403,
+                    json={"error": "permission_denied", "message": "Access revoked"},
+                )
+            if mode["scenario"] == "partial_revoke":
+                fake_core.organizer_contexts["u-pref"] = OrganizerContext(
+                    user_id="u-pref",
+                    name="Tariq",
+                    eligible=True,
+                    is_admin=False,
+                    default_timezone="Asia/Shanghai",
+                    organizations=[
+                        OrganizerOrgContext(
+                            org_id=12,
+                            name="CESS",
+                            role="MEMBER",
+                            is_acting=False,
+                            display_title="Activity Drafter",
+                            powers=[
+                                "activity.create",
+                                "activity.read_internal",
+                                "personal_assistant.use",
+                            ],
+                        )
+                    ],
+                )
+                return httpx.Response(
+                    403,
+                    json={"error": "permission_denied", "message": "Missing attendance.read_stats"},
+                )
+        return orig_handle(request)
+
+    seen_contexts: list[PersonalDmContext] = []
+
+    async def _reply_handler(
+        ctx: PersonalDmContext, tools: PersonalAssistantTools
+    ) -> PersonalAssistantDecision:
+        seen_contexts.append(ctx)
+        # Verify tools also received the refreshed powers (attendance report refused without Core!)
+        assert (
+            await tools.get_org_attendance_report(12, session_date=date(2026, 12, 23))
+        ).reports == []
+        return PersonalAssistantDecision(
+            mode="reply",
+            headline="Updated scope",
+            reply_text="Checked your updated permissions.",
+        )
+
+    gateway = FakeGateway(personal=[_reply_handler, _reply_handler])
+    fake_core.transport = httpx.MockTransport(_intercepting_handle)
+    deps, consumer, dm = await _setup_member_dm(
+        settings,
+        session_factory,
+        fake_core,
+        fake_msg,
+        gateway,
+        user_id="u-pref",
+        name="Tariq",
+        organizations=[ops_org],
+    )
+
+    # Case A: Full revocation during prefetch -> LLM never called, Access inactive posted,
+    # and cached token invalidated immediately!
+    fake_msg.post(dm.conversation_id, "human:u-pref", "Hi assistant!")
+    assert await tick(deps, now=T0, f8_consumer=consumer) == 1
+    assert seen_contexts == []  # LLM was NEVER invoked on revoked user!
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Access inactive"
+    assert "pa-u-pref" not in deps.tokens._cache  # noqa: SLF001
+
+    # Case B: Restore ops_org, then partially revoke attendance.read_stats during prefetch ->
+    # turn continues with refreshed org_ctx & tools (NO stale attendance.read_stats)!
+    mode["scenario"] = "partial_revoke"
+    prefetch_report_calls = 0
+    fake_core.organizer_contexts["u-pref"] = OrganizerContext(
+        user_id="u-pref",
+        name="Tariq",
+        eligible=True,
+        is_admin=False,
+        default_timezone="Asia/Shanghai",
+        organizations=[ops_org],
+    )
+    fake_msg.post(dm.conversation_id, "human:u-pref", "What can I do today?")
+    assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
+    assert prefetch_report_calls == 1  # Hit Core once in prefetch; blocked in tool after refresh!
+    assert len(seen_contexts) == 1
+    assert seen_contexts[0].today_activities == []
+    assert "attendance.read_stats" not in seen_contexts[0].organizations[0].powers
+    assert "activity.create" in seen_contexts[0].organizations[0].powers
+    msgs = fake_msg.messages(dm.conversation_id)
+    assert msgs[-1].metadata is not None
+    assert msgs[-1].metadata["headline"] == "Updated scope"
+    assert "pa-u-pref" in deps.tokens._cache  # noqa: SLF001

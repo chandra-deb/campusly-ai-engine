@@ -257,11 +257,17 @@ class CoreClient:
         actor_id: str | None = None,
     ) -> OrganizerContext | None:
         """GET /ai-tools/v2/users/{user_id}/context (scope users:context)."""
+        cleaned_user_id = user_id.strip()
+        if not cleaned_user_id:
+            raise ValueError("user_id must be non-blank")
+        effective_actor = cleaned_user_id if actor_id is None else actor_id.strip()
+        if effective_actor != cleaned_user_id:
+            raise ValueError("actor_id must match user_id for user_context")
         resp = await self._request(
             "GET",
-            f"/ai-tools/v2/users/{user_id}/context",
+            f"/ai-tools/v2/users/{cleaned_user_id}/context",
             scope="users:context",
-            actor_id=actor_id if actor_id is not None else user_id,
+            actor_id=effective_actor,
             allow_404=True,
         )
         if resp is None:

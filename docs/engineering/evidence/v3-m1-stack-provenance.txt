@@ -1,0 +1,75 @@
+V3-M1 Live 4-Repo Verification — Stack Provenance
+Date: 26 December 2026 (Asia/Shanghai)
+
+Repositories (exact checkouts, read-only repos untouched):
+- campusly-messaging
+  path:   /home/chandra/Projects/campusly-messaging
+  branch: development
+  HEAD:   c84d7e9ca9f6bfd94cac533cf479b83343b29143
+  schema: Schema v6 (f8-verified code f8afdf5; local migration table schema_versions count=6 max_version=6)
+  note:   pre-existing untracked docs/reports/Final_Report_Template.docx left untouched;
+          local_cams_up.sh used the CAMS-generated local-cams-k1 public keyring.
+
+- CAMS (Campusly-Core)
+  path:   /home/chandra/.t3/worktrees/Projects/v3-m1b-core-route-align-4af61820fe4b90ca/CAMS
+  branch: v3/m1b-core-route-alignment
+  HEAD:   78db4873b3f51dbc8fd3af6320d7b8192357de3c
+  content: V3-M1a merged (abc1ef11, PR #119) + V3-M1b route alignment (78db4873)
+  alembic head: a9d4e7c2f510 (fresh disposable Postgres volume)
+  image:  cams-v3-m1-backend:local
+          sha256:36c28406146523a060493ef5b6c5d4baa89188824c9700cf1832ef7bef018f4d
+  container: v3-m1-core-backend-1
+         4713629f77a5f23f1fc7252be7f235306b02387d7560dccbbbe9f529192d8388 (127.0.0.1:8000)
+  db:     docker.1ms.run/postgres:15-alpine sha256:2bf082886c059b4cf5af3f9e8d3a8916c35699062899061c13bc32d5921c631a
+  redis:  docker.1ms.run/redis:alpine sha256:2afba59292f25f5d1af200496db41bea2c6c816b059f57ae74703a50a03a27d0
+  compose: standalone project v3-m1-core built directly from the CAMS worktree Dockerfile with
+           local-only env/mounts (no files written inside CAMS).
+
+- campusly-ai-engine
+  path:   /home/chandra/.t3/worktrees/campusly-ai-engine/v3-m1b-live-e2e-checkpo-fe1ffffadfecf67a
+  branch: v3/m1b-live-e2e-checkpoint
+  HEAD:   4f443a69a70c9fd479535fdb994b27040a1bd474
+          ("Add V3-M1 live 4-repo E2E smoke", stacked on ffd5b4b)
+  base:   ffd5b4b (V3-M1b per-org power scoping), 741fe32 (OrganizerOrgContext MEMBER/display_title)
+  alembic head: 0004_v2_personal_assistant (fresh disposable Postgres volume; no V3 schema change)
+  images: v3-m1-ai-api:latest    sha256:73b8fd0df263cea178e3432b0956c8c0be56ff5a96ea4b75d8fce2c35cc503c7
+          v3-m1-ai-worker:latest sha256:abb5cce88e41fc93badb9096afa0c568da2309e6ad90bc21fbe97ccf04fd6e3b
+          v3-m1-ai-migrate:latest sha256:b2905f0bd06a2a9d8c1f9d4bd36f2ac55193e8f69d6c3be783dec25b3b4b3035
+  compose: compose.prod.yaml + local-only override (project v3-m1-ai; CAMPUSLY_AI_INTAKE_TRANSPORT=f8,
+           CAMPUSLY_AI_F8_START_MODE=join_floor, NO_PROXY includes messaging-api,cams-api,ai-api)
+  containers: v3-m1-ai-api-1 / v3-m1-ai-worker-1 / v3-m1-ai-db-1 (127.0.0.1:8095, 127.0.0.1:55432)
+  LLM:    OpenCode Go https://opencode.ai/inference/go/openai/v1, model deepseek-v4.1-flash
+          (provider key loaded from local untracked .local/e2e.env; never printed or committed)
+
+- cams-h5 (Campusly-Frontend)
+  path:   /home/chandra/Projects/cams-h5
+  branch: development
+  HEAD:   01ff300d03569c6e33f77f0efd5d2dabfcd17b40 (PR #91 V3-UI merged)
+  status: clean working tree before and after build (only gitignored dist/ updated)
+  build:  VITE_CHAT_DATA_SOURCE=api VITE_API_BASE_URL=http://127.0.0.1:8000/api npm run build:h5
+          bundle asset confirmed to contain http://127.0.0.1:8000/api and not 127.0.0.1:8001
+          dist/build/h5/index.html sha256=b2d8271b631a62756c58a9f97c28891249d74b4fe66013bf1778570dbd109f5f
+  serve:  python3 -m http.server 5173 --bind 127.0.0.1 --directory dist/build/h5
+  browser: headless Google Chrome 159.0.8154.112 via puppeteer-core
+           viewport 430x932 (primary) and 360x800 (narrow overflow check), dpr=2, mobile/touch
+           external webpushr script stubbed with empty 200 in the local browser harness
+           screenshots saved outside repos: /tmp/campusly-v3-m1-e2e-shots/ (13 PNGs)
+
+Trust/auth layout (local synthetic keys only, no secret values recorded):
+- Messaging Ed25519 kid local-cams-k1 (CAMS .local/messaging/signing.pem + public.json)
+- Core->AI Ed25519 kid core-local-k1, AI->Core kid ai-local-k1
+- CAMS minted real human/agent Ed25519 Messaging credentials; E2E script signed real AI->Core
+  EdDSA JWTs (scope users:context, students:search, agents:credential) with ai-local-k1.
+
+Environment:
+- Linux pop-os 7.2.15-76070215-generic x86_64 (Ubuntu 24.04 base)
+- Docker Compose v5.0.2
+- Python 3.13.17 (AI engine venv), Python 3.12.3 (host helper), Node v24.14.1
+- Google Chrome 159.0.8154.112
+- Live fixture: org_id=6 "V3 E2E Org 857068", boot activity_id=26, group conversation_id=ceecc8c6-b54e-48cc-a234-e90ab530377b
+  (fresh disposable DBs created and destroyed for this run; synthetic test accounts only)
+
+Teardown:
+- H5 static server stopped; v3-m1-ai, v3-m1-core, and campusly-messaging-cams-local Compose
+  projects removed with -v; verify Compose DB project removed with down -v; local ports
+  8000/8001/5173/5432/6379/8095/55432/28094-28097 freed.

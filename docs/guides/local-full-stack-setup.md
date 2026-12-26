@@ -409,6 +409,31 @@ For the bootstrap demo stack on port `8001`, pass
 Release `cams-h5` builds now default to live API chat mode via
 `.env.production` (`VITE_CHAT_DATA_SOURCE=api`).
 
+**9.5 Run the automated V3-M1 live 4-repository Org Members, Dynamic Powers & Scoped
+Personal Assistant E2E smoke** (creates its own synthetic org, ongoing bootcamp, draft/walk-in/
+revocation/reviewer activities, 14 synthetic accounts, org group and proposal fixtures; covers
+Org Team/power grants/audit/no-store, Acting President read-only + 409, 0-power member, Activity
+Drafter draft-only proposal + publish/search denials, Event Ops report + window/volunteer +
+roster/stats, mid-flight partial revocation overlay + clean Cancel + last-power revocation,
+Core-authoritative group assistant access + instant 403 revocation, DRAFT/check-eligibility
+security fixes, reviewer redaction/additive union, and live LLM turns; optionally writes browser
+fixture state):
+
+```bash
+cd "$WORKSPACE/campusly-ai-engine"
+NO_PROXY=localhost,127.0.0.1 \
+CAMS_API_BASE_URL=http://127.0.0.1:8000/api \
+CAMS_DB_CONTAINER=v3-m1-core-db-1 \
+V3_M1_STATE_OUT=/tmp/opencode/v3-m1-stack/browser-state.json \
+.venv/bin/python scripts/v3_m1_live_e2e.py
+# Expected final line: V3_M1_LIVE_4REPO_E2E=PASS
+```
+
+The V3-M1 run uses the `CAMS` V3-M1a+V3-M1b branch, `campusly-ai-engine` V3-M1b production
+containers, `cams-h5` live API production bundle and unmodified `campusly-messaging` Schema v6.
+Evidence and exact SHAs are recorded in
+`docs/engineering/evidence/V3-M1.md` and `docs/handoff/V3-M1.md`.
+
 ---
 
 ## 10. Manual Test Scenarios in `cams-h5`

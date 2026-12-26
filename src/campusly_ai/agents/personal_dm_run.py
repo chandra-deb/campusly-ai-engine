@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
@@ -32,12 +32,15 @@ from campusly_ai.core.v2_models import (
     CreateActivityBundleAction,
     OrgActivitiesList,
     OrganizerActivityDetail,
+    OrganizerContext,
     OrganizerOrgContext,
     OrgAttendanceReport,
     ProposalStatus,
+    ProposalValidationErrorItem,
     ProposalVariant,
     StudentSearchItem,
     StudentSearchResult,
+    V2Action,
     ValidateProposalResult,
     canonicalize_v2_actions,
 )
@@ -70,26 +73,273 @@ EXECUTING_LOCK_BODY = (
     "Your approval is currently being applied. Please wait a moment before making further edits."
 )
 
+# Canonical action-type -> Core operational power mapping matching
+# `CAMS` `personal_assistant_executor.py:92-115` verbatim.
+_ACTION_REQUIRED_POWER: dict[str, str] = {
+    "create_activity_bundle": "activity.create",
+    "update_activity": "activity.edit",
+    "add_session": "activity.edit",
+    "update_session": "activity.edit",
+    "delete_session": "activity.edit",
+    "publish_activity": "activity.publish",
+    "create_attendance_window": "attendance.manage",
+    "extend_attendance_window": "attendance.manage",
+    "activate_attendance_window": "attendance.manage",
+    "deactivate_attendance_window": "attendance.manage",
+    "assign_session_volunteers": "volunteer.manage",
+    "remove_session_volunteer": "volunteer.manage",
+}
+
+_STUDENT_SEARCH_POWERS: frozenset[str] = frozenset({"volunteer.manage", "registration.review"})
+_MISSING_PUBLISH_POWER_BLOCKER = "Missing activity.publish permission."
+
+
+def required_power_for_action(action: V2Action | Mapping[str, Any]) -> str:
+    """Return the Core operational power required to execute one `V2Action`."""
+    action_type = action["type"] if isinstance(action, Mapping) else action.type
+    if not isinstance(action_type, str) or action_type not in _ACTION_REQUIRED_POWER:
+        raise ValueError(f"Unsupported V2Action type: {action_type!r}")
+    return _ACTION_REQUIRED_POWER[action_type]
+
+
+def _find_missing_action_powers(
+    actions: Sequence[V2Action | Mapping[str, Any]],
+    granted_powers: frozenset[str],
+) -> list[tuple[int, str, str]]:
+    """Return `(action_index, action_type, required_power)` for every unauthorized action."""
+    missing: list[tuple[int, str, str]] = []
+    for idx, action in enumerate(actions):
+        req_power = required_power_for_action(action)
+        if req_power not in granted_powers:
+            action_type = action["type"] if isinstance(action, Mapping) else action.type
+            missing.append((idx, str(action_type), req_power))
+    return missing
+
+
+def _format_missing_powers_reply(
+    missing_powers: Sequence[str],
+    *,
+    org_name: str | None = None,
+) -> str:
+    unique = sorted(set(missing_powers))
+    powers_text = ", ".join(unique)
+    org_clause = f" for {org_name}" if org_name else ""
+    if len(unique) == 1:
+        return (
+            f"You don't have the {powers_text} permission{org_clause}. "
+            "Please ask your organization President if you need access."
+        )
+    return (
+        f"You don't have the required permissions ({powers_text}){org_clause}. "
+        "Please ask your organization President if you need access."
+    )
+
+
+def _clamp_drafter_validation(
+    result: ValidateProposalResult,
+    typed_actions: Sequence[V2Action],
+    granted_powers: frozenset[str],
+) -> ValidateProposalResult:
+    """Ensure `create_activity_bundle` stays draft-only when `activity.publish` is absent."""
+    if (
+        not result.valid
+        or len(typed_actions) != 1
+        or not isinstance(typed_actions[0], CreateActivityBundleAction)
+        or "activity.publish" in granted_powers
+    ):
+        return result
+
+    filtered_variants: list[ProposalVariant] = [
+        v for v in result.allowed_variants if v != "publish"
+    ]
+    if not filtered_variants and "publish" in result.allowed_variants:
+        filtered_variants = ["draft"]
+
+    blockers = list(result.publish_blockers)
+    if not any("activity.publish" in b for b in blockers):
+        blockers.append(_MISSING_PUBLISH_POWER_BLOCKER)
+
+    return result.model_copy(
+        update={
+            "allowed_variants": filtered_variants,
+            "publish_blockers": blockers,
+        }
+    )
+
 
 class _ScopedPersonalTools:
-    """Read-only + dry-run tool facade bound strictly to trusted `owner_user_id`."""
+    """Read-only + dry-run tool facade bound to trusted `owner_user_id` and per-org powers."""
 
     def __init__(
         self,
         *,
         deps: Deps,
         owner_user_id: str,
-        allowed_org_ids: frozenset[int],
+        org_powers: Mapping[int, frozenset[str]],
+        org_names: Mapping[int, str] | None = None,
+        known_activity_orgs: Mapping[int, int] | None = None,
         now_utc: datetime,
         tz_name: str,
     ) -> None:
         self._deps = deps
         self._actor_id = owner_user_id
-        self._allowed_org_ids = allowed_org_ids
+        self._org_powers: dict[int, frozenset[str]] = {
+            oid: frozenset(powers) for oid, powers in org_powers.items()
+        }
+        self._org_names: dict[int, str] = dict(org_names or {})
+        self._allowed_org_ids: frozenset[int] = frozenset(self._org_powers.keys())
+        self._known_activity_orgs: dict[int, int] = dict(known_activity_orgs or {})
         self._now_utc = now_utc
         self._tz_name = tz_name
         self.fetched_activities: dict[int, OrganizerActivityDetail] = {}
         self.student_searches: dict[str, list[StudentSearchItem]] = {}
+
+    @property
+    def org_powers(self) -> dict[int, frozenset[str]]:
+        return dict(self._org_powers)
+
+    @property
+    def org_names(self) -> dict[int, str]:
+        return dict(self._org_names)
+
+    def _has_power(self, org_id: int, power: str) -> bool:
+        return power in self._org_powers.get(org_id, frozenset())
+
+    def _any_org_has_power(self, power: str) -> bool:
+        return any(power in powers for powers in self._org_powers.values())
+
+    def _can_search_students(self) -> bool:
+        return any(bool(powers & _STUDENT_SEARCH_POWERS) for powers in self._org_powers.values())
+
+    def _known_org_for_activity(self, activity_id: int) -> int | None:
+        cached = self.fetched_activities.get(activity_id)
+        if cached is not None:
+            return cached.org_id
+        return self._known_activity_orgs.get(activity_id)
+
+    async def _recheck_revocation_or_refresh(self) -> bool:
+        """Return True iff full DM access is revoked; otherwise refresh live per-org powers."""
+        ctx = await self._deps.core.user_context(self._actor_id, actor_id=self._actor_id)
+        if ctx is None or not ctx.eligible or not ctx.organizations:
+            return True
+        self._org_powers = {o.org_id: frozenset(o.powers) for o in ctx.organizations}
+        self._org_names = {o.org_id: o.name for o in ctx.organizations}
+        self._allowed_org_ids = frozenset(self._org_powers.keys())
+        self.fetched_activities = {
+            aid: det
+            for aid, det in self.fetched_activities.items()
+            if self._has_power(det.org_id, "activity.read_internal")
+        }
+        return False
+
+    def tool_permission_error(
+        self,
+        tool_name: str,
+        *,
+        org_id: int | None = None,
+        activity_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Return a structured refusal dict when the caller lacks power for a read tool."""
+        if tool_name == "list_org_activities":
+            if org_id is None or org_id not in self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": (
+                        f"You are not authorized for organization {org_id}. "
+                        "Please ask your organization President if you need access."
+                    ),
+                }
+            if not self._has_power(org_id, "activity.read_internal"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": _format_missing_powers_reply(
+                        ["activity.read_internal"],
+                        org_name=self._org_names.get(org_id),
+                    ),
+                }
+            return None
+
+        if tool_name == "get_activity_detail":
+            if not self._any_org_has_power("activity.read_internal"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": _format_missing_powers_reply(["activity.read_internal"]),
+                }
+            if activity_id is not None:
+                known_org = self._known_org_for_activity(activity_id)
+                if known_org is not None and not self._has_power(
+                    known_org, "activity.read_internal"
+                ):
+                    return {
+                        "error": "permission_denied",
+                        "missing_powers": ["activity.read_internal"],
+                        "message": _format_missing_powers_reply(
+                            ["activity.read_internal"],
+                            org_name=self._org_names.get(known_org),
+                        ),
+                    }
+            return None
+
+        if tool_name == "get_activity_attendance_report":
+            if not self._any_org_has_power("attendance.read_stats"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["attendance.read_stats"],
+                    "message": _format_missing_powers_reply(["attendance.read_stats"]),
+                }
+            if activity_id is not None:
+                known_org = self._known_org_for_activity(activity_id)
+                if known_org is not None and not self._has_power(
+                    known_org, "attendance.read_stats"
+                ):
+                    return {
+                        "error": "permission_denied",
+                        "missing_powers": ["attendance.read_stats"],
+                        "message": _format_missing_powers_reply(
+                            ["attendance.read_stats"],
+                            org_name=self._org_names.get(known_org),
+                        ),
+                    }
+            return None
+
+        if tool_name == "get_org_attendance_report":
+            if org_id is None or org_id not in self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["attendance.read_stats"],
+                    "message": (
+                        f"You are not authorized for organization {org_id}. "
+                        "Please ask your organization President if you need access."
+                    ),
+                }
+            if not self._has_power(org_id, "attendance.read_stats"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["attendance.read_stats"],
+                    "message": _format_missing_powers_reply(
+                        ["attendance.read_stats"],
+                        org_name=self._org_names.get(org_id),
+                    ),
+                }
+            return None
+
+        if tool_name == "search_students":
+            if not self._can_search_students():
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": sorted(_STUDENT_SEARCH_POWERS),
+                    "message": (
+                        "You don't have volunteer.manage or registration.review permission to "
+                        "search students. Please ask your organization President if you need "
+                        "access."
+                    ),
+                }
+            return None
+
+        return None
 
     async def list_org_activities(
         self,
@@ -103,31 +353,49 @@ class _ScopedPersonalTools:
         upcoming_only: bool = False,
         limit: int = 20,
     ) -> OrgActivitiesList:
-        if org_id not in self._allowed_org_ids:
+        if not self._has_power(org_id, "activity.read_internal"):
             return OrgActivitiesList(org_id=org_id, activities=[])
-        return await self._deps.core.list_org_activities(
-            org_id,
-            actor_id=self._actor_id,
-            q=q,
-            statuses=statuses,
-            session_date=session_date,
-            from_date=from_date,
-            to_date=to_date,
-            upcoming_only=upcoming_only,
-            limit=limit,
-        )
+        try:
+            result = await self._deps.core.list_org_activities(
+                org_id,
+                actor_id=self._actor_id,
+                q=q,
+                statuses=statuses,
+                session_date=session_date,
+                from_date=from_date,
+                to_date=to_date,
+                upcoming_only=upcoming_only,
+                limit=limit,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return OrgActivitiesList(org_id=org_id, activities=[])
+        for item in result.activities:
+            self._known_activity_orgs[item.id] = item.org_id
+        return result
 
     async def get_activity_detail(self, activity_id: int) -> OrganizerActivityDetail | None:
+        if not self._any_org_has_power("activity.read_internal"):
+            return None
+        cached = self.fetched_activities.get(activity_id)
+        if cached is not None and not self._has_power(cached.org_id, "activity.read_internal"):
+            self.fetched_activities.pop(activity_id, None)
+            return None
+        known_org = self._known_activity_orgs.get(activity_id)
+        if known_org is not None and not self._has_power(known_org, "activity.read_internal"):
+            return None
         try:
             detail = await self._deps.core.organizer_activity(activity_id, actor_id=self._actor_id)
         except CorePermissionDenied:
-            # Distinguish cross-org activity access denial from full organizer role revocation.
-            ctx = await self._deps.core.user_context(self._actor_id, actor_id=self._actor_id)
-            if ctx is None or not ctx.eligible or not ctx.organizations:
+            if await self._recheck_revocation_or_refresh():
                 raise
+            self.fetched_activities.pop(activity_id, None)
             return None
         if detail is not None:
-            if detail.org_id not in self._allowed_org_ids:
+            self._known_activity_orgs[detail.id] = detail.org_id
+            if not self._has_power(detail.org_id, "activity.read_internal"):
+                self.fetched_activities.pop(detail.id, None)
                 return None
             self.fetched_activities[detail.id] = detail
         return detail
@@ -140,6 +408,11 @@ class _ScopedPersonalTools:
         session_date: date | None = None,
         include_unscanned_window_id: int | None = None,
     ) -> ActivityAttendanceReport | None:
+        if not self._any_org_has_power("attendance.read_stats"):
+            return None
+        known_org = self._known_org_for_activity(activity_id)
+        if known_org is not None and not self._has_power(known_org, "attendance.read_stats"):
+            return None
         try:
             report = await self._deps.core.activity_attendance_report(
                 activity_id,
@@ -149,12 +422,13 @@ class _ScopedPersonalTools:
                 include_unscanned_window_id=include_unscanned_window_id,
             )
         except CorePermissionDenied:
-            ctx = await self._deps.core.user_context(self._actor_id, actor_id=self._actor_id)
-            if ctx is None or not ctx.eligible or not ctx.organizations:
+            if await self._recheck_revocation_or_refresh():
                 raise
             return None
-        if report is not None and report.org_id not in self._allowed_org_ids:
-            return None
+        if report is not None:
+            self._known_activity_orgs[report.activity_id] = report.org_id
+            if not self._has_power(report.org_id, "attendance.read_stats"):
+                return None
         return report
 
     async def get_org_attendance_report(
@@ -164,32 +438,122 @@ class _ScopedPersonalTools:
         session_date: date | None = None,
         activity_ids: Sequence[int] | None = None,
     ) -> OrgAttendanceReport:
-        if org_id not in self._allowed_org_ids:
+        if not self._has_power(org_id, "attendance.read_stats"):
             return OrgAttendanceReport(org_id=org_id, session_date=session_date, reports=[])
-        return await self._deps.core.org_attendance_report(
-            org_id,
-            actor_id=self._actor_id,
-            session_date=session_date,
-            activity_ids=activity_ids,
-        )
+        try:
+            result = await self._deps.core.org_attendance_report(
+                org_id,
+                actor_id=self._actor_id,
+                session_date=session_date,
+                activity_ids=activity_ids,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return OrgAttendanceReport(org_id=org_id, session_date=session_date, reports=[])
+        filtered_reports: list[ActivityAttendanceReport] = []
+        for rep in result.reports:
+            self._known_activity_orgs[rep.activity_id] = rep.org_id
+            if self._has_power(rep.org_id, "attendance.read_stats"):
+                filtered_reports.append(rep)
+        if len(filtered_reports) != len(result.reports):
+            return result.model_copy(update={"reports": filtered_reports})
+        return result
 
     async def search_students(self, query: str, *, limit: int = 10) -> StudentSearchResult:
-        res = await self._deps.core.search_students(query, actor_id=self._actor_id, limit=limit)
+        if not self._can_search_students():
+            return StudentSearchResult(query=query.strip(), results=[], total=0)
+        try:
+            res = await self._deps.core.search_students(query, actor_id=self._actor_id, limit=limit)
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return StudentSearchResult(query=query.strip(), results=[], total=0)
         self.student_searches[query.strip()] = list(res.results)
         return res
 
     async def validate_proposal(
         self,
         org_id: int,
-        actions: Sequence[dict[str, Any]],
+        actions: Sequence[V2Action | dict[str, Any]],
     ) -> ValidateProposalResult:
         if org_id not in self._allowed_org_ids:
-            return ValidateProposalResult(valid=False)
-        return await self._deps.core.validate_proposal(
-            org_id,
-            actions,
-            actor_id=self._actor_id,
-        )
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=0,
+                        code="org_not_authorized",
+                        message=(
+                            f"You are not authorized for organization {org_id}. "
+                            "Please ask your organization President if you need access."
+                        ),
+                    )
+                ],
+            )
+        typed_actions, canonical_actions = canonicalize_v2_actions(actions)
+        granted = self._org_powers.get(org_id, frozenset())
+        missing = _find_missing_action_powers(typed_actions, granted)
+        if missing:
+            org_name = self._org_names.get(org_id)
+            org_clause = f" for {org_name}" if org_name else ""
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        code="missing_power",
+                        message=(
+                            f"Missing required power '{req_power}'{org_clause} for {action_type}. "
+                            "Please ask your organization President if you need access."
+                        ),
+                    )
+                    for idx, action_type, req_power in missing
+                ],
+            )
+        try:
+            result = await self._deps.core.validate_proposal(
+                org_id,
+                canonical_actions,
+                actor_id=self._actor_id,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            refreshed_granted = self._org_powers.get(org_id, frozenset())
+            refreshed_missing = _find_missing_action_powers(typed_actions, refreshed_granted)
+            if refreshed_missing:
+                org_name = self._org_names.get(org_id)
+                org_clause = f" for {org_name}" if org_name else ""
+                return ValidateProposalResult(
+                    valid=False,
+                    errors=[
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            code="missing_power",
+                            message=(
+                                f"Missing required power '{req_power}'{org_clause} for "
+                                f"{action_type}. Please ask your organization President if you "
+                                "need access."
+                            ),
+                        )
+                        for idx, action_type, req_power in refreshed_missing
+                    ],
+                )
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=0,
+                        code="permission_denied",
+                        message=(
+                            "You don't have organizer permission for that activity or action. "
+                            "Please ask your organization President if you need access."
+                        ),
+                    )
+                ],
+            )
+        return _clamp_drafter_validation(result, typed_actions, granted)
 
     def resolve_local_time(self, phrase: str) -> dict[str, object]:
         return resolve_local_time_phrase(phrase, now_utc=self._now_utc, tz_name=self._tz_name)
@@ -257,13 +621,18 @@ async def _prefetch_today_activities(
     organizations: Sequence[OrganizerOrgContext],
     now_utc: datetime,
     tz_name: str,
-) -> list[ActivityAttendanceReport]:
-    """Best-effort prefetch of today's live/scheduled activities for implicit session context."""
+) -> tuple[list[ActivityAttendanceReport], OrganizerContext | None]:
+    """Best-effort prefetch of today's live/scheduled activities for implicit session context.
+
+    Returns `(reports, refreshed_org_ctx)`. Raises `CorePermissionDenied` if a prefetch 403
+    reveals that full Personal Assistant access was revoked mid-turn; downgrades partial
+    per-org/per-power 403s by returning the refreshed `OrganizerContext`.
+    """
     eligible_orgs = [o for o in organizations if "attendance.read_stats" in o.powers][
         :_MAX_PREFETCH_ORGS
     ]
     if not eligible_orgs:
-        return []
+        return [], None
 
     try:
         tz = ZoneInfo(tz_name)
@@ -280,8 +649,14 @@ async def _prefetch_today_activities(
 
     merged_reports: dict[int, ActivityAttendanceReport] = {}
     merged_sessions: dict[int, dict[int, AttendanceReportSession]] = {}
+    refreshed_ctx: OrganizerContext | None = None
+    refreshed_powers: dict[int, frozenset[str]] | None = None
 
     for org in eligible_orgs:
+        if refreshed_powers is not None and (
+            "attendance.read_stats" not in refreshed_powers.get(org.org_id, frozenset())
+        ):
+            continue
         for target_date in dates_to_query:
             try:
                 org_report = await deps.core.org_attendance_report(
@@ -289,7 +664,7 @@ async def _prefetch_today_activities(
                     actor_id=actor_id,
                     session_date=target_date,
                 )
-            except (CoreUnavailable, CoreContractError, CorePermissionDenied) as exc:
+            except (CoreUnavailable, CoreContractError) as exc:
                 logger.warning(
                     "personal_dm_today_prefetch_failed org_id=%s date=%s error=%s",
                     org.org_id,
@@ -297,6 +672,17 @@ async def _prefetch_today_activities(
                     exc,
                 )
                 continue
+            except CorePermissionDenied:
+                recheck = await deps.core.user_context(actor_id, actor_id=actor_id)
+                if recheck is None or not recheck.eligible or not recheck.organizations:
+                    raise
+                refreshed_ctx = recheck
+                refreshed_powers = {o.org_id: frozenset(o.powers) for o in recheck.organizations}
+                logger.info(
+                    "personal_dm_today_prefetch_permission_denied org_id=%s",
+                    org.org_id,
+                )
+                break
 
             for rep in org_report.reports:
                 if rep.status in {"CANCELLED", "ARCHIVED"}:
@@ -323,6 +709,13 @@ async def _prefetch_today_activities(
                 for s in relevant:
                     sess_bucket[s.session_id] = s
 
+    if refreshed_powers is not None:
+        merged_reports = {
+            aid: rep
+            for aid, rep in merged_reports.items()
+            if "attendance.read_stats" in refreshed_powers.get(rep.org_id, frozenset())
+        }
+
     results: list[ActivityAttendanceReport] = []
     for aid, rep in merged_reports.items():
         ordered_sessions = sorted(
@@ -342,7 +735,7 @@ async def _prefetch_today_activities(
         return (prio, rep.activity_id)
 
     results.sort(key=_sort_key)
-    return results
+    return results, refreshed_ctx
 
 
 async def _send_revoked_reply(
@@ -367,8 +760,11 @@ async def _send_revoked_reply(
         )
     except CorePermissionDenied:
         # Agent credential itself was already revoked by Core; fail closed cleanly.
-        deps.tokens.invalidate(dm.agent_sub)
         logger.info("personal_dm_agent_credential_revoked")
+    finally:
+        # Drop any cached agent token once full DM access is revoked so subsequent
+        # turns/intake cannot keep reusing a stale token before TTL expiry.
+        deps.tokens.invalidate(dm.agent_sub)
 
 
 async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> None:
@@ -397,7 +793,9 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
 
     tz_name = deps.settings.default_timezone
     orgs_by_id = {o.org_id: o for o in org_ctx.organizations}
-    allowed_org_ids = frozenset(orgs_by_id.keys())
+    org_powers: dict[int, frozenset[str]] = {
+        o.org_id: frozenset(o.powers) for o in org_ctx.organizations
+    }
 
     # 1b. Idempotent retry guard: if an earlier attempt already persisted a proposal revision
     # for `first_msg.id` and crashed/timed out before posting the card, re-post that exact card
@@ -483,13 +881,22 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
                 )
 
     # 3b. Best-effort prefetch of today's live/scheduled activities (ZERO DB TX open!)
-    today_activities = await _prefetch_today_activities(
-        deps,
-        actor_id=dm.user_id,
-        organizations=org_ctx.organizations,
-        now_utc=now,
-        tz_name=tz_name,
-    )
+    try:
+        today_activities, refreshed_org_ctx = await _prefetch_today_activities(
+            deps,
+            actor_id=dm.user_id,
+            organizations=org_ctx.organizations,
+            now_utc=now,
+            tz_name=tz_name,
+        )
+    except CorePermissionDenied:
+        await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=last_msg.seq)
+        return
+
+    if refreshed_org_ctx is not None:
+        org_ctx = refreshed_org_ctx
+        orgs_by_id = {o.org_id: o for o in org_ctx.organizations}
+        org_powers = {o.org_id: frozenset(o.powers) for o in org_ctx.organizations}
 
     # 4. Run Personal Assistant agent with strictly read-only / dry-run tools (ZERO DB TX open!)
     dm_ctx = PersonalDmContext(
@@ -507,7 +914,9 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
     tools = _ScopedPersonalTools(
         deps=deps,
         owner_user_id=dm.user_id,
-        allowed_org_ids=allowed_org_ids,
+        org_powers=org_powers,
+        org_names={o.org_id: o.name for o in org_ctx.organizations},
+        known_activity_orgs={rep.activity_id: rep.org_id for rep in today_activities},
         now_utc=now,
         tz_name=tz_name,
     )
@@ -524,7 +933,8 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
         dm=dm,
         dm_ctx=dm_ctx,
         tools=tools,
-        orgs_by_id={o.org_id: o.name for o in org_ctx.organizations},
+        orgs_by_id=tools.org_names,
+        org_powers=tools.org_powers,
         deps=deps,
         client_key=client_key,
         first_msg_id=first_msg.id,
@@ -540,6 +950,7 @@ async def _dispatch_decision(
     dm_ctx: PersonalDmContext,
     tools: _ScopedPersonalTools,
     orgs_by_id: dict[int, str],
+    org_powers: Mapping[int, frozenset[str]],
     deps: Deps,
     client_key: str,
     first_msg_id: UUID,
@@ -732,6 +1143,28 @@ async def _dispatch_decision(
         )
         return
 
+    # 2b. Deterministic per-power pre-check BEFORE disambiguation or Core dry-run validation
+    granted_powers = org_powers.get(target_org_id, frozenset())
+    missing_actions = _find_missing_action_powers(typed_actions, granted_powers)
+    if missing_actions:
+        denied_body = _format_missing_powers_reply(
+            [req_power for _, _, req_power in missing_actions],
+            org_name=target_org_name,
+        )
+        metadata = build_v2_reply_metadata(
+            headline="Permission required",
+            body=denied_body,
+        )
+        await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=denied_body,
+            metadata=metadata,
+            reply_to_seq=reply_to_seq,
+        )
+        return
+
     # 3. Deterministic volunteer disambiguation check (Anti-Goal #3)
     ambiguous = check_ambiguous_volunteer_selection(
         typed_actions,
@@ -772,7 +1205,20 @@ async def _dispatch_decision(
         if recheck_ctx is None or not recheck_ctx.eligible or not recheck_ctx.organizations:
             await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=reply_to_seq)
             return
-        denied_body = "You don't have organizer permission for that activity or action."
+        recheck_powers = {o.org_id: frozenset(o.powers) for o in recheck_ctx.organizations}.get(
+            target_org_id, frozenset()
+        )
+        recheck_missing = _find_missing_action_powers(typed_actions, recheck_powers)
+        if recheck_missing:
+            denied_body = _format_missing_powers_reply(
+                [req_power for _, _, req_power in recheck_missing],
+                org_name=target_org_name,
+            )
+        else:
+            denied_body = (
+                "You don't have organizer permission for that activity or action. "
+                "Please ask your organization President if you need access."
+            )
         metadata = build_v2_reply_metadata(
             headline="Permission required",
             body=denied_body,
@@ -786,6 +1232,8 @@ async def _dispatch_decision(
             reply_to_seq=reply_to_seq,
         )
         return
+
+    validation = _clamp_drafter_validation(validation, typed_actions, granted_powers)
 
     if not validation.valid or not validation.allowed_variants:
         err_msgs = [e.message for e in validation.errors[:4] if e.message.strip()]
@@ -818,15 +1266,46 @@ async def _dispatch_decision(
         hydrated=validation.hydrated_entities,
         tz_name=tz_name,
     )
-    final_title = (decision.title or det_title).strip()[:120]
-    final_summary = (decision.summary or det_summary).strip()[:200]
+    drafter_create_action = (
+        typed_actions[0]
+        if (
+            len(typed_actions) == 1
+            and isinstance(typed_actions[0], CreateActivityBundleAction)
+            and "activity.publish" not in granted_powers
+        )
+        else None
+    )
+
+    if drafter_create_action is not None:
+        # Activity Drafters lack `activity.publish`: construct title, summary, headline,
+        # and card text deterministically from canonical fields so untrusted LLM prose can
+        # never claim the member can publish the activity.
+        final_title = det_title.strip()[:120]
+        final_summary = det_summary.strip()[:200]
+    else:
+        final_title = (decision.title or det_title).strip()[:120]
+        final_summary = (decision.summary or det_summary).strip()[:200]
 
     allowed_variants: list[ProposalVariant] = list(validation.allowed_variants)
     preferred_variant: ProposalVariant
-    if decision.preferred_variant is not None and decision.preferred_variant in allowed_variants:
+    if "publish" not in allowed_variants and "draft" in allowed_variants:
+        preferred_variant = "draft"
+    elif decision.preferred_variant is not None and decision.preferred_variant in allowed_variants:
         preferred_variant = decision.preferred_variant
     else:
         preferred_variant = allowed_variants[0]
+
+    if drafter_create_action is not None:
+        summary_clause = f" ({final_summary})" if final_summary else ""
+        card_headline = "Review draft"
+        card_reply_text = (
+            f"Ready to save {drafter_create_action.title} as a draft{summary_clause}. "
+            "Tap Save as Draft on the card — publishing requires the activity.publish "
+            "permission from your organization President."
+        )
+    else:
+        card_headline = decision.headline or "Review proposal"
+        card_reply_text = decision.reply_text
 
     cloned_from_id = decision.cloned_from_activity_id
     cloned_from_title = decision.cloned_from_title
@@ -895,8 +1374,8 @@ async def _dispatch_decision(
 
     # 7. Send compact `metadata` v2 Proposal Card pointer to Messaging (ZERO DB TX open!)
     card_metadata = build_v2_proposal_metadata(
-        headline=decision.headline or "Review proposal",
-        body=decision.reply_text,
+        headline=card_headline,
+        body=card_reply_text,
         proposal_id=proposal_id,
         revision=revision_num,
         proposal_kind=det_kind,
@@ -907,7 +1386,7 @@ async def _dispatch_decision(
         deps,
         dm,
         client_key=client_key,
-        text=decision.reply_text,
+        text=card_reply_text,
         metadata=card_metadata,
         reply_to_seq=reply_to_seq,
     )

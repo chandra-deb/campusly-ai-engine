@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -179,3 +179,16 @@ class PersonalAssistantTools(Protocol):
     ) -> ValidateProposalResult: ...
 
     def resolve_local_time(self, phrase: str) -> dict[str, object]: ...
+
+
+@runtime_checkable
+class PowerScopedPersonalTools(Protocol):
+    """Optional per-power refusal check exposed by `_ScopedPersonalTools` to the gateway."""
+
+    def tool_permission_error(
+        self,
+        tool_name: str,
+        *,
+        org_id: int | None = None,
+        activity_id: int | None = None,
+    ) -> dict[str, Any] | None: ...
