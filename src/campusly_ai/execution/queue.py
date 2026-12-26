@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -20,6 +21,7 @@ RunKind = Literal[
     "activity_recheck",
     "personal_dm_turn",
     "personal_dm_confirmation",
+    "personal_dm_inbound_card",
 ]
 
 
@@ -275,32 +277,88 @@ async def enqueue_personal_dm_turn(
     return int(run_id) if run_id is not None else None
 
 
+async def enqueue_personal_dm_inbound_card(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    proposal_id: UUID,
+    revision: int,
+    now: datetime,
+) -> int | None:
+    """Enqueue an idempotent inbound member-request Proposal Card for the Real President."""
+    dedupe_key = f"dm_inbound_card:{proposal_id}:{revision}"
+    payload: dict[str, Any] = {
+        "messages": [],
+        "maybe": False,
+        "proposal_id": str(proposal_id),
+        "revision": revision,
+    }
+    insert_stmt = (
+        pg_insert(Run)
+        .values(
+            group_id=None,
+            personal_dm_user_id=user_id,
+            kind="personal_dm_inbound_card",
+            dedupe_key=dedupe_key,
+            sender="core",
+            payload=payload,
+            status="pending",
+            not_before=now,
+            attempts=0,
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=[Run.dedupe_key])
+        .returning(Run.id)
+    )
+    run_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+    return int(run_id) if run_id is not None else None
+
+
 async def enqueue_personal_dm_confirmation(
     session: AsyncSession,
     user_id: str,
     *,
     proposal_id: UUID,
     revision: int,
-    receipt_id: UUID,
+    receipt_id: UUID | None,
     proposal_status: str,
     summary: str,
     activity_id: int | None = None,
     group_conversation_id: str | None = None,
+    recipient_role: Literal["owner", "requester"] = "owner",
+    source_proposal_id: str | None = None,
+    suggestions: Sequence[str] | None = None,
+    dedupe_key_override: str | None = None,
+    headline_override: str | None = None,
     now: datetime,
 ) -> int | None:
     """Enqueue an idempotent DM confirmation reply after Core finalizes a proposal."""
-    dedupe_key = f"dm_confirm:{proposal_id}:{revision}:{receipt_id}"
+    if dedupe_key_override is not None:
+        dedupe_key = dedupe_key_override
+    elif recipient_role == "requester":
+        dedupe_key = f"dm_confirm:{proposal_id}:{revision}:{receipt_id}:requester:{user_id}"
+    else:
+        dedupe_key = f"dm_confirm:{proposal_id}:{revision}:{receipt_id}"
+
     payload: dict[str, Any] = {
         "messages": [],
         "maybe": False,
         "proposal_id": str(proposal_id),
         "revision": revision,
-        "receipt_id": str(receipt_id),
+        "receipt_id": str(receipt_id) if receipt_id is not None else None,
         "proposal_status": proposal_status,
         "summary": summary,
         "activity_id": activity_id,
         "group_conversation_id": group_conversation_id,
+        "recipient_role": recipient_role,
+        "source_proposal_id": source_proposal_id,
     }
+    if suggestions:
+        payload["suggestions"] = [s.strip() for s in suggestions if s and s.strip()][:4]
+    if headline_override is not None:
+        payload["headline"] = headline_override
+
     insert_stmt = (
         pg_insert(Run)
         .values(
@@ -465,7 +523,7 @@ async def claim_next(
                 Run.personal_dm_user_id.is_not(None),
                 Run.personal_dm_user_id.not_in(busy_personal_dms),
                 or_(
-                    Run.kind == "personal_dm_confirmation",
+                    Run.kind.in_(("personal_dm_confirmation", "personal_dm_inbound_card")),
                     Run.personal_dm_user_id.not_in(resyncing_personal_dms),
                 ),
             )
@@ -498,6 +556,8 @@ async def claim_next(
                 kind = "personal_dm_turn"
             elif run.kind == "personal_dm_confirmation":
                 kind = "personal_dm_confirmation"
+            elif run.kind == "personal_dm_inbound_card":
+                kind = "personal_dm_inbound_card"
             else:
                 kind = "leader_statement"
 
