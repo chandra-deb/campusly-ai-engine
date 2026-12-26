@@ -3,8 +3,9 @@
 **Status:** Frozen for **V3-M0** (unlocks **V3-M1a** `Campusly-Core` foundation, **V3-M1b** `campusly-ai-engine` + `CAMS` route alignment, and parallel **V3-UI** `cams-h5` Org Team & scoped assistant work).
 **Companion contracts:**
 - [V3 Org Members & Dynamic Powers Design](../specs/2026-12-25-v3-org-members-and-powers-design.md)
+- [Core Command Center, Multi-Group Notices & Member-Request Contract (`V3-M2`)](core-command-center-v3-m2.md) *(activates `group_notice.send` as the 11th live operational power and extends `group_assistant.manage` to Personal DM zero-hop ops)*
 - [Core AI-Tools & Personal Assistant V2 Contract](core-ai-tools-v2.md) (baseline extended by V3; zero breaking changes to V2 action payloads or C7 hashing)
-- [AI Engine HTTP API & Messaging Metadata Contract](engine-api.md) (§5.7 V3 updates)
+- [AI Engine HTTP API & Messaging Metadata Contract](engine-api.md) (§5.7 V3-M1 & §5.8 V3-M2 updates)
 - [V3 Frontend Implementation Guide (`cams-h5`)](../guides/frontend-v3-org-team-and-scoped-assistant-guide.md)
 
 **Security, Schema & Rollout Invariants:**
@@ -23,7 +24,7 @@
 
 Single source of truth in `CAMS/app/services/power_catalog.py`.
 
-### 1.1 Live Operational Powers (V3-M1 — 10 Atomic Powers)
+### 1.1 Live Operational Powers (10 in V3-M1; 11 starting in V3-M2)
 
 | `id` | `category` | `label` | `description` | `implies` | `risk_level` |
 | --- | --- | --- | --- | --- | --- |
@@ -36,7 +37,8 @@ Single source of truth in `CAMS/app/services/power_catalog.py`.
 | `volunteer.manage` | `volunteers` | Manage session volunteers | Assign and remove session volunteers and view volunteer scan stats | `["attendance.read_stats", "activity.read_internal"]` | `medium` |
 | `registration.read` | `registrations` | View applications & roster | View pending/approved/waitlisted registrations, roster list, and questionnaire answers | `["activity.read_internal"]` | `low` |
 | `registration.review` | `registrations` | Review applications | Approve or reject student activity applications | `["registration.read", "activity.read_internal"]` | `high` |
-| `group_assistant.manage` | `group_assistant` | Manage group assistant | Create/enable/link/unlink org group assistants, draft DM replies, and manage Leader Panel settings, knowledge, and escalations (when a group member) | `["activity.read_internal"]` | `medium` |
+| `group_assistant.manage` | `group_assistant` | Manage group assistant | Create/enable/link/unlink org group assistants, draft DM replies, and manage group assistant settings, knowledge, escalations, and conflicts (in Leader Panel and, from V3-M2, Personal DM) for org groups you belong to | `["activity.read_internal"]` | `medium` |
+| `group_notice.send` *(V3-M2)* | `group_assistant` | Publish group notices | Draft and publish official organization notices into org groups you lead ([V3-M2 contract](core-command-center-v3-m2.md)) | `["activity.read_internal"]` | `high` |
 
 - **Derived meta-power (NEVER stored in `organization_power_grants`):** `personal_assistant.use` — computed dynamically by `PermissionService` (`True` iff active `ADMIN` OR user holds `>= 1` effective operational power in `>= 1` active org). Any write request attempting to store `personal_assistant.use` in `organization_power_grants` is rejected (`422` schema error).
 - **Transitive closure rule:** `expand_implied_powers(direct_powers: Iterable[str]) -> frozenset[str]` computes the fixed-point union of `direct_powers` and every `POWER_CATALOG[p].implies`. Unknown power strings are rejected on write (`422`) and defensively ignored on DB read.
@@ -50,14 +52,14 @@ Single source of truth in `CAMS/app/services/power_catalog.py`.
 | `event_ops` | Event Ops | Run live check-in windows, volunteers, attendance stats, and view registered roster | `["attendance.manage", "registration.read", "volunteer.manage"]` | `["activity.read_internal", "attendance.manage", "attendance.read_stats", "registration.read", "volunteer.manage"]` |
 | `applications_reviewer` | Applications Reviewer | View and approve/reject student applications | `["registration.review"]` | `["activity.read_internal", "registration.read", "registration.review"]` |
 | `activity_drafter` | Activity Drafter | Draft and edit activities & sessions without publishing | `["activity.create", "activity.edit"]` | `["activity.create", "activity.edit", "activity.read_internal"]` |
-| `event_manager` | Event Manager | Full operational management across activities, attendance, reviews, and group assistant | `["activity.create", "activity.edit", "activity.publish", "attendance.manage", "volunteer.manage", "registration.review", "group_assistant.manage"]` | All 10 live V3-M1 operational powers (sorted) |
+| `event_manager` | Event Manager | Full operational management across activities, attendance, reviews, and group assistant | `["activity.create", "activity.edit", "activity.publish", "attendance.manage", "volunteer.manage", "registration.review", "group_assistant.manage"]` *(plus `"group_notice.send"` from V3-M2)* | All 10 V3-M1 live operational powers (11 starting in V3-M2, sorted) |
 
 *(Note: `event_ops` explicitly includes `registration.read` so Event Ops members can open `cams-h5`'s Attendance Roster page — which loads `GET /api/activities/{id}/registrations` — without hitting `403`, while keeping questionnaire-answer visibility explicitly authorized.)*
 
-### 1.3 Reserved Future Power IDs (Not Exposed in Runtime `POWER_CATALOG` Until Implemented)
-- `V3-M2`: `group_notice.send`
-- `V3-M3`: `special_check.manage`, `block.manage`, `export.read`, `activity.manage_lifecycle`
-- `V3-M4`: `team.manage`
+### 1.3 Post-V3-M1 Activation & Future Reserved Power IDs
+- `V3-M2` (**activated in [Core Command Center V3-M2](core-command-center-v3-m2.md)**): `group_notice.send` (added to `POWER_CATALOG` and `event_manager` preset; zero DB migration)
+- `V3-M3` *(reserved, not exposed until implemented)*: `special_check.manage`, `block.manage`, `export.read`, `activity.manage_lifecycle`
+- `V3-M4` *(reserved, not exposed until implemented)*: `team.manage`
 
 ---
 
