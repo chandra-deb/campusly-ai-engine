@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.17, pytest-9.2.0, pluggy-1.7.0 -- /home/chandra/.t3/worktrees/campusly-ai-engine/v3-m1b-live-e2e-checkpo-fe1ffffadfecf67a/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/chandra/.t3/worktrees/campusly-ai-engine/v3-m1b-live-e2e-checkpo-fe1ffffadfecf67a
+configfile: pyproject.toml
+plugins: asyncio-1.5.0, anyio-4.16.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=session, asyncio_default_test_loop_scope=session
+collecting ... collected 9 items / 8 deselected / 1 selected
+
+tests/agents/test_gateway.py::test_live_smoke_deepseek PASSED            [100%]
+
+======================= 1 passed, 8 deselected in 5.33s ========================

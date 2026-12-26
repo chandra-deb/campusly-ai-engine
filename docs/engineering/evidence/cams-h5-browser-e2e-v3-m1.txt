@@ -1,0 +1,38 @@
+PASS 01 President Org Team Members shows added members + titles + presets :: members=8
+SHOT /tmp/campusly-v3-m1-e2e-shots/01-president-org-team-members.png
+PASS 02 Edit Member sheet shows presets + Customize powers accordion
+SHOT /tmp/campusly-v3-m1-e2e-shots/02-president-org-team-edit-sheet.png
+PASS 03 Org Team Change History shows real grant/revoke audit entries :: rows=16
+SHOT /tmp/campusly-v3-m1-e2e-shots/03-president-org-team-audit.png
+PASS 10 Org Team 360x800 has zero horizontal overflow :: {"docScrollWidth":360,"bodyScrollWidth":360,"innerWidth":360}
+SHOT /tmp/campusly-v3-m1-e2e-shots/10-org-team-360x800-narrow.png
+PASS 04 Acting President Org Team read-only banner, no add/edit/remove
+PASS 04 Acting President member card is not editable
+SHOT /tmp/campusly-v3-m1-e2e-shots/04-acting-president-org-team-readonly.png
+PASS 05 Drafter activity detail opens cleanly with zero 403 bounce :: hash=#/modules/president/pages/president-activity-detail?activityId=31 new403=0
+PASS 05 Drafter detail hides attendance/blocks/publish/registrations controls :: attendance hint shown; publish/roster/blocks hidden
+SHOT /tmp/campusly-v3-m1-e2e-shots/05-drafter-manage-and-draft.png
+PASS 06 Drafter PA empty state shows only activity.create starter chips :: ["Create a workshop","Clone a past activity"]
+SHOT /tmp/campusly-v3-m1-e2e-shots/06a-drafter-pa-starter-chips.png
+SENT Create a draft workshop called V3 Browser Draft 857068 on 2027-01-13 from 2pm to 5pm at Engineering Hall B201, max 40 seats. Save it as a draft.
+PASS 06 Drafter live PA card is Save as Draft-only with publish blocker note
+SHOT /tmp/campusly-v3-m1-e2e-shots/06-drafter-personal-dm-draft-card.png
+PASS 07 Event Ops activity detail shows roster/stats controls and no activity edit/publish :: new403=0
+PASS 07 Event Ops Attendance Roster loads registered students cleanly (no 403) :: new403=0
+SHOT /tmp/campusly-v3-m1-e2e-shots/07-event-ops-roster-and-dm.png
+PASS 07b Event Ops Session Stats loads cleanly with window counts (no 403) :: new403=0
+SHOT /tmp/campusly-v3-m1-e2e-shots/07b-event-ops-session-stats.png
+PASS 07c Event Ops Personal DM shows scoped report/window card history :: new403=0
+SHOT /tmp/campusly-v3-m1-e2e-shots/07c-event-ops-scoped-dm.png
+PASS 08 Partially revoked card shows Permission removed banner with Cancel enabled :: {"banner":true,"bannerText":"Permission removedYou no longer have permission to approve this action (attendance.manage). Ask your organization President to update your access.","buttons":[{"text":"Approve","locked":true},{"text":"Cancel","locked":false}]}
+SHOT /tmp/campusly-v3-m1-e2e-shots/08-revoked-proposal-card.png
+PASS 09 group_assistant member sees Assistant tab without Messaging admin controls :: new403=0
+PASS 09 Assistant tab is populated with knowledge/settings/linked activities
+SHOT /tmp/campusly-v3-m1-e2e-shots/09-group-assistant-member-panel.png
+PASS Production H5 bundle uses live Core/Messaging API (not mock) :: OPTIONS /api/messaging/assistant/eligible-activities 200 | GET /api/messaging/assistant/eligible-activities 200 | GET /api/messaging/groups/ceecc8c6-b54e-48cc-a234-e90ab530377b/assistant/settings 200 | GET /api/messaging/groups/ceecc8c6-b54e-48cc-a234-e90ab530377b/assistant/escalations?status=open 200 | GET /api/messaging/groups/ceecc8c6-b54e-48cc-a234-e90ab530377b/assistant/knowledge?limit=200 200
+PASS Zero unexpected 403 API responses during browser walkthrough
+PASS Zero console errors and zero uncaught page errors :: console=0 page=0
+PASS No unexpected non-403 API errors (ignoring 404 favicon/optional probes)
+
+SUMMARY: 21 passed, 0 failed
+V3_M1_H5_BROWSER_WALKTHROUGH=PASS
