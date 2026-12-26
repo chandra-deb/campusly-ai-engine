@@ -1,8 +1,8 @@
 # AI Engine HTTP API & Messaging Metadata Contract
 
-**Status:** Frozen for V1 (M1–M4b), **V2-M0** (`Core -> AI` group lifecycle, Leader Panel APIs, M4a DM `POST /v1/draft-reply` & activity conflict re-checks, **V2 Personal Assistant DM & Proposal APIs**, `/readyz`, `/metrics`, and `AI -> Messaging` metadata `v: 1` & `v: 2`), and **V3-M0** (§5.7 Scoped Personal Assistant & Role Widening).
+**Status:** Frozen for V1 (M1–M4b), **V2-M0** (§5), **V3-M0** (§5.7 Scoped Personal Assistant & Role Widening), and **V3-M2-M0** (§5.8 Command Center, Migration `0005`, Escalation Answer & Member-Request Handoffs).
 
-Companion contracts: [Core AI-Tools V1 (`AI -> Core`)](core-ai-tools.md) · [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) · [Core Org Members & Dynamic Powers V3](core-org-powers-v3.md).
+Companion contracts: [Core AI-Tools V1 (`AI -> Core`)](core-ai-tools.md) · [Core AI-Tools & Personal Assistant V2](core-ai-tools-v2.md) · [Core Org Members & Dynamic Powers V3](core-org-powers-v3.md) · [Core Command Center V3-M2](core-command-center-v3-m2.md).
 
 ---
 
@@ -538,3 +538,188 @@ Additive/behavioral updates on the engine boundary:
 3. **Mid-flight revocation (`missing_powers` & `revert_to_pending`):**
    - AI Engine's `GET /v1/proposals/{proposal_id}` response stays unchanged. Core's user-facing `GET /api/messaging/assistant/proposals/{proposal_id}` proxy overlays `missing_powers: list[str]` (and strips `"publish"` + updates `preferred_variant="draft"` on `create_activity_bundle` when `activity.create` remains held) by re-evaluating `PermissionService` against parsed `V2Action` objects. On pre-TX `403 permission_denied` during `decide_proposal`, Core calls `finalize-decision` with `revert_to_pending=True` so the card remains inspectable/cancellable instead of turning terminal `failed`.
    - When a member loses their last operational power (or membership), `personal_assistant.use` becomes `False`; Core returns `403 permission_denied` on `pa-<user_id>` credential minting and `/ai-tools/v2/*` calls, and AI Engine invalidates the cached agent token and stops cleanly (posting an `"Access inactive"` notice only if a previously cached token is still briefly valid).
+
+---
+
+### 5.8 V3-M2-M0 Updates: Command Center, Migration `0005`, Escalation Answer & Member-Request Handoffs
+
+Extends §5 for [V3-M2 Command Center](core-command-center-v3-m2.md) with one append-only PostgreSQL migration (`0005_v3_m2_command_center` off `0004_v2_personal_assistant`), idempotent knowledge/conflict mutation keys, **four** new `Core -> AI` HTTP endpoints (`POST .../escalations/{id}/answer`, `GET .../escalations/{id}`, `POST /v1/proposals/member-request`, `GET /v1/proposals/member-requests/open-count`), complete `'personal_dm_inbound_card'` queue/worker semantics, dual-DM notification routing, and lockstep `extra="forbid"` DTO widening (all enforcing `Cache-Control: no-store`).
+
+#### A. Append-Only Migration `0005_v3_m2_command_center`
+- **`proposals` columns:**
+  - `origin TEXT NOT NULL DEFAULT 'self'` (`CHECK (origin IN ('self', 'member_request'))`)
+  - `requested_by_user_id TEXT NULL`
+  - `requested_by_name TEXT NULL`
+  - `request_reason TEXT NULL`
+  - `source_proposal_id TEXT NULL` (canonical idempotency key `f"{member_proposal_id}:{revision}"` for handoff deduplication)
+- **Indexes on `proposals`:**
+  - Drop old `uq_proposals_active_owner` and recreate narrowed to `origin = 'self'`:
+    `CREATE UNIQUE INDEX uq_proposals_active_owner ON proposals (owner_user_id) WHERE origin = 'self' AND status IN ('pending_approval', 'executing')`
+  - `CREATE UNIQUE INDEX uq_proposals_source_proposal_id ON proposals (source_proposal_id) WHERE source_proposal_id IS NOT NULL`
+  - `CREATE INDEX idx_proposals_member_request_open ON proposals (requested_by_user_id, org_id) WHERE origin = 'member_request' AND status IN ('pending_approval', 'executing')`
+- **`knowledge_items` idempotency column & index:**
+  - `client_key TEXT NULL` (`CHECK (client_key IS NULL OR client_key ~ '^[A-Za-z0-9._-]{1,128}$')`)
+  - `CREATE UNIQUE INDEX uq_knowledge_items_group_client_key ON knowledge_items (group_id, client_key) WHERE client_key IS NOT NULL`
+  - `POST /v1/groups/{group_id}/knowledge` accepts optional `client_key` (`^[A-Za-z0-9._-]{1,128}$`) on `CreateKnowledgeInput`: fresh insert returns `201 Created`; conflict on `(group_id, client_key)` returns `200 OK` with the existing `KnowledgeItemOut` (genuinely idempotent across retries!).
+  - `PATCH /v1/groups/{group_id}/knowledge/{item_id}` accepts optional `client_key` (`^[A-Za-z0-9._-]{1,128}$`) on `UpdateKnowledgeInput` and persists it on the new replacement `KnowledgeItem` row: on crash retry after the original `item_id` was already superseded (`superseded_by IS NOT NULL`), if the replacement item has matching `client_key`, return `200 OK` with `UpdateKnowledgeOut(item=_to_item_out(replacement), superseded_item_id=item_id, closed_conflict_ids=[])` instead of `409 knowledge_inactive`!
+  - `POST /v1/groups/{group_id}/conflicts/{conflict_id}/resolve` accepts optional `idempotency_key` (`^[A-Za-z0-9._-]{1,128}$`) on `ResolveConflictInput`, stored inside `escalation.resolution["idempotency_key"]`: on crash retry, if the conflict is already `closed` with `closed_reason == "resolved"` and `escalation.resolution.get("idempotency_key") == body.idempotency_key`, return `200 OK` with the stored `ResolveConflictOut` instead of `409 conflict_already_closed`!
+- **`runs` check constraint:**
+  - Extend `ck_runs_kind` to include `'personal_dm_inbound_card'` (`personal_dm_user_id NOT NULL AND group_id IS NULL` in `ck_runs_target_scope`).
+
+#### B. `POST /v1/groups/{group_id}/escalations/{escalation_id}/answer` & `GET /v1/groups/{group_id}/escalations/{escalation_id}`
+- **Scope:** `escalations:write` for `POST .../answer` (`Core -> AI` Ed25519 JWT; `claims.actor_id` / `author_sub` resolved same as `POST /knowledge`), `escalations:read` for `GET .../escalations/{escalation_id}` (optional single-item lookup used by Phase B dry-run validation & hydration).
+- **Purpose:** Atomically validates and closes an open question escalation as `"answered"`, optionally records a manual knowledge item under strict canonical lock order (`groups` → `knowledge_items` → `escalations`), stores `idempotency_key` inside `escalation.resolution` (`JSONB`), and returns `message_seq` so Core can safely post the human reply with `reply_to_seq` AFTER closure (eliminating orphan group messages on `409`/`422`!).
+- **Body (`AnswerEscalationInput`, `extra="forbid"`):**
+```json
+{
+  "idempotency_key": "esc-ans-7c9e6679-7425-40de-944b-e07fc1f90ae7-r1-19",
+  "reply_text": "Laptops are required and power strips are provided.",
+  "post_reply_to_group": true,
+  "save_to_knowledge": true,
+  "topic": "Laptops",
+  "statement": "Laptops are required and power strips are provided.",
+  "activity_id": 101,
+  "author_sub": "human:u-mgr-1"
+}
+```
+  - `idempotency_key`: required str matching `^[A-Za-z0-9._-]{1,128}$`.
+  - `reply_text`: required trimmed non-blank str (`1..2000` chars).
+  - When `save_to_knowledge == true`:
+    - `topic` (`1..120`, trimmed non-blank) defaults to `escalation.topic.strip()[:120]` when omitted/`null`.
+    - `statement` (`1..1000`, trimmed non-blank) defaults to `reply_text.strip()[:999] + "…"` (if `> 1000`) else `reply_text.strip()` when omitted/`null`.
+    - A non-empty `author_sub` or `claims.actor_id` is required (`422 author_required`).
+- **Response `200` (`AnswerEscalationOut`):**
+```json
+{
+  "escalation_id": 19,
+  "group_id": "11111111-2222-4333-8444-555555555555",
+  "message_seq": 42,
+  "status": "closed",
+  "closed_reason": "answered",
+  "closed_at": "2026-12-26T06:00:00Z",
+  "closed_by": "u-mgr-1",
+  "knowledge_item_id": 55
+}
+```
+  - `knowledge_item_id: int | None` (`null` when `save_to_knowledge == false`).
+- **Idempotency & Errors (`POST .../answer`):**
+  - If escalation is already closed with `closed_reason == "answered"` AND `resolution.get("idempotency_key") == body.idempotency_key`, return **`200 OK`** with the exact stored `AnswerEscalationOut` (including `message_seq` and `knowledge_item_id`, whether `save_to_knowledge` is `true` or `false`!).
+  - Otherwise: `404 group_not_found`, `404 escalation_not_found`, `409 escalation_not_question`, `409 escalation_already_closed`.
+- **Single-escalation lookup (`GET /v1/groups/{group_id}/escalations/{escalation_id}`):**
+  - **Scope:** `escalations:read`, `Cache-Control: no-store`.
+  - **Response `200 OK`:** Discriminated union **`QuestionEscalationOut | ConflictEscalationOut`** (discriminated by `"kind": "question" | "conflict"`, reusing the exact existing schemas in `src/campusly_ai/api/escalations.py:39-94` with sibling `source_message_id` redaction preserved on conflicts).
+  - **Errors:** `404 {"error": "group_not_found"}`, `404 {"error": "escalation_not_found"}`.
+
+#### C. `POST /v1/proposals/member-request` & `GET /v1/proposals/member-requests/open-count`
+- **Scope:** `proposals:write` **and** non-empty JWT `actor_id` (MUST equal `requested_by_user_id`; `401 unauthorized` if omitted, `403 actor_mismatch` if mismatched).
+- **Purpose:** Atomically creates an independent `origin = 'member_request'` proposal owned by `owner_user_id` (the org's Real `PRESIDENT`), computes canonical C7 `content_hashes`, persists revision `1`, and enqueues a `'personal_dm_inbound_card'` run in the **same PostgreSQL transaction**.
+- **Body (`CreateMemberRequestProposalInput`, `extra="forbid"`):**
+```json
+{
+  "source_proposal_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7:1",
+  "owner_user_id": "u-pres-1",
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440010",
+  "org_id": 12,
+  "org_name": "CESS",
+  "requested_by_user_id": "u-member-1",
+  "requested_by_name": "Rahim Ahmed",
+  "request_reason": "Draft is ready for Friday's workshop.",
+  "kind": "publish_activity",
+  "title": "Publish Python Workshop",
+  "summary": "Rahim Ahmed requested to publish Python Workshop (1 session · Fri 14:00 · B201)",
+  "actions": [
+    {
+      "type": "publish_activity",
+      "activity_id": 105,
+      "expected_version": "act-9f1a2b3c4d5e6f70",
+      "create_group": true
+    }
+  ],
+  "allowed_variants": ["execute"],
+  "preferred_variant": "execute",
+  "expected_versions": {"105": "act-9f1a2b3c4d5e6f70"},
+  "hydrated_entities": {
+    "activities": [{"id": 105, "title": "Python Workshop", "status": "DRAFT"}],
+    "sessions": [],
+    "students": [],
+    "groups": [],
+    "escalations": [],
+    "knowledge_items": [],
+    "org_members": [],
+    "presets": []
+  },
+  "warnings": []
+}
+```
+- **Invariants, Expiry & Errors (`POST /v1/proposals/member-request`):**
+  - **Expiry / TTL:** Sets `expires_at = now + timedelta(hours=settings.proposal_ttl_hours)` (default `24h`, matching `create_or_revise_proposal` at `proposals/store.py:264`). Passive TTL expiry via `retention.py` transitions expired `member_request` rows to `'expired'` without sending a requester DM notification (consistent with V2 self-proposals).
+  - **Concurrency-safe anti-spam cap (`<= 5`):** Inside the DB transaction, acquire `pg_advisory_xact_lock(hashtext('mreq:' || org_id || ':' || requested_by_user_id))` BEFORE checking replay and counting open `origin = 'member_request'` rows (`status IN ('pending_approval', 'executing')` and `expires_at > now`, lazily expiring stale rows). If count `>= 5` → `409 {"error": "request_limit_reached"}`.
+  - **Idempotency on `source_proposal_id`:** If a proposal with the same `source_proposal_id` already exists: if `(org_id, owner_user_id, requested_by_user_id)` match, return `200 OK` with existing `ProposalDetailOut`; if mismatched, return `409 {"error": "source_proposal_conflict"}`.
+  - Never touches or supersedes any `origin = 'self'` proposal for `owner_user_id`.
+  - Requires registered `PersonalDm` for `owner_user_id` (`404 personal_dm_not_found` otherwise; Core ensures it via `_ensure_personal_dm_for_user` beforehand).
+- **Response `201 Created` (or `200 OK` on replay):** `ProposalDetailOut` (with `origin: "member_request"`, `requested_by_user_id`, `requested_by_name`, `request_reason`).
+- **Dry-run anti-spam count endpoint (`GET /v1/proposals/member-requests/open-count`):**
+  - **Scope:** `proposals:read`, `Cache-Control: no-store`.
+  - **Query params:** `org_id: int` (`>= 1`), `requested_by_user_id: str` (non-blank).
+  - **Purpose:** Read-only check called by Core Phase B dry-run validation on `submit_president_request` so members get immediate `request_limit_reached` feedback before seeing a confirm card. Counts `origin == 'member_request' AND status IN ('pending_approval', 'executing') AND expires_at > now` (non-mutating).
+  - **Response `200 OK` (`OpenMemberRequestCountOut`, `extra="forbid"`):** `{ "org_id": 12, "requested_by_user_id": "u-member-1", "open_count": 2, "limit": 5 }`.
+
+#### D. `'personal_dm_inbound_card'` Run Queue, Worker Dispatch & Handler Contract
+To prevent unknown run kinds from silently misrouting to `"leader_statement"` (`execution/queue.py:492-502`), V3-M2a MUST wire all 5 layers:
+1. **`RunKind` (`execution/queue.py`):** Add `"personal_dm_inbound_card"` to `RunKind` and add an explicit `elif run.kind == "personal_dm_inbound_card": kind = "personal_dm_inbound_card"` branch in `claim_next`.
+2. **Resync exemption (`execution/queue.py:claim_next`):** Exempt BOTH `"personal_dm_confirmation"` AND `"personal_dm_inbound_card"` from `resyncing_personal_dms` blocking (`Run.kind.in_(("personal_dm_confirmation", "personal_dm_inbound_card"))`).
+3. **Enqueue helper (`enqueue_personal_dm_inbound_card`):**
+   - `dedupe_key = f"dm_inbound_card:{proposal_id}:{revision}"`
+   - `sender = "core"`, `group_id = None`, `personal_dm_user_id = owner_user_id`
+   - `payload = {"messages": [], "maybe": False, "proposal_id": str(proposal_id), "revision": revision}`
+4. **Worker dispatch (`src/campusly_ai/worker.py:101-112`):** Add `"personal_dm_inbound_card"` to `is_personal_dm = lease.kind in ("personal_dm_turn", "personal_dm_confirmation", "personal_dm_inbound_card")` at `:101` AND dispatch `elif lease.kind == "personal_dm_inbound_card": await run_personal_dm_inbound_card(lease, deps, now=now)`.
+5. **Handler (`agents/personal_dm_run.py:run_personal_dm_inbound_card`):**
+   - Load `PersonalDm` (`user_id == lease.personal_dm_user_id`) and `(Proposal, ProposalRevision)`. If DM missing, proposal missing, `proposal.status != "pending_approval"`, or `rev.posted_message_id is not None`: return cleanly (idempotent no-op).
+   - Build `metadata` v2 via `build_v2_proposal_metadata(..., origin="member_request", requested_by_name=proposal.requested_by_name)` (strictly `<= 4096` UTF-8 bytes with deterministic truncation).
+   - Send via `_send_dm_message(deps, dm, client_key=f"mreq-{proposal_id}-r{revision}", text=card_text, metadata=metadata, reply_to_seq=None)` (Schema-v6-compliant `client_key`, zero `:`).
+   - Persist `set_revision_posted_message(session, proposal_id, revision, posted_id)` when `posted_id is not None`.
+   - On `CorePermissionDenied` / `404` / `410`: invalidate agent token cache; mark `PersonalDm.needs_resync = True` on `410`; raise for retryable transient errors per standard worker lease backoff.
+
+#### E. `proposals/store.py`, Dual-DM Confirmation Routing & DM Deletion Handling
+- **`origin` scoping:** `get_active_proposal`, `create_or_revise_proposal`, and `cancel_active_proposal` MUST filter strictly `Proposal.origin == "self"`. `get_proposal_detail`, `begin_proposal_decision`, and `finalize_proposal_decision` keep `Proposal.owner_user_id == actor_id`.
+- **`BeginDecisionOut` additive fields:** Return `origin`, `requested_by_user_id`, `requested_by_name`, `request_reason` so Core knows `origin == "member_request"` during Branch A cancel and `_fallback_proposal_from_receipt`.
+- **Recipient-distinct confirmation dedupe keys (`execution/queue.py:enqueue_personal_dm_confirmation`):**
+  - Add `recipient_role: Literal["owner", "requester"] = "owner"`, `source_proposal_id: str | None = None`, and `suggestions: list[str] | None = None` parameters.
+  - Dedupe key for `recipient_role == "owner"`: keep `f"dm_confirm:{proposal_id}:{revision}:{receipt_id}"` (backward-compatible!).
+  - Dedupe key for `recipient_role == "requester"`: `f"dm_confirm:{proposal_id}:{revision}:{receipt_id}:requester:{user_id}"` (eliminates `ON CONFLICT DO NOTHING` collision when enqueueing both President and requester in the same TX!).
+- **Dual-DM routing in `finalize_proposal_decision`:**
+  - **Approve (`execution_status in ("succeeded", "failed")`):**
+    1. Enqueue `recipient_role="owner"` confirmation for `proposal.owner_user_id` (passing `suggestions=execution_result.follow_up_suggestions` when `execution_status == "succeeded"`).
+    2. If `proposal.origin == "member_request"` and `proposal.requested_by_user_id` is set and `!= proposal.owner_user_id` (and requester's `PersonalDm` exists), ALSO enqueue `recipient_role="requester"` confirmation for `proposal.requested_by_user_id` (passing `source_proposal_id` = member's `p1` UUID prefix, NEVER President's `p2`!).
+  - **Decline (`decision == "cancel"`, `execution_status == "cancelled"`):**
+    - In the first-cancel-receipt sync path (`proposal.status == "cancelled" and proposal.receipt_id is None and proposal.current_revision == revision`), persist `proposal.receipt_id = receipt_id` AND — if `proposal.origin == "member_request"` and `proposal.requested_by_user_id` is set and `!= proposal.owner_user_id` (and requester's `PersonalDm` exists) — enqueue `recipient_role="requester"` confirmation (`proposal_status="cancelled"`, summary `"Your organization President declined your request: <title>."`) BEFORE returning!
+- **`run_personal_dm_confirmation` rendering (`agents/personal_dm_run.py`):**
+  - When `recipient_role == "owner"`: existing `client_key = f"prop-{safe_pid}-r{revision}-{prop_status[:4]}"`, headline `"Done"` / `"Couldn't apply"`, `proposal_id=proposal_id`. If `payload.get("suggestions")` contains non-blank strings (`list[str]`), convert each (capped at `MAX_V2_SUGGESTIONS = 4`) deterministically to **`PersonalSuggestion(label=s.strip()[:80], message=s.strip()[:240])`** (`agents/personal_models.py:45-51`) before passing `suggestions=...` into `build_v2_reply_metadata(...)` (noting `_fit_metadata_budget` trims suggestions first to preserve the 4,096-byte Messaging limit).
+  - When `recipient_role == "requester"`: `client_key = f"mreq-res-{safe_pid}-r{revision}-{prop_status[:4]}"` (strictly Schema v6 compliant!), headline `"Approved by President"` (`executed`) / `"Declined by President"` (`cancelled`) / `"Request couldn't be applied"` (`failed`), and `proposal_id=source_proposal_uuid_or_none` (NEVER `p2`, which would 404 for the member!).
+- **`PersonalDm` deletion / removal (`api/personal_dms.py:delete_personal_dm`, `intake/handler.py:handle_personal_dm_removed`):**
+  - When cancelling pending proposals for `owner_user_id == user_id`, for every cancelled row with `origin == "member_request"` and `requested_by_user_id` set (`!= owner_user_id`, requester `PersonalDm` exists), enqueue a `recipient_role="requester"` notification (dedupe key `f"dm_confirm:{proposal.id}:{proposal.current_revision}:dm_removed:{requested_by_user_id}"`, headline `"Request closed"`, body `"Your request couldn't be completed because the organization President's assistant session was reset. Please resubmit if still needed."`) so member requests never disappear silently.
+
+#### F. Complete Engine Lockstep DTO, Tool, Action & Metadata Enumeration (`V3-M2a`)
+All strict `extra="forbid"` updates required in `campusly-ai-engine` before or alongside `CAMS` V3-M2b:
+1. **`core/v2_models.py`:**
+   - Widen `OrganizerOrgContext`: add `can_manage_members: bool = False`, `can_manage_acting_presidents: bool = False`.
+   - Add read DTOs: `OrgGroupSummaryOut`, `OrgGroupsListOut`, `OrgMemberListOut`, `OrgPowerAuditOut`, `PowerCatalogOut`.
+   - Add all **15** typed `V2Action` models matching [Core Command Center V3-M2 §4](core-command-center-v3-m2.md#4-extended-v2action-catalog-15-new-actions--extraforbid) (with `allowed_variants=["execute"]`, `preferred_variant="execute"`, and `exclude_unset=True` in `serialize_v2_action` for `UpdateGroupKnowledgeAction`!).
+   - Widen `HydratedEntities`: add `groups: list[HydratedGroupOut] = []`, `escalations: list[HydratedEscalationOut] = []`, `knowledge_items: list[HydratedKnowledgeOut] = []`, `org_members: list[HydratedOrgMemberOut] = []`, `presets: list[HydratedPowerPresetOut] = []`.
+   - Widen `ProposalExecutionResultOut`: add `delivered_groups`, `failed_groups`, `affected_student_ids`, `closed_escalation_ids`, `closed_conflict_ids`, `knowledge_item_ids`, `handed_off_proposal_id`, `follow_up_suggestions`.
+   - Widen `ProposalDetailOut` & `BeginDecisionOut`: add `origin`, `requested_by_user_id`, `requested_by_name`, `request_reason`.
+2. **`core/client.py` (new per-call scoped methods):**
+   - `list_org_groups(actor_id, org_id, limit=25)` → `GET /ai-tools/v2/orgs/{org_id}/groups` with scope `frozenset({"groups:manage_read"})` + `X-Campusly-Actor-Id`.
+   - `list_org_members(actor_id, org_id)` → `GET /ai-tools/v2/orgs/{org_id}/members` with scope `frozenset({"org_members:read"})` + `X-Campusly-Actor-Id`.
+   - `get_org_power_audit(actor_id, org_id, student_id=None, limit=20)` → `GET /ai-tools/v2/orgs/{org_id}/power-audit` with scope `frozenset({"org_members:read"})` + `X-Campusly-Actor-Id`.
+   - `get_power_catalog(actor_id)` → `GET /ai-tools/v2/power-catalog` with scope `frozenset({"org_members:read"})` + `X-Campusly-Actor-Id`.
+3. **`agents/personal_dm_run.py`:**
+   - Extend `_ACTION_REQUIRED_POWER` / governance gating helper to cover all 27 actions (operational powers + `"org.manage_members"` via `org.can_manage_members` + `"org.real_president"` via `org.can_manage_acting_presidents` + `submit_president_request` for eligible non-President/non-Admin callers).
+   - Add deterministic read tools in `_ScopedPersonalTools`: `list_org_groups`, `list_org_escalations` (local DB read strictly filtered to `can_manage_assistant == True` `group_id`s from Core), `list_group_knowledge` (local DB read filtered to same authorized `group_id`s), `list_org_members`, `get_org_power_audit`, `get_power_catalog`.
+   - Update `PERSONAL_ASSISTANT_SYSTEM_PROMPT` to explain multi-group notices, zero-hop group ops, conversational delegation, and offering `submit_president_request` whenever a member hits a missing power or `not_group_leader` / `not_group_member`.
+4. **`proposals/diff.py` & `proposals/personal_validation.py`:**
+   - Add concise human-readable diff/summary formatters for all 15 new actions in `proposals/diff.py`.
+   - Extend `build_v2_proposal_metadata` to optionally include `"origin": "member_request"` and `"requestedByName": "<name>"` (omitted when `origin == "self"` so V2 payloads remain byte-identical; `requestedByName` and `summary` deterministically truncated to stay strictly `<= 4096` UTF-8 bytes).
+
+#### G. 3-Layer V1 `org_notice` Double-Extraction Guard
+- `intake/triggers.py:classify`, `intake/handler.py:ingest_messages`, and `agents/leader_run.py:run_leader_statement` (placed **before** `close_escalation_by_message_seq` at `:144-156`) MUST immediately ignore any message whose `metadata` has `metadata.get("kind") == "org_notice"` OR `metadata.get("skipKnowledgeExtraction") is True` (preventing V1 knowledge double-extraction and preventing notices/escalation replies from spuriously closing reply escalations).
