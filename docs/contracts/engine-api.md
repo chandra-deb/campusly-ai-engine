@@ -723,3 +723,79 @@ All strict `extra="forbid"` updates required in `campusly-ai-engine` before or a
 
 #### G. 3-Layer V1 `org_notice` Double-Extraction Guard
 - `intake/triggers.py:classify`, `intake/handler.py:ingest_messages`, and `agents/leader_run.py:run_leader_statement` (placed **before** `close_escalation_by_message_seq` at `:144-156`) MUST immediately ignore any message whose `metadata` has `metadata.get("kind") == "org_notice"` OR `metadata.get("skipKnowledgeExtraction") is True` (preventing V1 knowledge double-extraction and preventing notices/escalation replies from spuriously closing reply escalations).
+
+---
+
+### 5.9 V3-S-M0 Updates (Slice 1): Core→AI Notifications (`0006`) & Scheduled Actions Lockstep
+
+Extends §5 for [Core Composable Scheduled Actions Contract (`V3-S1`)](core-scheduler-v3.md) via **one append-only PostgreSQL migration (`0006_v3_scheduler_notifications`)** so Slice 1 (`V3-S1`) deploys, flag-enables, and tags (`v3-s1-verified`) independently. *(Slice 2 AI Engine `scheduled_routines` is explicitly deferred to a future milestone with its own M0 contract freeze and migration.)* All endpoints enforce `Cache-Control: no-store` and strict `extra="forbid"`.
+
+#### A. Migration `0006_v3_scheduler_notifications` (off `0005_v3_m2_command_center`)
+- **`runs` check constraints (`src/campusly_ai/db/models.py:80-92`):**
+  - Extend `ck_runs_kind` with `'personal_dm_notification'`.
+  - Extend `ck_runs_target_scope` so `'personal_dm_notification'` requires `personal_dm_user_id IS NOT NULL AND group_id IS NULL`.
+- **Queue, worker & metadata wiring (`execution/queue.py`, `worker.py`, `agents/personal_dm_run.py`, `agents/personal_validation.py`):**
+  - Add `'personal_dm_notification'` to `RunKind` (`execution/queue.py:18-25`) and explicit `claim_next` kind mapping (`execution/queue.py:550-562`).
+  - Exempt `'personal_dm_notification'` alongside `'personal_dm_confirmation'` and `'personal_dm_inbound_card'` from `resyncing_personal_dms` blocking (`execution/queue.py:522-529`).
+  - Enqueue helper `enqueue_personal_dm_notification`: `dedupe_key = f"dm_notify:{idempotency_key}"`, `sender = "core"`, `group_id = None`, `personal_dm_user_id = user_id`.
+  - Dispatch in `worker.py` (`is_personal_dm` set + `elif lease.kind == "personal_dm_notification"` → `run_personal_dm_notification`).
+  - Extend `build_v2_reply_metadata` (`src/campusly_ai/agents/personal_validation.py:157-175`) with optional `scheduled_action_id: str | None = None` → serialized as `"scheduledActionId"` when present (strictly `<= 4096` UTF-8 B; omitted when `None` so V2/V3-M2 payloads stay byte-identical).
+  - Handler posts `metadata` v2 `kind: "reply"` via `_send_dm_message(deps, dm, client_key=f"sntf-{sha256_24}", ...)` (strictly `^[A-Za-z0-9._-]{1,128}$`, zero `:`), preserving structured `PersonalSuggestion(label=..., message=...)` chips (`<= 4`).
+
+#### B. Endpoint: `POST /v1/personal-dms/{user_id}/notifications`
+- **Scope:** `personal_dms:notify` (`Core -> AI` Ed25519 JWT; `Cache-Control: no-store` — already covered by `/v1/personal-dms` prefix in `api/app.py:120-139`).
+- **Purpose:** Idempotent delivery of Core-originated `scheduled_action_events` alerts (succeeded, partial delivery, warning `group_create_failed`, failed, `paused_stale`, or auto-cancelled) without granting AI Engine any Core write scope.
+- **Body (`PersonalDmNotificationInput`, `extra="forbid"`):**
+```json
+{
+  "idempotency_key": "sae-9b2f7e44-1c12-4c22-8f1b-7b4d2a1c3f11",
+  "headline": "Scheduled reminder paused",
+  "body": "You updated Code Sprint (venue changed to C305). Your reminder shifted to Sun 16:00 and paused for review.",
+  "severity": "warning",
+  "scheduled_action_id": "9b2f7e44-1c12-4c22-8f1b-7b4d2a1c3f11",
+  "activity_id": 42,
+  "suggestions": [
+    {
+      "label": "Review & resume reminder",
+      "message": "Review and resume scheduled action 9b2f7e44-1c12-4c22-8f1b-7b4d2a1c3f11"
+    },
+    {
+      "label": "Cancel reminder",
+      "message": "Cancel scheduled action 9b2f7e44-1c12-4c22-8f1b-7b4d2a1c3f11"
+    }
+  ]
+}
+```
+  - `idempotency_key`: required str matching `^[A-Za-z0-9._-]{1,128}$`.
+  - `headline`: trimmed non-blank `1..80` chars; `body`: trimmed non-blank `1..800` chars; `severity`: `"info" | "success" | "warning" | "error"`.
+  - `scheduled_action_id`: optional UUID string (mapped to reply metadata `"scheduledActionId"`; omitted on informational member-requester notifications so non-owner requesters never receive owner-scoped `scheduled.vue` deep-links or owner-only Resume/Cancel chips).
+  - `activity_id`: optional positive integer (`>= 1`).
+  - `suggestions`: optional `list[NotificationSuggestionInput]` (`<= 4` items; `{ "label": 1..80, "message": 1..240 }`, `extra="forbid"`, allowing `message` to carry the exact `scheduled_action_id` cleanly while `label` stays short and readable).
+- **Responses:**
+  - `202 Accepted` on fresh enqueue (`{ "status": "queued", "idempotency_key": "..." }`);
+  - `200 OK` on idempotent replay (`dedupe_key` already exists in `runs`);
+  - `404 {"error": "personal_dm_not_found"}` when `PersonalDm` for `user_id` does not exist (Core handles `404` by calling `_ensure_personal_dm_for_user(target_user=recipient_user, force_resync=True)` and retrying!).
+
+#### C. Lockstep DTOs, Recursive Serialization, Feature Flag & Personal DM Wiring (`V3-S1a`)
+1. **`core/v2_models.py` (`extra="forbid"`):**
+   - Add `ScheduleTrigger` union (`AtTimeTrigger`, `RelativeToEventTrigger` with `expected_resolved_run_at`, intra-bundle depth-1 `AfterScheduleTrigger`), `SchedulablePostGroupNoticeAction` (overriding `conversation_ids` `min_length=0` when `include_parent_created_group=True` + `linked_activity_id` + `expected_facts_version`), `SchedulableAction` union (14 operational actions), `ScheduleActionAction`, `RescheduleScheduledActionAction`, `CancelScheduledActionAction`, `ResumeScheduledActionAction` (all 3 management actions carrying required `expected_edit_rev: int >= 1`, with `RescheduleScheduledActionAction` matching H5 `PATCH` fields), `SchedulablePostNoticeRequestPayload`, and `ScheduleActionRequestPayload` (5th `MemberRequestInnerAction` variant).
+   - **Recursive `exclude_unset=True` in `serialize_v2_action` (`core/v2_models.py:1203-1223`):** MUST recursively serialize nested `ScheduleActionAction.action` (`UpdateActivityAction.patch`, `UpdateGroupKnowledgeAction`), top-level `RescheduleScheduledActionAction` / `ResumeScheduledActionAction`, and `SubmitPresidentRequestAction` wrapping `ScheduleActionRequestPayload` with `exclude_unset=True` so no spurious `None` fields corrupt Core validation or C7 hashes.
+   - Extend `canonicalize_v2_actions` (`:1226-1253`) with mutually exclusive **Schedule Creation Bundle** (`1..10` `schedule_action`, enforcing depth-1 `depends_on_ref`, `<= 1` versioned mutation per `activity_id`, no activity-linked notice chained after a fact-mutating parent on the same activity, and `<= 10` distinct Messaging targets across the bundle) and **Schedule Management Bundle** (`1..10` reschedule/cancel/resume with distinct `scheduled_action_id`s).
+   - Widen existing read/validate/result DTOs in lockstep with `CAMS`:
+     - `OrganizerActivityDetail`: add `facts_version: str` (`core/v2_models.py:1487`);
+     - `HydratedActivity`: add `facts_version: str | None = None`;
+     - `ValidateProposalResult` (`core/v2_models.py:1682`, wire `ValidateProposalOut`): add `expected_facts_versions: dict[str, str] = Field(default_factory=dict)`;
+     - `HydratedEntities` (`core/v2_models.py:1669`): add `scheduled_actions: list[HydratedScheduledActionOut] = []`;
+     - `ProposalExecutionResultOut`: add `scheduled_action_ids: list[str] = []`, `cancelled_scheduled_action_ids: list[str] = []`, `resumed_scheduled_action_ids: list[str] = []`.
+   - Add exact scheduled-action DTOs matching [Core Composable Scheduled Actions Contract §3](core-scheduler-v3.md): `HydratedScheduledActionOut`, `ScheduledActionSummaryOut`, `ScheduledActionEventOut`, `ScheduledActionDetailOut`, `ScheduledActionsListOut`.
+2. **`core/client.py` (new read-only `AI -> Core` methods — keyword-only `actor_id` matching existing convention):**
+   - `list_scheduled_actions(org_id: int, *, actor_id: str, status: str | None = None, activity_id: int | None = None, limit: int = 50) -> ScheduledActionsListOut` → `GET /ai-tools/v2/orgs/{org_id}/scheduled-actions` (scope `schedules:read`).
+   - `get_scheduled_action(org_id: int, scheduled_action_id: str, *, actor_id: str) -> ScheduledActionDetailOut` → `GET /ai-tools/v2/orgs/{org_id}/scheduled-actions/{id}` (scope `schedules:read`).
+3. **Feature flag (`settings.py`):** `scheduler_slice1_enabled: bool = False` (`CAMPUSLY_AI_SCHEDULER_SLICE1_ENABLED`) gates exposing scheduling tools/prompts until `cams-h5` / Android APK ships (preventing older APKs from showing generic `"Approve"` for `schedule_action`).
+4. **`agents/personal_dm_run.py`, `agents/personal_models.py`, `pydantic_ai_gateway.py`, `personal_prompts.py`, `proposals/diff.py`, `proposals/store.py`:**
+   - Register read tools `list_scheduled_actions`, `get_scheduled_action` (requiring `activity.read_internal` on `org_id`) and widen proposal tool/output schemas to include the 4 Slice 1 `V2Action`s + 5th `submit_president_request` inner variant.
+   - Extend `required_power_for_action` (`agents/personal_dm_run.py:96-166`) so `schedule_action` descends into `action` to check inner authority (and `reschedule`/`resume` check owner + inner authority; `cancel` checks `personal_assistant.use` / owner).
+   - Populate `expected_resolved_run_at`, `expected_facts_version` (from `OrganizerActivityDetail.facts_version` / `ValidateProposalResult.expected_facts_versions`), and `expected_edit_rev` (from `get_scheduled_action` / `list_scheduled_actions`) during drafting, and always render exact resolved local campus time (`Asia/Shanghai`) in proposal summary & `proposals/diff.py`.
+   - Document explicit prompt/tool instructions for handling notification suggestion chip prompts (`"Review and resume scheduled action <uuid>"`, `"Cancel scheduled action <uuid>"`) by fetching `get_scheduled_action` first and proposing `resume_scheduled_action` / `cancel_scheduled_action` with the live `edit_rev`.
+   - Update `proposals/store.py` member-request helpers (`:495-666`) so `submit_president_request` wrapping `schedule_action` persists, displays, and cancels identically to V3-M2 member requests.
+
