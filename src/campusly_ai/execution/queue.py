@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -22,6 +22,7 @@ RunKind = Literal[
     "personal_dm_turn",
     "personal_dm_confirmation",
     "personal_dm_inbound_card",
+    "personal_dm_notification",
 ]
 
 
@@ -315,6 +316,63 @@ async def enqueue_personal_dm_inbound_card(
     return int(run_id) if run_id is not None else None
 
 
+async def enqueue_personal_dm_notification(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    idempotency_key: str,
+    headline: str,
+    body: str,
+    severity: Literal["info", "success", "warning", "error"],
+    scheduled_action_id: str | None = None,
+    activity_id: int | None = None,
+    suggestions: Sequence[Mapping[str, str]] | None = None,
+    now: datetime,
+) -> int | None:
+    """Enqueue an idempotent Core-originated DM notification run for `user_id`."""
+    dedupe_key = f"dm_notify:{idempotency_key}"
+    serialized_suggestions: list[dict[str, str]] = []
+    for item in suggestions or ():
+        label = str(item.get("label", "")).strip()
+        message = str(item.get("message", "")).strip()
+        if label and message:
+            serialized_suggestions.append({"label": label[:80], "message": message[:240]})
+        if len(serialized_suggestions) >= 4:
+            break
+
+    payload: dict[str, Any] = {
+        "messages": [],
+        "maybe": False,
+        "idempotency_key": idempotency_key,
+        "headline": headline,
+        "body": body,
+        "severity": severity,
+        "scheduled_action_id": scheduled_action_id,
+        "activity_id": activity_id,
+        "suggestions": serialized_suggestions,
+    }
+    insert_stmt = (
+        pg_insert(Run)
+        .values(
+            group_id=None,
+            personal_dm_user_id=user_id,
+            kind="personal_dm_notification",
+            dedupe_key=dedupe_key,
+            sender="core",
+            payload=payload,
+            status="pending",
+            not_before=now,
+            attempts=0,
+            created_at=now,
+            updated_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=[Run.dedupe_key])
+        .returning(Run.id)
+    )
+    run_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+    return int(run_id) if run_id is not None else None
+
+
 async def enqueue_personal_dm_confirmation(
     session: AsyncSession,
     user_id: str,
@@ -523,7 +581,13 @@ async def claim_next(
                 Run.personal_dm_user_id.is_not(None),
                 Run.personal_dm_user_id.not_in(busy_personal_dms),
                 or_(
-                    Run.kind.in_(("personal_dm_confirmation", "personal_dm_inbound_card")),
+                    Run.kind.in_(
+                        (
+                            "personal_dm_confirmation",
+                            "personal_dm_inbound_card",
+                            "personal_dm_notification",
+                        )
+                    ),
                     Run.personal_dm_user_id.not_in(resyncing_personal_dms),
                 ),
             )
@@ -558,6 +622,8 @@ async def claim_next(
                 kind = "personal_dm_confirmation"
             elif run.kind == "personal_dm_inbound_card":
                 kind = "personal_dm_inbound_card"
+            elif run.kind == "personal_dm_notification":
+                kind = "personal_dm_notification"
             else:
                 kind = "leader_statement"
 

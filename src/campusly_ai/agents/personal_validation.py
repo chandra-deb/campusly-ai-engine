@@ -19,6 +19,7 @@ from campusly_ai.core.v2_models import (
     ProposalOrigin,
     RemoveOrgMemberAction,
     RevokeActingPresidentAction,
+    ScheduleActionAction,
     StudentSearchItem,
     UpdateOrgMemberPowersAction,
     UpdateOrgMemberTitleAction,
@@ -48,8 +49,8 @@ def _serialize_suggestions(
     out: list[dict[str, str]] = []
     seen_labels: set[str] = set()
     for item in suggestions:
-        label = _truncate(item.label, 60)
-        message = _truncate(item.message, 200)
+        label = _truncate(item.label, 80)
+        message = _truncate(item.message, 240)
         if not label or not message or label in seen_labels:
             continue
         seen_labels.add(label)
@@ -160,6 +161,7 @@ def build_v2_reply_metadata(
     body: str,
     activity_id: int | None = None,
     proposal_id: str | UUID | None = None,
+    scheduled_action_id: str | UUID | None = None,
     suggestions: Sequence[PersonalSuggestion] = (),
 ) -> dict[str, Any]:
     """Build Messaging Schema v6-validated `metadata` v2 (`kind: 'reply'`)."""
@@ -172,6 +174,10 @@ def build_v2_reply_metadata(
         "proposalId": str(proposal_id) if proposal_id is not None else None,
         "suggestions": _serialize_suggestions(suggestions),
     }
+    if scheduled_action_id is not None:
+        cleaned_sid = str(scheduled_action_id).strip()
+        if cleaned_sid:
+            metadata["scheduledActionId"] = cleaned_sid
     return _fit_metadata_budget(metadata)
 
 
@@ -192,11 +198,12 @@ def check_ambiguous_volunteer_selection(
     selected_ids: list[int] = []
     has_volunteer_action = False
     for action in actions:
-        if isinstance(action, AssignSessionVolunteersAction):
-            selected_ids.extend(action.student_ids)
+        target = action.action if isinstance(action, ScheduleActionAction) else action
+        if isinstance(target, AssignSessionVolunteersAction):
+            selected_ids.extend(target.student_ids)
             has_volunteer_action = True
         elif isinstance(
-            action,
+            target,
             (
                 AddOrgMemberAction,
                 UpdateOrgMemberPowersAction,
@@ -207,7 +214,7 @@ def check_ambiguous_volunteer_selection(
                 AddOrgGroupLeaderAction,
             ),
         ):
-            selected_ids.append(action.student_id)
+            selected_ids.append(target.student_id)
     if not selected_ids:
         return None
 

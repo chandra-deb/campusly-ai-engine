@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -28,6 +29,10 @@ from campusly_ai.agents.personal_validation import (
 )
 from campusly_ai.core.client import CoreContractError, CorePermissionDenied, CoreUnavailable
 from campusly_ai.core.v2_models import (
+    SCHEDULABLE_ACTION_TYPES,
+    SCHEDULE_MANAGEMENT_ACTION_TYPES,
+    SCHEDULER_ACTION_TYPES,
+    VERSIONED_SCHEDULE_ACTION_TYPES,
     ActivityAttendanceReport,
     AttendanceReportSession,
     CreateActivityBundleAction,
@@ -43,6 +48,10 @@ from campusly_ai.core.v2_models import (
     ProposalStatus,
     ProposalValidationErrorItem,
     ProposalVariant,
+    ScheduleActionRequestPayload,
+    ScheduledActionDetailOut,
+    ScheduledActionsListOut,
+    ScheduledActionSummaryOut,
     StudentSearchItem,
     StudentSearchResult,
     SubmitPresidentRequestAction,
@@ -61,6 +70,10 @@ from campusly_ai.knowledge.store import (
 from campusly_ai.messaging.client import (
     MessagingConflict,
     MessagingCursorExpired,
+    MessagingProtocolError,
+    MessagingRetryable,
+    MessagingScopeDenied,
+    MessagingUnauthorized,
     MessagingUnavailable,
 )
 from campusly_ai.proposals.diff import build_proposal_presentation
@@ -127,9 +140,126 @@ _STUDENT_SEARCH_POWERS: frozenset[str] = frozenset({"volunteer.manage", "registr
 _MISSING_PUBLISH_POWER_BLOCKER = "Missing activity.publish permission."
 
 
-def required_power_for_action(action: V2Action | Mapping[str, Any]) -> str:
-    """Return the Core operational power or governance sentinel required for one `V2Action`."""
-    action_type = action["type"] if isinstance(action, Mapping) else action.type
+def _canonical_uuid_or_raw(value: str) -> str:
+    cleaned = value.strip()
+    try:
+        return str(UUID(cleaned))
+    except (ValueError, TypeError):
+        return cleaned
+
+
+def _contains_scheduler_action(actions: Sequence[V2Action | Mapping[str, Any]]) -> bool:
+    """Return True if any action uses V3 Slice 1 scheduling (including member-request wrapper)."""
+    for action in actions:
+        if isinstance(action, Mapping):
+            atype = action.get("type")
+            if isinstance(atype, str) and atype in SCHEDULER_ACTION_TYPES:
+                return True
+            if atype == "submit_president_request":
+                req = action.get("requested_action")
+                if isinstance(req, Mapping) and req.get("type") == "schedule_action":
+                    return True
+        else:
+            if action.type in SCHEDULER_ACTION_TYPES:
+                return True
+            if isinstance(action, SubmitPresidentRequestAction) and isinstance(
+                action.requested_action, ScheduleActionRequestPayload
+            ):
+                return True
+    return False
+
+
+def _resolve_relative_anchor_utc(
+    detail: OrganizerActivityDetail,
+    trigger: Mapping[str, Any],
+) -> datetime | None:
+    """Compute exact UTC `anchor_ts + offset_minutes` for a `relative_to_event` trigger."""
+    anchor = trigger.get("anchor")
+    raw_offset = trigger.get("offset_minutes")
+    if (
+        not isinstance(anchor, str)
+        or not isinstance(raw_offset, int)
+        or isinstance(raw_offset, bool)
+    ):
+        return None
+    anchor_ts: datetime | None = None
+    if anchor == "activity_start":
+        anchor_ts = detail.start_date
+    elif anchor == "activity_end":
+        anchor_ts = detail.end_date
+    elif anchor == "registration_open":
+        anchor_ts = detail.registration_open
+    elif anchor == "registration_close":
+        anchor_ts = detail.registration_close
+    elif anchor in ("session_start", "session_end"):
+        sid = trigger.get("session_id")
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            for sess in detail.sessions:
+                if sess.id == sid:
+                    anchor_ts = sess.start_time if anchor == "session_start" else sess.end_time
+                    break
+    if anchor_ts is None:
+        return None
+    aware = anchor_ts if anchor_ts.tzinfo is not None else anchor_ts.replace(tzinfo=UTC)
+    return aware.astimezone(UTC) + timedelta(minutes=raw_offset)
+
+
+def required_power_for_action(
+    action: V2Action | Mapping[str, Any],
+    *,
+    scheduled_action_types: Mapping[str, str] | None = None,
+) -> str:
+    """Return the Core operational power or governance sentinel required for one `V2Action`.
+
+    For `schedule_action`, descends into the inner `action` to enforce its exact operational
+    authority. For `reschedule_scheduled_action` / `resume_scheduled_action`, checks the
+    underlying scheduled action's inner authority when known (via `scheduled_action_types` or
+    an explicit `action_type` field) and otherwise requires `personal_assistant.use`.
+    For `cancel_scheduled_action`, requires `personal_assistant.use` (owner-only).
+    """
+    action_type = action.get("type") if isinstance(action, Mapping) else action.type
+
+    if action_type == "schedule_action":
+        inner = (
+            action.get("action") if isinstance(action, Mapping) else getattr(action, "action", None)
+        )
+        if isinstance(inner, Mapping):
+            inner_type = inner.get("type")
+        elif inner is not None and hasattr(inner, "type"):
+            inner_type = inner.type
+        else:
+            inner_type = None
+        if not isinstance(inner_type, str) or inner_type not in SCHEDULABLE_ACTION_TYPES:
+            raise ValueError(f"Unsupported SchedulableAction type: {inner_type!r}")
+        return _ACTION_REQUIRED_POWER[inner_type]
+
+    if action_type == "cancel_scheduled_action":
+        return "personal_assistant.use"
+
+    if action_type in ("reschedule_scheduled_action", "resume_scheduled_action"):
+        inner_type_resolved: str | None = None
+        sid = (
+            action.get("scheduled_action_id")
+            if isinstance(action, Mapping)
+            else getattr(action, "scheduled_action_id", None)
+        )
+        canonical_sid = _canonical_uuid_or_raw(sid) if isinstance(sid, str) else None
+        if (
+            scheduled_action_types is not None
+            and canonical_sid is not None
+            and canonical_sid in scheduled_action_types
+        ):
+            inner_type_resolved = scheduled_action_types[canonical_sid]
+        elif isinstance(action, Mapping) and isinstance(action.get("action_type"), str):
+            inner_type_resolved = action["action_type"]
+        if inner_type_resolved is not None:
+            if inner_type_resolved not in SCHEDULABLE_ACTION_TYPES:
+                raise ValueError(
+                    f"Unsupported scheduled inner action type: {inner_type_resolved!r}"
+                )
+            return _ACTION_REQUIRED_POWER[inner_type_resolved]
+        return "personal_assistant.use"
+
     if not isinstance(action_type, str) or action_type not in _ACTION_REQUIRED_POWER:
         raise ValueError(f"Unsupported V2Action type: {action_type!r}")
     return _ACTION_REQUIRED_POWER[action_type]
@@ -146,11 +276,12 @@ def _find_missing_action_powers(
     granted_powers: frozenset[str],
     *,
     org_context: OrganizerOrgContext | None = None,
+    scheduled_action_types: Mapping[str, str] | None = None,
 ) -> list[tuple[int, str, str]]:
     """Return `(action_index, action_type, required_power)` for every unauthorized action."""
     missing: list[tuple[int, str, str]] = []
     for idx, action in enumerate(actions):
-        req_power = required_power_for_action(action)
+        req_power = required_power_for_action(action, scheduled_action_types=scheduled_action_types)
         action_type = action["type"] if isinstance(action, Mapping) else action.type
         if req_power == GOVERNANCE_MANAGE_MEMBERS:
             if org_context is None or not org_context.can_manage_members:
@@ -251,7 +382,11 @@ class _ScopedPersonalTools:
         self._known_activity_orgs: dict[int, int] = dict(known_activity_orgs or {})
         self._now_utc = now_utc
         self._tz_name = tz_name
+        self._scheduler_slice1_enabled = deps.settings.scheduler_slice1_enabled
         self.fetched_activities: dict[int, OrganizerActivityDetail] = {}
+        self.fetched_facts_versions: dict[int, str] = {}
+        self.fetched_scheduled_actions: dict[str, ScheduledActionSummaryOut] = {}
+        self.last_validated_actions: list[dict[str, Any]] | None = None
         self.student_searches: dict[str, list[StudentSearchItem]] = {}
 
     @property
@@ -459,6 +594,32 @@ class _ScopedPersonalTools:
                 }
             return None
 
+        if tool_name in ("list_scheduled_actions", "get_scheduled_action"):
+            if not self._scheduler_slice1_enabled:
+                return {
+                    "error": "feature_disabled",
+                    "message": "Scheduled actions are not enabled yet.",
+                }
+            if org_id is None or org_id not in self._allowed_org_ids:
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": (
+                        f"You are not authorized for organization {org_id}. "
+                        "Please ask your organization President if you need access."
+                    ),
+                }
+            if not self._has_power(org_id, "activity.read_internal"):
+                return {
+                    "error": "permission_denied",
+                    "missing_powers": ["activity.read_internal"],
+                    "message": _format_missing_powers_reply(
+                        ["activity.read_internal"],
+                        org_name=self._org_names.get(org_id),
+                    ),
+                }
+            return None
+
         return None
 
     async def list_org_activities(
@@ -518,6 +679,8 @@ class _ScopedPersonalTools:
                 self.fetched_activities.pop(detail.id, None)
                 return None
             self.fetched_activities[detail.id] = detail
+            if detail.facts_version:
+                self.fetched_facts_versions[detail.id] = detail.facts_version
         return detail
 
     async def get_activity_attendance_report(
@@ -828,11 +991,221 @@ class _ScopedPersonalTools:
                 raise
             return PowerCatalogOut(powers=[], presets=[])
 
+    async def list_scheduled_actions(
+        self,
+        org_id: int,
+        *,
+        status: str | None = None,
+        activity_id: int | None = None,
+        limit: int = 50,
+    ) -> ScheduledActionsListOut:
+        if not self._scheduler_slice1_enabled or not self._has_power(
+            org_id, "activity.read_internal"
+        ):
+            return ScheduledActionsListOut(items=[], total=0)
+        try:
+            res = await self._deps.core.list_scheduled_actions(
+                org_id,
+                actor_id=self._actor_id,
+                status=status,
+                activity_id=activity_id,
+                limit=limit,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return ScheduledActionsListOut(items=[], total=0)
+        for item in res.items:
+            self.fetched_scheduled_actions[_canonical_uuid_or_raw(item.id)] = item
+        return res
+
+    async def get_scheduled_action(
+        self,
+        org_id: int,
+        scheduled_action_id: str,
+    ) -> ScheduledActionDetailOut | None:
+        if not self._scheduler_slice1_enabled or not self._has_power(
+            org_id, "activity.read_internal"
+        ):
+            return None
+        try:
+            detail = await self._deps.core.get_scheduled_action(
+                org_id,
+                scheduled_action_id,
+                actor_id=self._actor_id,
+            )
+        except CorePermissionDenied:
+            if await self._recheck_revocation_or_refresh():
+                raise
+            return None
+        if detail is not None:
+            self.fetched_scheduled_actions[_canonical_uuid_or_raw(detail.id)] = detail
+        return detail
+
+    @property
+    def scheduled_action_types(self) -> dict[str, str]:
+        return {sid: sa.action_type for sid, sa in self.fetched_scheduled_actions.items()}
+
+    @property
+    def schedule_parent_map(self) -> dict[str, str | None]:
+        return {
+            sid: sa.depends_on_schedule_id for sid, sa in self.fetched_scheduled_actions.items()
+        }
+
+    async def prefetch_scheduled_actions_for(
+        self,
+        org_id: int,
+        actions: Sequence[V2Action | Mapping[str, Any]],
+    ) -> None:
+        """Fetch live scheduled-action metadata for any uncached management target IDs."""
+        if not self._scheduler_slice1_enabled or not self._has_power(
+            org_id, "activity.read_internal"
+        ):
+            return
+        seen: set[str] = set()
+        for act in actions:
+            atype = act.get("type") if isinstance(act, Mapping) else act.type
+            if atype not in SCHEDULE_MANAGEMENT_ACTION_TYPES:
+                continue
+            sid = (
+                act.get("scheduled_action_id")
+                if isinstance(act, Mapping)
+                else getattr(act, "scheduled_action_id", None)
+            )
+            if not isinstance(sid, str) or not sid.strip():
+                continue
+            cleaned = _canonical_uuid_or_raw(sid)
+            if cleaned in self.fetched_scheduled_actions or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            try:
+                await self.get_scheduled_action(org_id, cleaned)
+            except (ValueError, CoreUnavailable, CoreContractError):
+                continue
+
+    async def _enrich_trigger_dict(
+        self,
+        org_id: int,
+        trigger: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        out = dict(trigger)
+        if out.get("type") == "relative_to_event" and not out.get("expected_resolved_run_at"):
+            aid = out.get("activity_id")
+            if isinstance(aid, int) and not isinstance(aid, bool):
+                detail = self.fetched_activities.get(aid)
+                if detail is None and self._has_power(org_id, "activity.read_internal"):
+                    try:
+                        detail = await self.get_activity_detail(aid)
+                    except (CoreUnavailable, CoreContractError):
+                        detail = None
+                if detail is not None:
+                    resolved = _resolve_relative_anchor_utc(detail, out)
+                    if resolved is not None:
+                        out["expected_resolved_run_at"] = resolved.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return out
+
+    async def _enrich_schedulable_inner_dict(
+        self,
+        org_id: int,
+        inner: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        out = dict(inner)
+        itype = out.get("type")
+        if itype == "post_group_notice":
+            laid = out.get("linked_activity_id")
+            if (
+                isinstance(laid, int)
+                and not isinstance(laid, bool)
+                and not out.get("expected_facts_version")
+            ):
+                fv = self.fetched_facts_versions.get(laid)
+                if fv is None:
+                    detail = self.fetched_activities.get(laid)
+                    if detail is None and self._has_power(org_id, "activity.read_internal"):
+                        try:
+                            detail = await self.get_activity_detail(laid)
+                        except (CoreUnavailable, CoreContractError):
+                            detail = None
+                    if detail is not None and detail.facts_version:
+                        fv = detail.facts_version
+                if fv is not None:
+                    out["expected_facts_version"] = fv
+        elif itype in VERSIONED_SCHEDULE_ACTION_TYPES and not out.get("expected_version"):
+            aid = out.get("activity_id")
+            if isinstance(aid, int) and not isinstance(aid, bool):
+                detail = self.fetched_activities.get(aid)
+                if detail is None and self._has_power(org_id, "activity.read_internal"):
+                    try:
+                        detail = await self.get_activity_detail(aid)
+                    except (CoreUnavailable, CoreContractError):
+                        detail = None
+                if detail is not None:
+                    out["expected_version"] = detail.version
+        return out
+
+    async def enrich_scheduler_draft_actions(
+        self,
+        org_id: int,
+        actions: Sequence[V2Action | dict[str, Any]],
+    ) -> list[V2Action | dict[str, Any]]:
+        """Populate missing C7/optimistic fields on raw scheduler drafts from fetched Core data."""
+        await self.prefetch_scheduled_actions_for(org_id, actions)
+        enriched: list[V2Action | dict[str, Any]] = []
+        for raw in actions:
+            if not isinstance(raw, dict):
+                enriched.append(raw)
+                continue
+            item = dict(raw)
+            atype = item.get("type")
+            if atype == "schedule_action":
+                if isinstance(item.get("trigger"), Mapping):
+                    item["trigger"] = await self._enrich_trigger_dict(org_id, item["trigger"])
+                if isinstance(item.get("action"), Mapping):
+                    item["action"] = await self._enrich_schedulable_inner_dict(
+                        org_id, item["action"]
+                    )
+            elif atype in SCHEDULE_MANAGEMENT_ACTION_TYPES:
+                sid = item.get("scheduled_action_id")
+                if isinstance(sid, str) and not item.get("expected_edit_rev"):
+                    cached_sa = self.fetched_scheduled_actions.get(_canonical_uuid_or_raw(sid))
+                    if cached_sa is not None:
+                        item["expected_edit_rev"] = cached_sa.edit_rev
+                if isinstance(item.get("trigger"), Mapping):
+                    item["trigger"] = await self._enrich_trigger_dict(org_id, item["trigger"])
+            elif atype == "submit_president_request" and isinstance(
+                item.get("requested_action"), Mapping
+            ):
+                req_inner = dict(item["requested_action"])
+                if req_inner.get("type") == "schedule_action":
+                    if isinstance(req_inner.get("trigger"), Mapping):
+                        req_inner["trigger"] = await self._enrich_trigger_dict(
+                            org_id, req_inner["trigger"]
+                        )
+                    if isinstance(req_inner.get("action"), Mapping):
+                        req_inner["action"] = await self._enrich_schedulable_inner_dict(
+                            org_id, req_inner["action"]
+                        )
+                    item["requested_action"] = req_inner
+            enriched.append(item)
+        return enriched
+
     async def validate_proposal(
         self,
         org_id: int,
         actions: Sequence[V2Action | dict[str, Any]],
     ) -> ValidateProposalResult:
+        self.last_validated_actions = None
+        if not self._scheduler_slice1_enabled and _contains_scheduler_action(actions):
+            return ValidateProposalResult(
+                valid=False,
+                errors=[
+                    ProposalValidationErrorItem(
+                        action_index=0,
+                        code="feature_disabled",
+                        message="Scheduled actions are not enabled yet.",
+                    )
+                ],
+            )
         if org_id not in self._allowed_org_ids:
             return ValidateProposalResult(
                 valid=False,
@@ -847,10 +1220,21 @@ class _ScopedPersonalTools:
                     )
                 ],
             )
-        typed_actions, canonical_actions = canonicalize_v2_actions(actions)
+        prepared_actions = await self.enrich_scheduler_draft_actions(org_id, actions)
+        typed_actions, canonical_actions = canonicalize_v2_actions(
+            prepared_actions,
+            schedule_parent_map=self.schedule_parent_map,
+        )
+        self.last_validated_actions = canonical_actions
         granted = self._org_powers.get(org_id, frozenset())
         org_ctx = self._org_contexts.get(org_id)
-        missing = _find_missing_action_powers(typed_actions, granted, org_context=org_ctx)
+        sched_types = self.scheduled_action_types
+        missing = _find_missing_action_powers(
+            typed_actions,
+            granted,
+            org_context=org_ctx,
+            scheduled_action_types=sched_types,
+        )
         if missing:
             org_name = self._org_names.get(org_id)
             org_clause = f" for {org_name}" if org_name else ""
@@ -880,7 +1264,10 @@ class _ScopedPersonalTools:
             refreshed_granted = self._org_powers.get(org_id, frozenset())
             refreshed_ctx = self._org_contexts.get(org_id)
             refreshed_missing = _find_missing_action_powers(
-                typed_actions, refreshed_granted, org_context=refreshed_ctx
+                typed_actions,
+                refreshed_granted,
+                org_context=refreshed_ctx,
+                scheduled_action_types=sched_types,
             )
             if refreshed_missing:
                 org_name = self._org_names.get(org_id)
@@ -913,6 +1300,12 @@ class _ScopedPersonalTools:
                     )
                 ],
             )
+        for raw_aid, fv in result.expected_facts_versions.items():
+            if raw_aid.isdigit() and fv:
+                self.fetched_facts_versions[int(raw_aid)] = fv
+        for h_act in result.hydrated_entities.activities:
+            if h_act.facts_version:
+                self.fetched_facts_versions[h_act.id] = h_act.facts_version
         return _clamp_drafter_validation(result, typed_actions, granted)
 
     def resolve_local_time(self, phrase: str) -> dict[str, object]:
@@ -964,12 +1357,18 @@ def _extract_existing_volunteer_ids(active: ActiveProposalView | None) -> frozen
         return frozenset()
     ids: set[int] = set()
     for action in active.actions:
-        if action.get("type") == "assign_session_volunteers":
-            for sid in action.get("student_ids") or []:
+        raw_inner = action.get("action")
+        target: dict[str, Any] = (
+            raw_inner
+            if action.get("type") == "schedule_action" and isinstance(raw_inner, dict)
+            else action
+        )
+        if target.get("type") == "assign_session_volunteers":
+            for sid in target.get("student_ids") or []:
                 if isinstance(sid, int):
                     ids.add(sid)
-        elif isinstance(action.get("student_id"), int):
-            ids.add(action["student_id"])
+        elif isinstance(target.get("student_id"), int):
+            ids.add(target["student_id"])
     return frozenset(ids)
 
 
@@ -1490,8 +1889,38 @@ async def _dispatch_decision(
         )
         return
 
+    if not deps.settings.scheduler_slice1_enabled and _contains_scheduler_action(decision.actions):
+        disabled_body = "Scheduled actions are not enabled yet."
+        metadata = build_v2_reply_metadata(
+            headline="Not available yet",
+            body=disabled_body,
+        )
+        await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=disabled_body,
+            metadata=metadata,
+            reply_to_seq=reply_to_seq,
+        )
+        return
+
     try:
-        typed_actions, canonical_actions = canonicalize_v2_actions(decision.actions)
+        await tools.prefetch_scheduled_actions_for(target_org_id, decision.actions)
+    except CorePermissionDenied:
+        await _send_revoked_reply(deps, dm, client_key=client_key, reply_to_seq=reply_to_seq)
+        return
+
+    # Re-read live per-org context after prefetch in case partial revocation refreshed it.
+    live_org_powers = tools.org_powers
+    live_org_contexts = tools.org_contexts
+    target_org_name = tools.org_names.get(target_org_id, target_org_name)
+
+    try:
+        typed_actions, canonical_actions = canonicalize_v2_actions(
+            decision.actions,
+            schedule_parent_map=tools.schedule_parent_map,
+        )
     except (ValueError, ValidationError) as exc:
         err_body = f"I couldn't prepare that proposal: {exc}"
         metadata = build_v2_reply_metadata(
@@ -1509,10 +1938,14 @@ async def _dispatch_decision(
         return
 
     # 2b. Deterministic per-power / governance pre-check BEFORE disambiguation or Core dry-run
-    granted_powers = org_powers.get(target_org_id, frozenset())
-    target_org_ctx = org_contexts.get(target_org_id)
+    granted_powers = live_org_powers.get(target_org_id, frozenset())
+    target_org_ctx = live_org_contexts.get(target_org_id)
+    sched_types = tools.scheduled_action_types
     missing_actions = _find_missing_action_powers(
-        typed_actions, granted_powers, org_context=target_org_ctx
+        typed_actions,
+        granted_powers,
+        org_context=target_org_ctx,
+        scheduled_action_types=sched_types,
     )
     if missing_actions:
         denied_body = _format_missing_powers_reply(
@@ -1604,7 +2037,10 @@ async def _dispatch_decision(
             frozenset(recheck_org_ctx.powers) if recheck_org_ctx is not None else frozenset()
         )
         recheck_missing = _find_missing_action_powers(
-            typed_actions, recheck_powers, org_context=recheck_org_ctx
+            typed_actions,
+            recheck_powers,
+            org_context=recheck_org_ctx,
+            scheduled_action_types=sched_types,
         )
         if recheck_missing:
             denied_body = _format_missing_powers_reply(
@@ -1970,3 +2406,96 @@ async def run_personal_dm_confirmation(lease: Lease, deps: Deps, *, now: datetim
     except CorePermissionDenied:
         deps.tokens.invalidate(dm.agent_sub)
         logger.info("personal_dm_confirmation_permission_revoked")
+
+
+async def run_personal_dm_notification(lease: Lease, deps: Deps, *, now: datetime) -> None:
+    """Deliver a Core-pushed `scheduled_action_events` alert into the organizer's Personal DM."""
+    if lease.personal_dm_user_id is None:
+        return
+
+    async with deps.session_factory() as session:
+        dm = (
+            await session.execute(
+                select(PersonalDm).where(PersonalDm.user_id == lease.personal_dm_user_id)
+            )
+        ).scalar_one_or_none()
+    if dm is None:
+        return
+
+    idempotency_key = str(lease.payload.get("idempotency_key") or f"run-{lease.run_id}")
+    headline = str(lease.payload.get("headline") or "Scheduled action update").strip()
+    body = str(lease.payload.get("body") or headline).strip()
+    raw_aid = lease.payload.get("activity_id")
+    activity_id = (
+        int(raw_aid) if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
+    )
+    raw_sid = lease.payload.get("scheduled_action_id")
+    scheduled_action_id = (
+        str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+    )
+
+    suggestions: list[PersonalSuggestion] = []
+    raw_suggestions = lease.payload.get("suggestions")
+    if isinstance(raw_suggestions, list):
+        for item in raw_suggestions:
+            if not isinstance(item, Mapping):
+                continue
+            raw_label = item.get("label")
+            raw_message = item.get("message")
+            if not isinstance(raw_label, str) or not isinstance(raw_message, str):
+                continue
+            label = raw_label.strip()
+            message = raw_message.strip()
+            if not label or not message:
+                continue
+            suggestions.append(PersonalSuggestion(label=label[:80], message=message[:240]))
+            if len(suggestions) >= MAX_V2_SUGGESTIONS:
+                break
+
+    sha256_24 = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:24]
+    client_key = f"sntf-{sha256_24}"
+    try:
+        metadata = build_v2_reply_metadata(
+            headline=headline,
+            body=body,
+            activity_id=activity_id,
+            scheduled_action_id=scheduled_action_id,
+            suggestions=suggestions,
+        )
+    except ValueError:
+        logger.warning("personal_dm_notification_invalid_payload run_id=%s", lease.run_id)
+        return
+
+    try:
+        await _send_dm_message(
+            deps,
+            dm,
+            client_key=client_key,
+            text=body,
+            metadata=metadata,
+            reply_to_seq=None,
+        )
+    except MessagingCursorExpired:
+        deps.tokens.invalidate(dm.agent_sub)
+        async with deps.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(PersonalDm)
+                    .where(PersonalDm.user_id == dm.user_id)
+                    .values(needs_resync=True, updated_at=now)
+                )
+        logger.warning("personal_dm_notification_410_resync")
+        raise PersonalDmResyncInProgressError(dm.user_id) from None
+    except MessagingUnauthorized:
+        deps.tokens.invalidate(dm.agent_sub)
+        logger.warning("personal_dm_notification_401_retry")
+        raise MessagingRetryable("messaging_unauthorized_token_refreshed") from None
+    except (
+        MessagingScopeDenied,
+        MessagingUnavailable,
+        MessagingProtocolError,
+        CorePermissionDenied,
+        ValueError,
+    ):
+        deps.tokens.invalidate(dm.agent_sub)
+        logger.warning("personal_dm_notification_delivery_unavailable")

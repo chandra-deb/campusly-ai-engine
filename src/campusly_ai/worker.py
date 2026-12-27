@@ -16,6 +16,7 @@ from campusly_ai.agents.leader_run import run_leader_statement
 from campusly_ai.agents.personal_dm_run import (
     run_personal_dm_confirmation,
     run_personal_dm_inbound_card,
+    run_personal_dm_notification,
     run_personal_dm_turn,
 )
 from campusly_ai.agents.pydantic_ai_gateway import PydanticAIGateway
@@ -103,6 +104,7 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
         "personal_dm_turn",
         "personal_dm_confirmation",
         "personal_dm_inbound_card",
+        "personal_dm_notification",
     )
     try:
         async with asyncio.timeout(deps.settings.run_wall_clock_seconds):
@@ -116,6 +118,8 @@ async def _execute_one(deps: Deps, *, now: datetime) -> bool:
                 await run_personal_dm_confirmation(lease, deps, now=now)
             elif lease.kind == "personal_dm_inbound_card":
                 await run_personal_dm_inbound_card(lease, deps, now=now)
+            elif lease.kind == "personal_dm_notification":
+                await run_personal_dm_notification(lease, deps, now=now)
             else:
                 await run_leader_statement(lease, deps, now=now)
     except ResyncInProgressError:

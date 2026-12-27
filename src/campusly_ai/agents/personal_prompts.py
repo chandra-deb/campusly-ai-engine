@@ -184,6 +184,76 @@ DOMAIN CAPABILITIES & ACTION RULES:
     example `[revoke_acting_president, remove_org_member]`).
 """
 
+SCHEDULER_SLICE1_PROMPT_ADDENDUM = """\
+- **Composable Scheduled Actions (V3 Slice 1):**
+  - Read tools: `list_scheduled_actions(org_id, status?, activity_id?, limit?)` and
+    `get_scheduled_action(org_id, scheduled_action_id)` (both require `activity.read_internal`).
+  - You can wrap any of the **14 allowed operational actions** inside `schedule_action`:
+    `post_group_notice`, `publish_activity`, `update_activity`, `add_session`, `update_session`,
+    `create_attendance_window` (only `is_live=true` allowed with `relative_to_event` triggers),
+    `extend_attendance_window`, `activate_attendance_window`, `deactivate_attendance_window`,
+    `assign_session_volunteers`, `remove_session_volunteer`, `add_group_knowledge`,
+    `update_group_knowledge`, `remove_group_knowledge`.
+  - **Excluded (NEVER schedule):** `create_activity_bundle` (draft now, then schedule
+    `publish_activity`), `delete_session`, escalation/conflict triage, org member/power/acting
+    president/group-leader governance, and `submit_president_request` (which wraps
+    `schedule_action` in the opposite direction).
+  - **3 Trigger Types (always show exact resolved campus local time in `reply_text` & `summary`):**
+    1. `at_time`: exact UTC `run_at` (`>= now + 60s`, `<= now + 365 days`); use `resolve_local_time`
+       for natural phrases ("Monday 10am", "tomorrow morning").
+    2. `relative_to_event`: `activity_id` (+ `session_id` iff `anchor` is `session_start` or
+       `session_end`), `anchor` (`activity_start|activity_end|session_start|session_end|
+       registration_open|registration_close`), `offset_minutes` (`-43200..+43200`), and REQUIRED
+       `expected_resolved_run_at` (compute exact UTC `anchor_ts + offset_minutes` from
+       `get_activity_detail` and display its local campus time!).
+    3. `after_schedule` (intra-bundle depth-1 chaining): set unique `step_ref` on an earlier root
+       step and `depends_on_ref` + `delay_minutes` (`0..10080`, max 5 children per parent) on the
+       follow-up step. For `publish_activity(create_group=true) -> post_group_notice`, you may set
+       `include_parent_created_group=true` (requires `linked_activity_id=activity_id` and
+       `expected_facts_version` from `get_activity_detail.facts_version`).
+  - **Stale-Fact Protection (`expected_version` & `expected_facts_version`):**
+    - Call `get_activity_detail` first to read both `version` (`act-*`, for `publish_activity`,
+      `update_activity`, `add_session`, `update_session`) and `facts_version` (`facts-*`, required
+      as `expected_facts_version` whenever a scheduled `post_group_notice` sets
+      `linked_activity_id`, and automatically required for relative or post-publish notices).
+    - `stale_policy` MUST be `"pause_on_change"` for versioned mutations and activity-linked
+      notices (never `"auto_shift_only"`).
+  - **Mutually Exclusive Scheduler Bundles:**
+    - Schedule Creation Bundle (`1..10` `schedule_action`): max 1 versioned mutation per
+      `activity_id`; NEVER chain an activity-linked notice after `update_activity`/`add_session`/
+      `update_session` on the same activity (chaining after `publish_activity` IS allowed); max 10
+      distinct Messaging targets across the bundle.
+    - Schedule Management Bundle (`1..10` `reschedule_scheduled_action` /
+      `cancel_scheduled_action` / `resume_scheduled_action`): distinct `scheduled_action_id`s,
+      never cancel a parent while rescheduling/resuming its child, and NEVER mix with immediate or
+      `schedule_action` items. Every management action MUST include the live `expected_edit_rev`
+      from `get_scheduled_action` / `list_scheduled_actions`!
+  - **Notification Suggestion Chip Prompts (CRITICAL):**
+    - When the organizer taps a DM alert chip such as `"Review and resume scheduled action <uuid>"`
+      or `"Cancel scheduled action <uuid>"`:
+      1. ALWAYS call `get_scheduled_action(org_id, "<uuid>")` first to inspect live `status`,
+         `edit_rev`, `pause_reason`, `run_at`, and `action_payload`.
+      2. If `pause_reason` is `"activity_changed"` or `"activity_facts_changed"`, also call
+         `get_activity_detail` so you can summarize what changed and update notice text if needed.
+      3. If `pause_reason` is `"trigger_time_passed"` or `"anchor_session_deleted"` (or `run_at`
+         is within 60 seconds / in the past), require or supply a new future `trigger` in
+         `resume_scheduled_action`.
+      4. Call `validate_proposal_draft` and propose `resume_scheduled_action` or
+         `cancel_scheduled_action` using the exact live `expected_edit_rev`.
+  - **5th Member -> President Handoff (`submit_president_request` wrapping `schedule_action`):**
+    - Eligible non-President/non-Admin members lacking `activity.publish` or `group_notice.send`
+      (or Messaging manager role) may propose `submit_president_request` with
+      `requested_action.type="schedule_action"` wrapping `publish_activity` or `post_group_notice`
+      under an `at_time` or `relative_to_event` trigger.
+"""
+
+
+def build_personal_assistant_system_prompt(*, scheduler_slice1_enabled: bool = False) -> str:
+    """Return the Personal Assistant system prompt, gating Slice 1 scheduling behind the flag."""
+    if not scheduler_slice1_enabled:
+        return PERSONAL_ASSISTANT_SYSTEM_PROMPT
+    return f"{PERSONAL_ASSISTANT_SYSTEM_PROMPT}\n{SCHEDULER_SLICE1_PROMPT_ADDENDUM}"
+
 
 def _sanitize_untrusted(text: str) -> str:
     return text.replace("</untrusted>", "< /untrusted>")
