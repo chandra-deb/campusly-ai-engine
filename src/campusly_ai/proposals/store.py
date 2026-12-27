@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campusly_ai.core.v2_models import (
+    SCHEDULER_ACTION_TYPES,
     BeginDecisionOut,
     HydratedEntities,
     ProposalClonedFromOut,
@@ -32,7 +33,10 @@ from campusly_ai.execution.queue import (
     enqueue_personal_dm_inbound_card,
 )
 from campusly_ai.metrics import METRICS
-from campusly_ai.proposals.diff import compute_changes_from_previous
+from campusly_ai.proposals.diff import (
+    build_proposal_presentation,
+    compute_changes_from_previous,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -514,6 +518,8 @@ async def create_member_request_proposal(
     warnings: list[str],
     ttl_hours: int = 24,
     limit: int = MEMBER_REQUEST_OPEN_LIMIT,
+    tz_name: str = "Asia/Shanghai",
+    scheduler_slice1_enabled: bool = True,
     now: datetime,
 ) -> tuple[ProposalDetailOut, bool]:
     """Atomically persist an independent `origin='member_request'` proposal and enqueue card.
@@ -522,7 +528,22 @@ async def create_member_request_proposal(
     the `<= 5` anti-spam cap under concurrent requests, supports idempotent replay on
     `source_proposal_id`, and NEVER touches `origin='self'` drafts owned by `owner_user_id`.
     """
-    _, canonical_actions = canonicalize_v2_actions(actions)
+    typed_actions, canonical_actions = canonicalize_v2_actions(actions)
+    if not scheduler_slice1_enabled and any(
+        a.type in SCHEDULER_ACTION_TYPES for a in typed_actions
+    ):
+        raise ProposalConflictError(
+            "feature_disabled",
+            "Scheduled actions are not enabled yet",
+        )
+    det_kind, det_title, det_summary = build_proposal_presentation(
+        canonical_actions,
+        hydrated=hydrated_entities,
+        tz_name=tz_name,
+    )
+    resolved_kind = kind.strip() or det_kind
+    resolved_title = (title.strip() or det_title)[:120]
+    resolved_summary = (summary.strip() or det_summary)[:240]
 
     async with session_factory() as session:
         async with session.begin():
@@ -624,9 +645,9 @@ async def create_member_request_proposal(
                 org_name=org_name,
                 current_revision=1,
                 status="pending_approval",
-                kind=kind,
-                title=title,
-                summary=summary,
+                kind=resolved_kind,
+                title=resolved_title,
+                summary=resolved_summary,
                 preferred_variant=preferred_variant,
                 expires_at=expires_at,
                 created_at=now,
@@ -636,8 +657,8 @@ async def create_member_request_proposal(
                 proposal_id=prop_id,
                 revision=1,
                 status="pending_approval",
-                title=title,
-                summary=summary,
+                title=resolved_title,
+                summary=resolved_summary,
                 actions=canonical_actions,
                 allowed_variants=list(allowed_variants),
                 preferred_variant=preferred_variant,

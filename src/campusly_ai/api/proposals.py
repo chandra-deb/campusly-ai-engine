@@ -243,6 +243,8 @@ async def create_member_request(
             hydrated_entities=body.hydrated_entities,
             warnings=body.warnings,
             ttl_hours=settings.proposal_ttl_hours,
+            tz_name=settings.default_timezone,
+            scheduler_slice1_enabled=settings.scheduler_slice1_enabled,
             now=clock(),
         )
     except PersonalDmNotFoundError:
