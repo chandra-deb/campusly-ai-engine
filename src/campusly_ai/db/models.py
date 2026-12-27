@@ -79,14 +79,15 @@ class Run(Base):
     __table_args__ = (
         CheckConstraint(
             "kind IN ('question', 'leader_statement', 'activity_recheck', "
-            "'personal_dm_turn', 'personal_dm_confirmation', 'personal_dm_inbound_card')",
+            "'personal_dm_turn', 'personal_dm_confirmation', 'personal_dm_inbound_card', "
+            "'personal_dm_notification')",
             name="ck_runs_kind",
         ),
         CheckConstraint(
             "(kind IN ('question', 'leader_statement', 'activity_recheck') "
             "AND group_id IS NOT NULL AND personal_dm_user_id IS NULL) "
             "OR (kind IN ('personal_dm_turn', 'personal_dm_confirmation', "
-            "'personal_dm_inbound_card') "
+            "'personal_dm_inbound_card', 'personal_dm_notification') "
             "AND personal_dm_user_id IS NOT NULL AND group_id IS NULL)",
             name="ck_runs_target_scope",
         ),

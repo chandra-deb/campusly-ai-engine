@@ -688,3 +688,136 @@ async def test_migration_0004_to_0005_upgrade_constraints_and_non_destructive_do
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
         await admin_engine.dispose()
+
+
+async def test_migration_0005_to_0006_upgrade_constraints_and_non_destructive_downgrade(
+    db_url: str,
+) -> None:
+    """Verify real PostgreSQL 0005 -> 0006 upgrade, check constraints, and safe downgrade."""
+    parsed = make_url(db_url)
+    temp_db = f"campusly_ai_mig6_{uuid4().hex[:10]}"
+    admin_url = parsed.set(database="postgres")
+    temp_url = parsed.set(database=temp_db)
+    temp_url_str = temp_url.render_as_string(hide_password=False)
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", temp_url_str)
+
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
+
+        await asyncio.to_thread(command.upgrade, cfg, "0005_v3_m2_command_center")
+        temp_engine = create_async_engine(temp_url)
+        try:
+            dm_conv = uuid4()
+            grp_conv = uuid4()
+            now = datetime(2026, 12, 27, 8, 0, 0, tzinfo=UTC)
+            async with temp_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO groups (id, org_id, conversation_id, agent_sub) "
+                        "VALUES ('grp-6', '12', :conv, 'org-12-assistant')"
+                    ),
+                    {"conv": grp_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO personal_dms (user_id, conversation_id, agent_sub) "
+                        "VALUES ('u-pres-6', :conv, 'pa-u-pres-6')"
+                    ),
+                    {"conv": dm_conv},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                        "sender, payload, status, not_before) "
+                        "VALUES (NULL, 'u-pres-6', 'personal_dm_inbound_card', 'card-6', "
+                        "'core', '{}'::jsonb, 'pending', :now)"
+                    ),
+                    {"now": now},
+                )
+
+            # Before 0006, personal_dm_notification is rejected by ck_runs_kind.
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                            "sender, payload, status, not_before) "
+                            "VALUES (NULL, 'u-pres-6', 'personal_dm_notification', 'pre-notif', "
+                            "'core', '{}'::jsonb, 'pending', :now)"
+                        ),
+                        {"now": now},
+                    )
+
+            # Upgrade 0005 -> 0006 (head).
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+
+            # Existing 0005 row preserved AND personal_dm_notification works with DM user set.
+            async with temp_engine.begin() as conn:
+                existing_kind = (
+                    await conn.execute(text("SELECT kind FROM runs WHERE dedupe_key = 'card-6'"))
+                ).scalar_one()
+                assert existing_kind == "personal_dm_inbound_card"
+
+                await conn.execute(
+                    text(
+                        "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                        "sender, payload, status, not_before) "
+                        "VALUES (NULL, 'u-pres-6', 'personal_dm_notification', 'dm_notify:sae-1', "
+                        "'core', '{\"headline\": \"Paused\"}'::jsonb, 'pending', :now)"
+                    ),
+                    {"now": now},
+                )
+
+            # ck_runs_target_scope rejects personal_dm_notification with missing user or group set.
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                            "sender, payload, status, not_before) "
+                            "VALUES ('grp-6', NULL, 'personal_dm_notification', 'bad-grp-only', "
+                            "'core', '{}'::jsonb, 'pending', :now)"
+                        ),
+                        {"now": now},
+                    )
+
+            with pytest.raises(IntegrityError):
+                async with temp_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO runs (group_id, personal_dm_user_id, kind, dedupe_key, "
+                            "sender, payload, status, not_before) "
+                            "VALUES ('grp-6', 'u-pres-6', 'personal_dm_notification', 'bad-both', "
+                            "'core', '{}'::jsonb, 'pending', :now)"
+                        ),
+                        {"now": now},
+                    )
+
+            # Non-destructive downgrade refuses while personal_dm_notification rows exist!
+            with pytest.raises((IntegrityError, DBAPIError), match="personal_dm_notification"):
+                await asyncio.to_thread(command.downgrade, cfg, "0005_v3_m2_command_center")
+
+            # Clearing notification rows allows clean downgrade & re-upgrade on disposable DBs.
+            async with temp_engine.begin() as conn:
+                await conn.execute(text("DELETE FROM runs WHERE kind = 'personal_dm_notification'"))
+
+            await asyncio.to_thread(command.downgrade, cfg, "0005_v3_m2_command_center")
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+        finally:
+            await temp_engine.dispose()
+    finally:
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": temp_db},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
+        await admin_engine.dispose()
