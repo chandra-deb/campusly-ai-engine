@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     proposal_ttl_hours: int = Field(default=24, ge=1, le=168)
     proposal_executing_timeout_seconds: int = Field(default=300, ge=30, le=3600)
 
+    # V3 Slice 1 Composable Scheduler feature flag (stays OFF until H5/APK ships)
+    scheduler_slice1_enabled: bool = False
+
     # Synchronous DM Draft Reply limits & timeouts (strictly < Core's 25s read timeout)
     draft_reply_timeout_seconds: int = Field(default=20, ge=5, le=22)
     draft_reply_max_concurrency: int = Field(default=4, ge=1, le=32)

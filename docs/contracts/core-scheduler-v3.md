@@ -170,6 +170,7 @@ class AtTimeTrigger(BaseModel):
     type: Literal["at_time"]
     run_at: datetime  # aware UTC; >= now + 60s and <= now + 365d at dry-run AND approval
 
+
 class RelativeToEventTrigger(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["relative_to_event"]
@@ -186,10 +187,13 @@ class RelativeToEventTrigger(BaseModel):
     offset_minutes: int = Field(..., ge=-43200, le=43200)
     expected_resolved_run_at: datetime  # aware UTC shown on Proposal Card; bound into C7 hash!
 
+
 class AfterScheduleTrigger(BaseModel):
     model_config = ConfigDict(extra="forbid")
     type: Literal["after_schedule"]
-    depends_on_ref: str = Field(..., pattern=r"^[a-z0-9_-]{1,32}$")  # earlier root step in same bundle
+    depends_on_ref: str = Field(
+        ..., pattern=r"^[a-z0-9_-]{1,32}$"
+    )  # earlier root step in same bundle
     delay_minutes: int = Field(default=0, ge=0, le=10080)
 ```
 - **Both dry-run AND approval-time enforcement (re-checked inside locked TX!):**
