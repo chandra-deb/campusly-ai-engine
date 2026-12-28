@@ -27,6 +27,8 @@ from campusly_ai.core.v2_models import (
     OrgPowerAuditOut,
     PowerCatalogOut,
     ProposalValidationErrorItem,
+    ScheduledActionDetailOut,
+    ScheduledActionsListOut,
     StudentSearchResult,
     V2Action,
     ValidateProposalResult,
@@ -576,3 +578,60 @@ class CoreClient:
             return PowerCatalogOut.model_validate(self._parse_json(resp))
         except ValidationError as exc:
             raise CoreContractError("invalid PowerCatalogOut payload") from exc
+
+    async def list_scheduled_actions(
+        self,
+        org_id: int,
+        *,
+        actor_id: str,
+        status: str | None = None,
+        activity_id: int | None = None,
+        limit: int = 50,
+    ) -> ScheduledActionsListOut:
+        """GET /ai-tools/v2/orgs/{org_id}/scheduled-actions (scope schedules:read)."""
+        params: dict[str, Any] = {"limit": max(1, min(limit, 50))}
+        if status is not None and status.strip():
+            params["status"] = status.strip().lower()
+        if activity_id is not None:
+            if isinstance(activity_id, bool) or activity_id < 1:
+                raise ValueError("activity_id must be >= 1")
+            params["activity_id"] = activity_id
+        resp = await self._request(
+            "GET",
+            f"/ai-tools/v2/orgs/{org_id}/scheduled-actions",
+            scope="schedules:read",
+            actor_id=actor_id,
+            params=params,
+        )
+        if resp is None:
+            raise CoreContractError("missing response body")
+        try:
+            return ScheduledActionsListOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid ScheduledActionsListOut payload") from exc
+
+    async def get_scheduled_action(
+        self,
+        org_id: int,
+        scheduled_action_id: str,
+        *,
+        actor_id: str,
+    ) -> ScheduledActionDetailOut | None:
+        """GET /ai-tools/v2/orgs/{org_id}/scheduled-actions/{id} (scope schedules:read)."""
+        try:
+            cleaned_id = str(UUID(scheduled_action_id.strip()))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("scheduled_action_id must be a valid UUID string") from exc
+        resp = await self._request(
+            "GET",
+            f"/ai-tools/v2/orgs/{org_id}/scheduled-actions/{cleaned_id}",
+            scope="schedules:read",
+            actor_id=actor_id,
+            allow_404=True,
+        )
+        if resp is None:
+            return None
+        try:
+            return ScheduledActionDetailOut.model_validate(self._parse_json(resp))
+        except ValidationError as exc:
+            raise CoreContractError("invalid ScheduledActionDetailOut payload") from exc

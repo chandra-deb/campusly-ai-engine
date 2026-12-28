@@ -20,6 +20,7 @@ from campusly_ai.core.v2_models import (
     ActivityAttendanceReport,
     HydratedActivity,
     HydratedEntities,
+    HydratedScheduledActionOut,
     OrgActivityListItem,
     OrganizerActivityDetail,
     OrganizerContext,
@@ -27,6 +28,8 @@ from campusly_ai.core.v2_models import (
     OrgMemberListOut,
     OrgPowerAuditOut,
     PowerCatalogOut,
+    ScheduledActionDetailOut,
+    ScheduledActionSummaryOut,
     StudentSearchItem,
     ValidateProposalResult,
 )
@@ -75,6 +78,7 @@ class FakeCore:
         self.org_members: dict[int, OrgMemberListOut] = {}
         self.org_power_audit: dict[int, OrgPowerAuditOut] = {}
         self.power_catalog: PowerCatalogOut = PowerCatalogOut(powers=[], presets=[])
+        self.scheduled_actions: dict[str, ScheduledActionDetailOut] = {}
         self.validate_handler: ValidateHandlerFn | None = None
         self.validate_calls: list[tuple[str, int, list[dict[str, Any]]]] = []
         self.extra_v2_fields: dict[str, dict[str, Any]] = {}
@@ -112,6 +116,9 @@ class FakeCore:
 
     def add_organizer(self, ctx: OrganizerContext) -> None:
         self.organizer_contexts[ctx.user_id] = ctx
+
+    def add_scheduled_action(self, detail: ScheduledActionDetailOut) -> None:
+        self.scheduled_actions[detail.id] = detail
 
     def add_organizer_activity(
         self,
@@ -225,35 +232,85 @@ class FakeCore:
             )
 
         expected_versions: dict[str, str] = {}
+        expected_facts_versions: dict[str, str] = {}
         hydrated_acts: list[HydratedActivity] = []
         hydrated_students: list[StudentSearchItem] = []
+        hydrated_scheds: list[HydratedScheduledActionOut] = []
         seen_aids: set[int] = set()
         seen_sids: set[int] = set()
+        seen_sched_ids: set[str] = set()
         student_by_id = {s.student_id: s for s in self.students}
 
         for act in actions:
-            aid = act.get("activity_id")
+            outer = (
+                act.get("requested_action")
+                if act.get("type") == "submit_president_request"
+                and isinstance(act.get("requested_action"), dict)
+                else act
+            )
+            target = (
+                outer.get("action")
+                if outer.get("type") == "schedule_action" and isinstance(outer.get("action"), dict)
+                else outer
+            )
+            trigger = outer.get("trigger") if isinstance(outer.get("trigger"), dict) else {}
+            aid = (
+                target.get("activity_id")
+                or target.get("linked_activity_id")
+                or trigger.get("activity_id")
+            )
             if isinstance(aid, int) and aid not in seen_aids:
                 seen_aids.add(aid)
                 detail = self.activity_details.get(aid)
                 if detail is not None:
                     expected_versions[str(aid)] = detail.version
+                    if detail.facts_version:
+                        expected_facts_versions[str(aid)] = detail.facts_version
                     hydrated_acts.append(
-                        HydratedActivity(id=detail.id, title=detail.title, status=detail.status)
+                        HydratedActivity(
+                            id=detail.id,
+                            title=detail.title,
+                            status=detail.status,
+                            facts_version=detail.facts_version,
+                        )
                     )
-            if act.get("type") == "assign_session_volunteers":
-                for sid in act.get("student_ids") or []:
+            if target.get("type") == "assign_session_volunteers":
+                for sid in target.get("student_ids") or []:
                     if isinstance(sid, int) and sid in student_by_id and sid not in seen_sids:
                         seen_sids.add(sid)
                         hydrated_students.append(student_by_id[sid])
+            sched_id = act.get("scheduled_action_id")
+            if (
+                isinstance(sched_id, str)
+                and sched_id in self.scheduled_actions
+                and sched_id not in seen_sched_ids
+            ):
+                seen_sched_ids.add(sched_id)
+                sa = self.scheduled_actions[sched_id]
+                hydrated_scheds.append(
+                    HydratedScheduledActionOut(
+                        id=sa.id,
+                        title=sa.title,
+                        edit_rev=sa.edit_rev,
+                        action_type=sa.action_type,
+                        status=sa.status,
+                        trigger_type=sa.trigger_type,
+                        run_at=sa.run_at,
+                        run_at_local_label=sa.run_at_local_label,
+                        linked_activity_id=sa.linked_activity_id,
+                        pause_reason=sa.pause_reason,
+                    )
+                )
 
         return ValidateProposalResult(
             valid=True,
             allowed_variants=["execute"],
             expected_versions=expected_versions,
+            expected_facts_versions=expected_facts_versions,
             hydrated_entities=HydratedEntities(
                 activities=hydrated_acts,
                 students=hydrated_students,
+                scheduled_actions=hydrated_scheds,
             ),
         )
 
@@ -608,6 +665,71 @@ class FakeCore:
             if a_err is not None or actor is None:
                 return a_err or httpx.Response(400)
             return httpx.Response(200, json=self.power_catalog.model_dump(mode="json"))
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/scheduled-actions", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "schedules:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            org_powers = self._actor_org_powers(actor, org_id)
+            if org_powers is not None and "activity.read_internal" not in org_powers:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing activity.read_internal",
+                    },
+                )
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            status_filter = (qs.get("status", [None])[0] or "").strip().lower() or None
+            aid_raw = qs.get("activity_id", [None])[0]
+            aid_filter = int(aid_raw) if aid_raw is not None and aid_raw.isdigit() else None
+            limit = int(qs.get("limit", ["50"])[0])
+            matched = [
+                sa
+                for sa in self.scheduled_actions.values()
+                if sa.org_id == org_id
+                and (status_filter is None or sa.status == status_filter)
+                and (aid_filter is None or sa.linked_activity_id == aid_filter)
+            ]
+            summaries = [
+                ScheduledActionSummaryOut.model_validate(
+                    sa.model_dump(exclude={"events"})
+                ).model_dump(mode="json")
+                for sa in matched[:limit]
+            ]
+            payload = {"items": summaries, "total": len(matched)}
+            payload.update(self.extra_v2_fields.get("scheduled_actions_list", {}))
+            return httpx.Response(200, json=payload)
+
+        m = re.fullmatch(r"/ai-tools/v2/orgs/(\d+)/scheduled-actions/([^/]+)", path)
+        if m and request.method == "GET":
+            err = self._verify_auth(request, "schedules:read")
+            if err is not None:
+                return err
+            actor, a_err = self._require_v2_actor(request)
+            if a_err is not None or actor is None:
+                return a_err or httpx.Response(400)
+            org_id = int(m.group(1))
+            org_powers = self._actor_org_powers(actor, org_id)
+            if org_powers is not None and "activity.read_internal" not in org_powers:
+                return httpx.Response(
+                    403,
+                    json={
+                        "error": "permission_denied",
+                        "message": "Missing activity.read_internal",
+                    },
+                )
+            sa = self.scheduled_actions.get(m.group(2))
+            if sa is None or sa.org_id != org_id:
+                return httpx.Response(404, json={"error": "scheduled_action_not_found"})
+            payload = sa.model_dump(mode="json")
+            payload.update(self.extra_v2_fields.get("scheduled_action_detail", {}))
+            return httpx.Response(200, json=payload)
 
         if path == "/ai-tools/v2/proposals/validate" and request.method == "POST":
             err = self._verify_auth(request, "proposals:validate")

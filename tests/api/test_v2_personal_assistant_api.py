@@ -1204,6 +1204,7 @@ async def test_proposal_detail_and_finalize_emit_revision_hydrated_entities(
             "knowledge_items": [],
             "org_members": [],
             "presets": [],
+            "scheduled_actions": [],
         }
         monkeypatch.setattr(
             logging.getLogger("campusly_ai.proposals.store"),

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -30,7 +30,15 @@ def _fmt_val(field: str, value: Any, *, tz_name: str) -> str:
         if not value:
             return "none"
         return ", ".join(str(v) for v in value[:6])
-    if field in ("registration_open", "registration_close", "opens_at", "closes_at", "expires_at"):
+    if field in (
+        "registration_open",
+        "registration_close",
+        "opens_at",
+        "closes_at",
+        "expires_at",
+        "run_at",
+        "expected_resolved_run_at",
+    ):
         dt = _parse_iso_dt(value)
         if dt is not None:
             return format_local_dt(dt, tz_name)
@@ -90,7 +98,85 @@ _FIELD_LABELS: dict[str, str] = {
     "mode": "Mode",
     "expires_at": "Expires at",
     "reason": "Reason",
+    "trigger": "Schedule",
+    "run_at": "Run time",
+    "expected_resolved_run_at": "Scheduled time",
+    "offset_minutes": "Offset (min)",
+    "delay_minutes": "Delay (min)",
+    "depends_on_ref": "Runs after",
+    "stale_policy": "Stale policy",
+    "include_parent_created_group": "Include new activity group",
+    "updated_notice_title": "Notice title",
+    "updated_notice_text": "Notice text",
+    "scheduled_action_id": "Scheduled action",
 }
+
+_ANCHOR_LABELS: dict[str, str] = {
+    "activity_start": "activity start",
+    "activity_end": "activity end",
+    "session_start": "session start",
+    "session_end": "session end",
+    "registration_open": "registration open",
+    "registration_close": "registration close",
+}
+
+
+def _format_offset_label(offset_minutes: int) -> str:
+    if offset_minutes == 0:
+        return "At"
+    direction = "before" if offset_minutes < 0 else "after"
+    mins = abs(offset_minutes)
+    if mins % 1440 == 0:
+        days = mins // 1440
+        return f"{days}d {direction}"
+    if mins % 60 == 0:
+        hours = mins // 60
+        return f"{hours}h {direction}"
+    return f"{mins}m {direction}"
+
+
+def format_trigger_local(
+    trigger: Mapping[str, Any] | None,
+    *,
+    tz_name: str,
+    act_by_id: Mapping[int, str] | None = None,
+    step_title_by_ref: Mapping[str, str] | None = None,
+) -> str:
+    """Format a Slice 1 ScheduleTrigger dict into concise campus local time text."""
+    if not isinstance(trigger, Mapping):
+        return "Scheduled"
+    ttype = str(trigger.get("type") or "")
+    if ttype == "at_time":
+        dt = _parse_iso_dt(trigger.get("run_at"))
+        return format_local_dt(dt, tz_name) if dt is not None else "Scheduled time"
+    if ttype == "relative_to_event":
+        anchor = str(trigger.get("anchor") or "activity_start")
+        anchor_lbl = _ANCHOR_LABELS.get(anchor, anchor.replace("_", " "))
+        raw_offset = trigger.get("offset_minutes")
+        offset_mins = int(raw_offset) if isinstance(raw_offset, int) else 0
+        offset_str = _format_offset_label(offset_mins)
+        aid = trigger.get("activity_id")
+        act_name = act_by_id.get(aid) if (act_by_id is not None and isinstance(aid, int)) else None
+        if act_name and anchor.startswith("activity_"):
+            anchor_phrase = f"{act_name} {'start' if anchor == 'activity_start' else 'end'}"
+        elif act_name:
+            anchor_phrase = f"{act_name} {anchor_lbl}"
+        else:
+            anchor_phrase = anchor_lbl
+        rule_part = f"At {anchor_phrase}" if offset_mins == 0 else f"{offset_str} {anchor_phrase}"
+        resolved_dt = _parse_iso_dt(trigger.get("expected_resolved_run_at"))
+        if resolved_dt is not None:
+            return f"{rule_part} · {format_local_dt(resolved_dt, tz_name)}"
+        return rule_part
+    if ttype == "after_schedule":
+        dep_ref = str(trigger.get("depends_on_ref") or "previous step")
+        parent_lbl = (step_title_by_ref or {}).get(dep_ref, dep_ref)
+        raw_delay = trigger.get("delay_minutes")
+        delay = int(raw_delay) if isinstance(raw_delay, int) else 0
+        if delay <= 0:
+            return f"After {parent_lbl}"
+        return f"+{delay}m after {parent_lbl}"
+    return "Scheduled"
 
 
 def _diff_sessions(
@@ -233,6 +319,97 @@ def compute_changes_from_previous(
                         )
             return changes[:12]
 
+        if atype == "schedule_action":
+            if prev_a.get("title") != new_a.get("title"):
+                changes.append(
+                    f"Title: {_fmt_val('title', prev_a.get('title'), tz_name=tz_name)} → "
+                    f"{_fmt_val('title', new_a.get('title'), tz_name=tz_name)}"
+                )
+            if prev_a.get("trigger") != new_a.get("trigger"):
+                changes.append(
+                    f"Schedule: {format_trigger_local(prev_a.get('trigger'), tz_name=tz_name)} → "
+                    f"{format_trigger_local(new_a.get('trigger'), tz_name=tz_name)}"
+                )
+            if prev_a.get("stale_policy") != new_a.get("stale_policy"):
+                changes.append(
+                    f"Stale policy: {prev_a.get('stale_policy')} → {new_a.get('stale_policy')}"
+                )
+            prev_inner = prev_a.get("action")
+            new_inner = new_a.get("action")
+            if isinstance(prev_inner, dict) and isinstance(new_inner, dict):
+                changes.extend(
+                    compute_changes_from_previous([prev_inner], [new_inner], tz_name=tz_name)
+                )
+            return changes[:12]
+
+        if atype in ("reschedule_scheduled_action", "resume_scheduled_action"):
+            if prev_a.get("scheduled_action_id") != new_a.get("scheduled_action_id"):
+                changes.append(
+                    f"Scheduled action: {prev_a.get('scheduled_action_id')} → "
+                    f"{new_a.get('scheduled_action_id')}"
+                )
+            if prev_a.get("trigger") != new_a.get("trigger"):
+                old_t = (
+                    format_trigger_local(prev_a.get("trigger"), tz_name=tz_name)
+                    if prev_a.get("trigger")
+                    else "unchanged"
+                )
+                new_t = (
+                    format_trigger_local(new_a.get("trigger"), tz_name=tz_name)
+                    if new_a.get("trigger")
+                    else "unchanged"
+                )
+                changes.append(f"Schedule: {old_t} → {new_t}")
+            for field in ("delay_minutes", "updated_notice_title", "updated_notice_text"):
+                if prev_a.get(field) != new_a.get(field):
+                    label = _FIELD_LABELS.get(field, field)
+                    changes.append(
+                        f"{label}: {_fmt_val(field, prev_a.get(field), tz_name=tz_name)} → "
+                        f"{_fmt_val(field, new_a.get(field), tz_name=tz_name)}"
+                    )
+            return changes[:12]
+
+        if atype == "cancel_scheduled_action":
+            if prev_a.get("scheduled_action_id") != new_a.get("scheduled_action_id"):
+                changes.append(
+                    f"Scheduled action: {prev_a.get('scheduled_action_id')} → "
+                    f"{new_a.get('scheduled_action_id')}"
+                )
+            return changes[:12]
+
+        if atype == "submit_president_request":
+            if prev_a.get("reason") != new_a.get("reason"):
+                changes.append(
+                    f"Reason: {_fmt_val('reason', prev_a.get('reason'), tz_name=tz_name)} → "
+                    f"{_fmt_val('reason', new_a.get('reason'), tz_name=tz_name)}"
+                )
+            prev_req = prev_a.get("requested_action")
+            new_req = new_a.get("requested_action")
+            if (
+                isinstance(prev_req, dict)
+                and isinstance(new_req, dict)
+                and prev_req.get("type") == "schedule_action"
+                and new_req.get("type") == "schedule_action"
+            ):
+                if prev_req.get("title") != new_req.get("title"):
+                    changes.append(
+                        f"Title: {_fmt_val('title', prev_req.get('title'), tz_name=tz_name)} → "
+                        f"{_fmt_val('title', new_req.get('title'), tz_name=tz_name)}"
+                    )
+                if prev_req.get("trigger") != new_req.get("trigger"):
+                    changes.append(
+                        "Schedule: "
+                        f"{format_trigger_local(prev_req.get('trigger'), tz_name=tz_name)} → "
+                        f"{format_trigger_local(new_req.get('trigger'), tz_name=tz_name)}"
+                    )
+                prev_ra = prev_req.get("action")
+                new_ra = new_req.get("action")
+                if isinstance(prev_ra, dict) and isinstance(new_ra, dict):
+                    changes.extend(
+                        compute_changes_from_previous([prev_ra], [new_ra], tz_name=tz_name)
+                    )
+                return changes[:12]
+
     # Multi-action or changed action list diff
     prev_by_type = {f"{i}:{a.get('type')}": a for i, a in enumerate(prev_actions)}
     new_by_type = {f"{i}:{a.get('type')}": a for i, a in enumerate(new_actions)}
@@ -249,15 +426,42 @@ def compute_changes_from_previous(
             if prev_ids != new_ids:
                 changes.append(f"Volunteer count: {len(prev_ids)} → {len(new_ids)}")
             continue
+        if new_a.get("type") == "schedule_action":
+            step_label = str(new_a.get("title") or new_a.get("step_ref") or "Step")
+            if prev_a.get("trigger") != new_a.get("trigger"):
+                changes.append(
+                    f"{step_label} schedule: "
+                    f"{format_trigger_local(prev_a.get('trigger'), tz_name=tz_name)} → "
+                    f"{format_trigger_local(new_a.get('trigger'), tz_name=tz_name)}"
+                )
+            elif prev_a.get("title") != new_a.get("title"):
+                changes.append(f"Step title: {prev_a.get('title')} → {new_a.get('title')}")
+            elif prev_a.get("action") != new_a.get("action"):
+                changes.append(f"Updated scheduled step: {step_label}")
+            continue
         for f, val in new_a.items():
-            if f in ("type", "expected_version"):
+            if f in (
+                "type",
+                "expected_version",
+                "expected_facts_version",
+                "expected_edit_rev",
+            ):
                 continue
             if prev_a.get(f) != val:
                 label = _FIELD_LABELS.get(f, f)
-                changes.append(
-                    f"{label}: {_fmt_val(f, prev_a.get(f), tz_name=tz_name)} → "
-                    f"{_fmt_val(f, val, tz_name=tz_name)}"
-                )
+                if f == "trigger":
+                    old_v = (
+                        format_trigger_local(prev_a.get(f), tz_name=tz_name)
+                        if prev_a.get(f)
+                        else "none"
+                    )
+                    new_v = format_trigger_local(val, tz_name=tz_name) if val else "none"
+                    changes.append(f"{label}: {old_v} → {new_v}")
+                else:
+                    changes.append(
+                        f"{label}: {_fmt_val(f, prev_a.get(f), tz_name=tz_name)} → "
+                        f"{_fmt_val(f, val, tz_name=tz_name)}"
+                    )
     for key, prev_a in prev_by_type.items():
         if key not in new_by_type:
             changes.append(f"Removed action: {prev_a.get('type')}")
@@ -284,6 +488,7 @@ def build_proposal_presentation(
     esc_by_id = {e.id: e.topic for e in hydrated.escalations}
     kb_by_id = {k.id: k.topic for k in hydrated.knowledge_items}
     preset_by_id = {p.id: p.label for p in hydrated.presets}
+    sched_by_id = {s.id: s for s in hydrated.scheduled_actions}
 
     first = actions[0]
     first_type = str(first.get("type") or "action")
@@ -563,10 +768,135 @@ def build_proposal_presentation(
                     f"Ask President to broadcast notice to {len(cids)} group"
                     + ("s" if len(cids) != 1 else ""),
                 )
+            if itype == "schedule_action":
+                sched_title = str(inner.get("title") or "scheduled action")
+                trig_label = format_trigger_local(
+                    inner.get("trigger"),
+                    tz_name=tz_name,
+                    act_by_id=act_by_id,
+                )
+                return (
+                    kind,
+                    f"Request schedule: {sched_title}"[:120],
+                    f"Ask President to schedule · {trig_label}"[:180],
+                )
             return kind, "Send request to President", str(first.get("reason") or "")[:180]
+        if first_type == "schedule_action":
+            sched_title = str(first.get("title") or "Scheduled action")
+            trig_label = format_trigger_local(
+                first.get("trigger"),
+                tz_name=tz_name,
+                act_by_id=act_by_id,
+            )
+            inner_a = first.get("action")
+            inner_hint = ""
+            if isinstance(inner_a, dict):
+                _, inner_title, _ = build_proposal_presentation(
+                    [inner_a], hydrated=hydrated, tz_name=tz_name
+                )
+                if inner_title and inner_title.lower() != sched_title.lower():
+                    inner_hint = f" · {inner_title}"
+            return kind, f"Schedule: {sched_title}"[:120], f"{trig_label}{inner_hint}"[:180]
+        if first_type == "reschedule_scheduled_action":
+            sid = str(first.get("scheduled_action_id") or "")
+            sa = sched_by_id.get(sid)
+            sa_title = sa.title if sa is not None else "scheduled action"
+            old_lbl = (
+                sa.run_at_local_label
+                if sa is not None and sa.run_at_local_label
+                else (
+                    format_local_dt(sa.run_at, tz_name)
+                    if sa is not None and sa.run_at is not None
+                    else None
+                )
+            )
+            if first.get("trigger") is not None:
+                new_lbl = format_trigger_local(
+                    first.get("trigger"), tz_name=tz_name, act_by_id=act_by_id
+                )
+                summary = f"{old_lbl} → {new_lbl}" if old_lbl else f"New time: {new_lbl}"
+            elif first.get("delay_minutes") is not None:
+                summary = f"Update chain delay to +{first['delay_minutes']}m"
+            elif first.get("updated_notice_text") is not None:
+                summary = "Update scheduled notice text"
+            else:
+                summary = "Update scheduled notice title"
+            return kind, f"Reschedule: {sa_title}"[:120], summary[:180]
+        if first_type == "cancel_scheduled_action":
+            sid = str(first.get("scheduled_action_id") or "")
+            sa = sched_by_id.get(sid)
+            sa_title = sa.title if sa is not None else "scheduled action"
+            when_lbl = (
+                sa.run_at_local_label
+                if sa is not None and sa.run_at_local_label
+                else (
+                    format_local_dt(sa.run_at, tz_name)
+                    if sa is not None and sa.run_at is not None
+                    else "Scheduled"
+                )
+            )
+            return kind, f"Cancel schedule: {sa_title}"[:120], f"Cancel ({when_lbl})"[:180]
+        if first_type == "resume_scheduled_action":
+            sid = str(first.get("scheduled_action_id") or "")
+            sa = sched_by_id.get(sid)
+            sa_title = sa.title if sa is not None else "scheduled action"
+            if first.get("trigger") is not None:
+                when_lbl = format_trigger_local(
+                    first.get("trigger"), tz_name=tz_name, act_by_id=act_by_id
+                )
+            elif sa is not None and sa.run_at_local_label:
+                when_lbl = sa.run_at_local_label
+            elif sa is not None and sa.run_at is not None:
+                when_lbl = format_local_dt(sa.run_at, tz_name)
+            else:
+                when_lbl = "Refreshed schedule"
+            return kind, f"Resume schedule: {sa_title}"[:120], f"Resume · {when_lbl}"[:180]
 
     # Multi-action bundle
     types = [str(a.get("type")) for a in actions]
+    if all(t == "schedule_action" for t in types):
+        step_title_by_ref = {
+            str(a["step_ref"]): str(a.get("title") or a["step_ref"])
+            for a in actions
+            if a.get("step_ref")
+        }
+        first_trig = format_trigger_local(
+            first.get("trigger"),
+            tz_name=tz_name,
+            act_by_id=act_by_id,
+            step_title_by_ref=step_title_by_ref,
+        )
+        chained_count = sum(
+            1
+            for a in actions
+            if isinstance(a.get("trigger"), dict) and a["trigger"].get("type") == "after_schedule"
+        )
+        first_title = str(first.get("title") or "Step 1")
+        if chained_count:
+            summary = (
+                f"{first_trig} · {first_title} → +{chained_count} chained "
+                f"step{'s' if chained_count != 1 else ''}"
+            )
+        else:
+            summary = f"{first_trig} · {first_title} (+{len(actions) - 1} more)"
+        return kind, f"Schedule {len(actions)} actions"[:120], summary[:180]
+
+    if all(
+        t in ("reschedule_scheduled_action", "cancel_scheduled_action", "resume_scheduled_action")
+        for t in types
+    ):
+        parts_m: list[str] = []
+        n_resched = sum(1 for t in types if t == "reschedule_scheduled_action")
+        n_resume = sum(1 for t in types if t == "resume_scheduled_action")
+        n_cancel = sum(1 for t in types if t == "cancel_scheduled_action")
+        if n_resched:
+            parts_m.append(f"Reschedule {n_resched}")
+        if n_resume:
+            parts_m.append(f"Resume {n_resume}")
+        if n_cancel:
+            parts_m.append(f"Cancel {n_cancel}")
+        return kind, f"Update {len(actions)} scheduled actions"[:120], " · ".join(parts_m)[:180]
+
     aid = first.get("activity_id")
     act_name = act_by_id.get(aid, f"Activity #{aid}") if isinstance(aid, int) else None
     if "create_attendance_window" in types and "assign_session_volunteers" in types and act_name:

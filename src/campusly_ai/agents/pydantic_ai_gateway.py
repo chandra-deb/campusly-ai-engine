@@ -37,9 +37,10 @@ from campusly_ai.agents.personal_models import (
     PersonalAssistantTools,
     PersonalDmContext,
     PowerScopedPersonalTools,
+    PreSchedulerPersonalAssistantDecision,
 )
 from campusly_ai.agents.personal_prompts import (
-    PERSONAL_ASSISTANT_SYSTEM_PROMPT,
+    build_personal_assistant_system_prompt,
     render_personal_dm_prompt,
 )
 from campusly_ai.agents.prompts import (
@@ -220,11 +221,22 @@ class PydanticAIGateway:
             retries=2,
         )
 
-        self._personal_agent: Agent[_PersonalDeps, PersonalAssistantDecision] = Agent(
+        personal_output_type: type[
+            PersonalAssistantDecision | PreSchedulerPersonalAssistantDecision
+        ] = (
+            PersonalAssistantDecision
+            if settings.scheduler_slice1_enabled
+            else PreSchedulerPersonalAssistantDecision
+        )
+        self._personal_agent: Agent[
+            _PersonalDeps, PersonalAssistantDecision | PreSchedulerPersonalAssistantDecision
+        ] = Agent(
             model=main_model,
             deps_type=_PersonalDeps,
-            output_type=PersonalAssistantDecision,
-            instructions=PERSONAL_ASSISTANT_SYSTEM_PROMPT,
+            output_type=personal_output_type,
+            instructions=build_personal_assistant_system_prompt(
+                scheduler_slice1_enabled=settings.scheduler_slice1_enabled
+            ),
             retries=2,
         )
 
@@ -459,6 +471,53 @@ class PydanticAIGateway:
                 raise ModelRetry(f"get_power_catalog error: {exc}") from exc
             return res.model_dump(mode="json")
 
+        if settings.scheduler_slice1_enabled:
+
+            @self._personal_agent.tool
+            async def list_scheduled_actions(
+                ctx: RunContext[_PersonalDeps],
+                org_id: int,
+                status: str | None = None,
+                activity_id: int | None = None,
+                limit: int = 50,
+            ) -> dict[str, Any]:
+                """List the caller's scheduled actions for an organization."""
+                if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                    denied = ctx.deps.tools.tool_permission_error(
+                        "list_scheduled_actions", org_id=org_id
+                    )
+                    if denied is not None:
+                        return denied
+                try:
+                    res = await ctx.deps.tools.list_scheduled_actions(
+                        org_id,
+                        status=status,
+                        activity_id=activity_id,
+                        limit=limit,
+                    )
+                except (ValueError, ValidationError, CoreContractError) as exc:
+                    raise ModelRetry(f"list_scheduled_actions error: {exc}") from exc
+                return res.model_dump(mode="json")
+
+            @self._personal_agent.tool
+            async def get_scheduled_action(
+                ctx: RunContext[_PersonalDeps],
+                org_id: int,
+                scheduled_action_id: str,
+            ) -> dict[str, Any] | None:
+                """Fetch live detail, edit_rev, and event history for one scheduled action."""
+                if isinstance(ctx.deps.tools, PowerScopedPersonalTools):
+                    denied = ctx.deps.tools.tool_permission_error(
+                        "get_scheduled_action", org_id=org_id
+                    )
+                    if denied is not None:
+                        return denied
+                try:
+                    res = await ctx.deps.tools.get_scheduled_action(org_id, scheduled_action_id)
+                except (ValueError, ValidationError, CoreContractError) as exc:
+                    raise ModelRetry(f"get_scheduled_action error: {exc}") from exc
+                return res.model_dump(mode="json") if res is not None else None
+
         @self._personal_agent.tool
         async def validate_proposal_draft(
             ctx: RunContext[_PersonalDeps],
@@ -470,7 +529,11 @@ class PydanticAIGateway:
                 res = await ctx.deps.tools.validate_proposal(org_id, actions)
             except (ValueError, ValidationError, CoreContractError) as exc:
                 raise ModelRetry(f"validate_proposal_draft error: {exc}") from exc
-            return res.model_dump(mode="json")
+            out = res.model_dump(mode="json")
+            last_validated = getattr(ctx.deps.tools, "last_validated_actions", None)
+            if isinstance(last_validated, list) and last_validated != actions:
+                out["canonical_actions"] = last_validated
+            return out
 
         @self._personal_agent.tool
         def resolve_local_time(
@@ -592,7 +655,10 @@ class PydanticAIGateway:
                     model_settings=self._model_settings(f"campusly-pa-{session_hash}"),
                     usage_limits=UsageLimits(request_limit=8),
                 )
-            return result.output
+            out = result.output
+            if isinstance(out, PreSchedulerPersonalAssistantDecision):
+                return out.to_decision()
+            return out
         except (CorePermissionDenied, CoreUnavailable):
             raise
         except Exception as exc:
