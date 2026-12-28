@@ -53,7 +53,7 @@ Group rooms continue using V1 `metadata` (`v: 1`, rendered by `assistant-reply.v
    - Renders `headline`, `body`, a clean 2-column metric grid (`metrics[]`: `{ label, value }`), optional **`Open Activity`** chip if `activityId` is present, and clickable `suggestions[]` quick-reply chips (tapping sends `suggestion.message` immediately).
 
 3. **`kind === 'reply'` → compact assistant bubble:**
-   - Renders `headline`, `body`, optional **`Open Activity`** button when `activityId` is present, and clickable `suggestions[]` disambiguation / follow-up chips (e.g. `Rahim Ahmed · STU-2023-0012 · CST` vs `Rahim Khan · STU-2022-0104 · AI`).
+   - Renders `headline`, `body`, optional **`Open Activity`** button when `activityId` is present, and clickable `suggestions[]` disambiguation / follow-up chips (e.g. `Krishna Roy · STU-2023-0012 · CST` vs `Krishna Murthi · STU-2022-0104 · AI`).
 
 4. **Plain-text fallback:** If `metadata` is absent or unrecognized, fall back cleanly to rendering `message.text`.
 
@@ -326,7 +326,7 @@ Build these 5 interactive mock flows into `src/modules/chat/data/mock/` (activat
 3. **Attendance Report (`"attendance report"` / `"today"`):**
    - Prompt matching `attendance` + `report`/`stats`/`today` → immediately posts `kind: "report"` with 4 metric tiles (`Registered`, `Checked in`, `Active window`, `Volunteers on shift`) and follow-up chips (*"Extend window 15m"*, *"Who hasn't checked in?"*).
 4. **Volunteer Disambiguation → Atomic Bundled Window + Volunteers:**
-   - Prompt mentioning `"Rahim"` without ID → posts `kind: "reply"` (`headline: "Which student?"`) with two clickable chips: `"Rahim Ahmed · STU-2023-0012 · CST"` and `"Rahim Khan · STU-2022-0104 · AI"`.
+   - Prompt mentioning `"Krishna"` without ID → posts `kind: "reply"` (`headline: "Which student?"`) with two clickable chips: `"Krishna Roy · STU-2023-0012 · CST"` and `"Krishna Murthi · STU-2022-0104 · AI"`.
    - Tapping a chip (or prompting `"create attendance window ... volunteer ..."`) → posts a **bundled 2-action Proposal Card** (`[create_attendance_window(VOLUNTEER), assign_session_volunteers]`) showing each volunteer's `Name · University ID · Dept` and `Volunteer QR` badge; approving transitions to `executed`.
 5. **Edge-State Fixtures (for unit tests & visual review):**
    - Seed or trigger fixtures for: `superseded` card, `cancelled` card, `expired` card, `failed` (`stale_activity` conflict), `publish_blockers` (only `Save as Draft` enabled), and `403 permission_denied`.

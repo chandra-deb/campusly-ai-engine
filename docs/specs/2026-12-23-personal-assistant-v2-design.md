@@ -23,8 +23,8 @@
 - *"Add two application questions: why they want to join (text) and their track (Web / AI / Systems)."*
 - *"Actually change the start time to 2:30pm and extend registration by one day."*
 - *"Show me the current attendance report for today's activities."*
-- *"Create an attendance window from 2:00 to 2:30pm and make Rahim, Karim, and Sara volunteers for this session so they can show the attendance QR to students."*
-- *"Make Rahim and Sara volunteers for the first session of the upcoming hackathon."*
+- *"Create an attendance window from 2:00 to 2:30pm and make Krishna Roy, Arjun, and Sita volunteers for this session so they can show the attendance QR to students."*
+- *"Make Krishna Roy and Sita volunteers for the first session of the upcoming hackathon."*
 
 ---
 
@@ -89,7 +89,7 @@
 - **Provisioning:** Lazy on first access via `POST /api/messaging/assistant/personal-dm`. Core checks `PermissionService.can(user, "personal_assistant.use")`:
   - If ineligible → returns `200 {"eligible": false, "conversation_id": null, "agent_sub": null, "orgs": []}` (H5 hides the Personal Assistant entry point cleanly).
   - If eligible → Core idempotently gets-or-creates the canonical Messaging `direct` conversation between `human:<user_id>` and `agent:pa-<user_id>` (zero Messaging changes; Schema v6 already enforces canonical `direct` pairs), persists the mapping in Core's `ai_personal_dms` table, and registers it with AI Engine (`PUT /v1/personal-dms/{user_id}`).
-- **Hard isolation:** Messaging membership enforces that `agent:pa-<alice>` belongs **only** to Alice's DM and cannot read Bob's DM. AI Engine resolves `owner_user_id` strictly from trusted `LeasedDelivery.conversation_id` + `agent_sub` (`personal_dms` table), never from prompt or model output.
+- **Hard isolation:** Messaging membership enforces that `agent:pa-<radha>` belongs **only** to Radha's DM and cannot read Krishna Roy's DM. AI Engine resolves `owner_user_id` strictly from trusted `LeasedDelivery.conversation_id` + `agent_sub` (`personal_dms` table), never from prompt or model output.
 - **Role revocation:** If a president/acting president is later deactivated or replaced, Core's `PermissionService` immediately fails closed on every `/ai-tools/v2/*` user-scoped read, every proposal decision, and `POST /api/messaging/assistant/personal-dm` (returning `eligible: false` / `403`). AI Engine refuses to act when Core returns `403 permission_denied` and replies cleanly that organizer access is no longer active.
 
 ### 3.2 Thin `PermissionService` (`C6`) in Core
@@ -159,8 +159,8 @@ For `create_activity_bundle` proposals:
 ### 4.3 Quick-Reply Disambiguation Chips
 
 Whenever a fuzzy lookup returns multiple plausible matches — past activities for cloning, multiple sessions occurring today, multiple orgs, or multiple university students sharing a name — the assistant responds with a concise prompt and clickable `suggestions` chips (reusing V1's `cams-h5` chip UI), e.g.:
-- `Rahim Ahmed · STU-2023-0012 · CST`
-- `Rahim Khan · STU-2022-0104 · AI`
+- `Krishna Roy · STU-2023-0012 · CST`
+- `Krishna Murthi · STU-2022-0104 · AI`
 
 Tapping a chip sends that unambiguous text back into the DM so the assistant immediately proceeds without extra typing.
 

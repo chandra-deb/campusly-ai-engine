@@ -280,7 +280,7 @@ async def test_draft_reply_isolation_same_org_sanitization_and_cross_org_public_
             k_other_org_id = k_other_org.id
 
     fake_core = FakeCore(now=T0)
-    fake_core.names = {"u-chandra": "Chandra", "u-lin": "Lin", "u-debate-lead": "Dana"}
+    fake_core.names = {"u-chandra": "Chandra", "u-lin": "Shiva", "u-debate-lead": "Kali"}
     fake_core.add_activity(
         PublicActivity(id=101, org_id="org-cess", title="Code Sprint 2026", status="PUBLISHED")
     )
@@ -389,7 +389,7 @@ async def test_draft_reply_isolation_same_org_sanitization_and_cross_org_public_
         assert d2["outcome"] == "answer"
         assert d2["sources"][0]["group_id"] is None
         assert d2["sources"][0]["label"] == "Organizer note · Code Sprint 2026"
-        assert "Lin" not in d2["sources"][0]["label"]
+        assert "Shiva" not in d2["sources"][0]["label"]
         assert "grp-sibling" not in d2["sources"][0]["label"]
 
         # 3. Model attempting to cite other org's knowledge is deterministically rejected!

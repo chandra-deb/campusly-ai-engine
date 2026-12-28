@@ -583,7 +583,7 @@ async def test_migration_0004_to_0005_upgrade_constraints_and_non_destructive_do
                             "requested_by_user_id, requested_by_name, request_reason, "
                             "source_proposal_id, kind, title, summary, expires_at) "
                             "VALUES (:pid, 'u-pres-5', :conv, 12, 'member_request', "
-                            "'u-mem-1', 'Alice', 'Please approve', :src, "
+                            "'u-mem-1', 'Radha', 'Please approve', :src, "
                             "'publish_activity', 'Req', 'Summary', :now)"
                         ),
                         {

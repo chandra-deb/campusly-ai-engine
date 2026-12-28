@@ -34,7 +34,7 @@ Once intake enqueues runs into PostgreSQL, a multi-worker pool faces four queue 
 - On `message.redacted.v1`, `handle_redaction()` removes the recalled message from any pending run (marking single-message runs `done`) and soft-removes knowledge sourced from that message ([handler.py:159-170](../../src/campusly_ai/intake/handler.py#L159-L170), [queue.py:149-183](../../src/campusly_ai/execution/queue.py#L149-L183)).
 
 ### Trap 3 — Noisy chatter triggers and closed-loop bot spam
-In active student groups, 80%+ of messages are `"ok"`, `"thanks"`, `"+1"`, `"same"`, emoji, or peer-to-peer banter (`"@Tom are you coming?"`). Calling an LLM on every message wastes budget and creates false-positive interruptions; posting `"Answered by Chandra!"` every time a leader resolves an escalation adds double noise on top of Messaging's own notifications.
+In active student groups, 80%+ of messages are `"ok"`, `"thanks"`, `"+1"`, `"same"`, emoji, or peer-to-peer banter (`"@Vishnu are you coming?"`). Calling an LLM on every message wastes budget and creates false-positive interruptions; posting `"Answered by Chandra!"` every time a leader resolves an escalation adds double noise on top of Messaging's own notifications.
 
 **The M1 boundary:** `intake/triggers.py` ([triggers.py:118-199](../../src/campusly_ai/intake/triggers.py#L118-L199)) applies deterministic chatter-first rules before any LLM call:
 1. Redacted tombstones and `agent` senders are ignored unconditionally (preventing bot-to-bot loops).

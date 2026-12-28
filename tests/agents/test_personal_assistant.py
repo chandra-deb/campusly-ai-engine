@@ -564,14 +564,14 @@ async def test_volunteer_disambiguation_guard_and_bundled_event_day_proposal(
             StudentSearchItem(
                 student_id=88,
                 university_id="STU-2023-0012",
-                name="Rahim Ahmed",
+                name="Krishna Roy",
                 department="CST",
                 year=3,
             ),
             StudentSearchItem(
                 student_id=91,
                 university_id="STU-2022-0104",
-                name="Rahim Khan",
+                name="Krishna Murthi",
                 department="AI",
                 year=4,
             ),
@@ -599,11 +599,11 @@ async def test_volunteer_disambiguation_guard_and_bundled_event_day_proposal(
     async def _ambiguous_model_guess(
         _ctx: PersonalDmContext, tools: PersonalAssistantTools
     ) -> PersonalAssistantDecision:
-        # Model searches "Rahim" (2 matches!) and tries to silently guess student 88!
-        await tools.search_students("Rahim")
+        # Model searches "Krishna" (2 matches!) and tries to silently guess student 88!
+        await tools.search_students("Krishna")
         return PersonalAssistantDecision(
             mode="propose",
-            reply_text="Ready to assign Rahim and open a volunteer window.",
+            reply_text="Ready to assign Krishna Roy and open a volunteer window.",
             actions=bundle_actions,
         )
 
@@ -613,18 +613,18 @@ async def test_volunteer_disambiguation_guard_and_bundled_event_day_proposal(
         await tools.search_students("STU-2023-0012")
         return PersonalAssistantDecision(
             mode="propose",
-            reply_text="Ready to create Volunteer QR window (14:00–14:30) and assign Rahim Ahmed.",
+            reply_text="Ready to create Volunteer QR window (14:00–14:30) and assign Krishna Roy.",
             actions=bundle_actions,
         )
 
     gateway = FakeGateway(personal=[_ambiguous_model_guess, _disambiguated_bundle])
     deps, consumer, dm = await _setup_dm(settings, session_factory, fake_core, fake_msg, gateway)
 
-    # Turn 1: Ambiguous "Rahim" -> deterministic validator intercepts and returns clickable chips!
+    # Turn 1: Ambiguous "Krishna" -> deterministic validator intercepts and returns clickable chips!
     fake_msg.post(
         dm.conversation_id,
         "human:u-pres-1",
-        "Open a 2:00-2:30pm window and assign Rahim as volunteer.",
+        "Open a 2:00-2:30pm window and assign Krishna as volunteer.",
     )
     assert await tick(deps, now=T0, f8_consumer=consumer) == 1
 
@@ -633,12 +633,12 @@ async def test_volunteer_disambiguation_guard_and_bundled_event_day_proposal(
     assert msgs[-1].metadata["kind"] == "reply"
     assert msgs[-1].metadata["headline"] == "Which student?"
     labels = [s["label"] for s in msgs[-1].metadata["suggestions"]]
-    assert "Rahim Ahmed · STU-2023-0012 · CST" in labels
-    assert "Rahim Khan · STU-2022-0104 · AI" in labels
+    assert "Krishna Roy · STU-2023-0012 · CST" in labels
+    assert "Krishna Murthi · STU-2022-0104 · AI" in labels
     assert len(fake_core.validate_calls) == 0  # NEVER proposed or validated ambiguous guess!
 
     # Turn 2: Organizer taps chip -> unambiguous -> bundled 2-action proposal persists!
-    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Use Rahim Ahmed (STU-2023-0012)")
+    fake_msg.post(dm.conversation_id, "human:u-pres-1", "Use Krishna Roy (STU-2023-0012)")
     assert await tick(deps, now=T0 + timedelta(seconds=5), f8_consumer=consumer) == 1
 
     msgs = fake_msg.messages(dm.conversation_id)
@@ -1212,7 +1212,7 @@ async def test_proposal_retry_idempotency_clone_title_preservation_and_cross_org
 
 
 def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
-    """'Rahim' vs 'Rahim Ahmed' must stay ambiguous when organizer only typed 'assign Rahim'."""
+    """Krishna Roy vs Krishna Murthi stays ambiguous when organizer only typed "assign Krishna"."""
     from campusly_ai.agents.personal_validation import check_ambiguous_volunteer_selection
     from campusly_ai.messaging.models import ChatMessage
 
@@ -1220,14 +1220,14 @@ def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
         StudentSearchItem(
             student_id=88,
             university_id="STU-2023-0001",
-            name="Rahim",
+            name="Krishna Roy",
             department="CST",
             year=2,
         ),
         StudentSearchItem(
             student_id=91,
             university_id="STU-2023-0002",
-            name="Rahim Ahmed",
+            name="Krishna Murthi",
             department="AI",
             year=3,
         ),
@@ -1242,12 +1242,12 @@ def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
         id=uuid4(),
         seq=1,
         sender="human:u-pres-1",
-        text="Assign Rahim as volunteer",
+        text="Assign Krishna as volunteer",
         created_at=T0,
     )
     blocked = check_ambiguous_volunteer_selection(
         [action],
-        search_results_by_query={"Rahim": candidates},
+        search_results_by_query={"Krishna": candidates},
         user_messages=[msg],
         recent_messages=[],
     )
@@ -1255,12 +1255,12 @@ def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
     _, chips = blocked
     assert len(chips) == 2
 
-    # Explicitly naming "Rahim Ahmed" uniquely disambiguates student 91!
+    # Explicitly naming "Krishna Murthi" uniquely disambiguates student 91!
     msg_full = ChatMessage(
         id=uuid4(),
         seq=2,
         sender="human:u-pres-1",
-        text="Assign Rahim Ahmed as volunteer",
+        text="Assign Krishna Murthi as volunteer",
         created_at=T0,
     )
     action_full = AssignSessionVolunteersAction(
@@ -1272,7 +1272,7 @@ def test_prefix_name_volunteer_disambiguation_blocks_ambiguous_match() -> None:
     assert (
         check_ambiguous_volunteer_selection(
             [action_full],
-            search_results_by_query={"Rahim": candidates},
+            search_results_by_query={"Krishna": candidates},
             user_messages=[msg_full],
             recent_messages=[],
         )
@@ -1349,7 +1349,7 @@ async def test_personal_dm_prefetches_ongoing_today_activities_for_implicit_cont
         StudentSearchItem(
             student_id=88,
             university_id="20231012",
-            name="Sara Ahmed",
+            name="Sita",
             department="IET",
             year=3,
         )
@@ -1362,7 +1362,7 @@ async def test_personal_dm_prefetches_ongoing_today_activities_for_implicit_cont
         ctx: PersonalDmContext, tools: PersonalAssistantTools
     ) -> PersonalAssistantDecision:
         captured_contexts.append(ctx)
-        await tools.search_students("Sara")
+        await tools.search_students("Sita")
         return PersonalAssistantDecision(
             mode="propose",
             org_id=12,
@@ -1390,7 +1390,7 @@ async def test_personal_dm_prefetches_ongoing_today_activities_for_implicit_cont
     fake_msg.post(
         dm.conversation_id,
         "human:u-pres-1",
-        "Create a 30-minute attendance window and make Sara volunteer for this session.",
+        "Create a 30-minute attendance window and make Sita volunteer for this session.",
     )
     assert await tick(deps, now=T0, f8_consumer=consumer) == 1
     assert len(captured_contexts) == 1
@@ -1804,7 +1804,7 @@ def test_personal_prompt_renders_v3_identity_power_rules_and_display_title() -> 
     msg = ChatMessage(id=uuid4(), seq=1, sender="human:u-m1", text="Hello", created_at=T0)
     ctx = PersonalDmContext(
         owner_user_id="u-m1",
-        owner_name="Rahim",
+        owner_name="Krishna Roy",
         conversation_id=uuid4(),
         default_timezone="Asia/Shanghai",
         now_utc=T0,
@@ -1860,7 +1860,7 @@ async def test_activity_drafter_persona_draft_only_and_strict_tool_scoping(
         StudentSearchItem(
             student_id=88,
             university_id="STU-2023-0012",
-            name="Rahim Ahmed",
+            name="Krishna Roy",
             department="CST",
             year=3,
         )
@@ -1913,7 +1913,7 @@ async def test_activity_drafter_persona_draft_only_and_strict_tool_scoping(
     ) -> PersonalAssistantDecision:
         assert ctx.today_activities == []  # Skipped attendance prefetch cleanly
         # Forbidden read tools refused deterministically without calling Core!
-        sr = await tools.search_students("Rahim")
+        sr = await tools.search_students("Krishna")
         assert sr.results == [] and sr.total == 0
         org_rep = await tools.get_org_attendance_report(12, session_date=date(2026, 12, 23))
         assert org_rep.reports == []
@@ -1980,7 +1980,7 @@ async def test_activity_drafter_persona_draft_only_and_strict_tool_scoping(
         fake_msg,
         gateway,
         user_id="u-drafter",
-        name="Lin",
+        name="Shiva",
         organizations=[drafter_org],
     )
 
@@ -2070,7 +2070,7 @@ async def test_event_ops_persona_reports_volunteers_and_blocks_activity_mutation
         StudentSearchItem(
             student_id=88,
             university_id="STU-2023-0012",
-            name="Rahim Ahmed",
+            name="Krishna Roy",
             department="CST",
             year=3,
         )
@@ -2115,11 +2115,11 @@ async def test_event_ops_persona_reports_volunteers_and_blocks_activity_mutation
         assert len(ctx.today_activities) == 1
         rep = await tools.get_activity_attendance_report(101)
         assert rep is not None and rep.activity_id == 101
-        sr = await tools.search_students("Rahim")
+        sr = await tools.search_students("Krishna")
         assert sr.total == 1 and sr.results[0].student_id == 88
         return PersonalAssistantDecision(
             mode="propose",
-            reply_text="Ready to open Volunteer QR window and assign Rahim Ahmed.",
+            reply_text="Ready to open Volunteer QR window and assign Krishna Roy.",
             actions=bundle_ops,
         )
 
@@ -2169,7 +2169,7 @@ async def test_event_ops_persona_reports_volunteers_and_blocks_activity_mutation
         fake_msg,
         gateway,
         user_id="u-ops",
-        name="Tariq",
+        name="Indra",
         organizations=[event_ops_org],
     )
 
@@ -2177,7 +2177,7 @@ async def test_event_ops_persona_reports_volunteers_and_blocks_activity_mutation
     fake_msg.post(
         dm.conversation_id,
         "human:u-ops",
-        "Open a 30-min Volunteer QR window and assign Rahim Ahmed.",
+        "Open a 30-min Volunteer QR window and assign Krishna Roy.",
     )
     assert await tick(deps, now=T0, f8_consumer=consumer) == 1
     msgs = fake_msg.messages(dm.conversation_id)
@@ -2219,7 +2219,7 @@ async def test_applications_reviewer_persona_search_and_read_skips_attendance_an
         StudentSearchItem(
             student_id=88,
             university_id="STU-2023-0012",
-            name="Rahim Ahmed",
+            name="Krishna Roy",
             department="CST",
             year=3,
         )
@@ -2247,7 +2247,7 @@ async def test_applications_reviewer_persona_search_and_read_skips_attendance_an
         assert len(acts.activities) == 1 and acts.activities[0].id == 101
         detail = await tools.get_activity_detail(101)
         assert detail is not None and detail.title == "Python Lab"
-        sr = await tools.search_students("Rahim")
+        sr = await tools.search_students("Krishna")
         assert sr.total == 1 and sr.results[0].university_id == "STU-2023-0012"
         # Attendance report tools refused deterministically without calling Core
         assert (
@@ -2257,7 +2257,7 @@ async def test_applications_reviewer_persona_search_and_read_skips_attendance_an
         return PersonalAssistantDecision(
             mode="reply",
             headline="Activity info",
-            reply_text="Found Python Lab and student Rahim Ahmed.",
+            reply_text="Found Python Lab and student Krishna Roy.",
         )
 
     gateway = FakeGateway(
@@ -2284,11 +2284,11 @@ async def test_applications_reviewer_persona_search_and_read_skips_attendance_an
         fake_msg,
         gateway,
         user_id="u-rev",
-        name="Maya",
+        name="Parvati",
         organizations=[reviewer_org],
     )
 
-    fake_msg.post(dm.conversation_id, "human:u-rev", "Look up Python Lab and Rahim.")
+    fake_msg.post(dm.conversation_id, "human:u-rev", "Look up Python Lab and Krishna Roy.")
     assert await tick(deps, now=T0, f8_consumer=consumer) == 1
     called_paths = [p for p, _ in fake_core.recorded_scopes]
     assert "/ai-tools/v2/students/search" in called_paths
@@ -2457,7 +2457,7 @@ async def test_multi_org_member_strict_per_org_power_isolation(
         fake_msg,
         gateway,
         user_id="u-multi",
-        name="Nadia",
+        name="Durga",
         organizations=orgs,
     )
 
@@ -2544,7 +2544,7 @@ async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403
 
         fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
             user_id="u-rev-test",
-            name="Sam",
+            name="Chandra Deb",
             eligible=True,
             is_admin=False,
             default_timezone="Asia/Shanghai",
@@ -2580,7 +2580,7 @@ async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403
     ) -> PersonalAssistantDecision:
         fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
             user_id="u-rev-test",
-            name="Sam",
+            name="Chandra Deb",
             eligible=True,
             is_admin=False,
             default_timezone="Asia/Shanghai",
@@ -2616,7 +2616,7 @@ async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403
         fake_msg,
         gateway,
         user_id="u-rev-test",
-        name="Sam",
+        name="Chandra Deb",
         organizations=[ops_org],
     )
 
@@ -2637,7 +2637,7 @@ async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403
     # Core returns 403 -> _dispatch_decision rechecks user_context -> names attendance.manage!
     fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
         user_id="u-rev-test",
-        name="Sam",
+        name="Chandra Deb",
         eligible=True,
         is_admin=False,
         default_timezone="Asia/Shanghai",
@@ -2657,7 +2657,7 @@ async def test_partial_power_revocation_vs_full_dm_revocation_and_credential_403
     # AND invalidates cached token immediately!
     fake_core.organizer_contexts["u-rev-test"] = OrganizerContext(
         user_id="u-rev-test",
-        name="Sam",
+        name="Chandra Deb",
         eligible=False,
         is_admin=False,
         default_timezone="Asia/Shanghai",
@@ -2782,7 +2782,7 @@ async def test_prefetch_permission_denied_distinguishes_full_vs_partial_revocati
             if mode["scenario"] == "full_revoke":
                 fake_core.organizer_contexts["u-pref"] = OrganizerContext(
                     user_id="u-pref",
-                    name="Tariq",
+                    name="Indra",
                     eligible=False,
                     is_admin=False,
                     default_timezone="Asia/Shanghai",
@@ -2795,7 +2795,7 @@ async def test_prefetch_permission_denied_distinguishes_full_vs_partial_revocati
             if mode["scenario"] == "partial_revoke":
                 fake_core.organizer_contexts["u-pref"] = OrganizerContext(
                     user_id="u-pref",
-                    name="Tariq",
+                    name="Indra",
                     eligible=True,
                     is_admin=False,
                     default_timezone="Asia/Shanghai",
@@ -2845,7 +2845,7 @@ async def test_prefetch_permission_denied_distinguishes_full_vs_partial_revocati
         fake_msg,
         gateway,
         user_id="u-pref",
-        name="Tariq",
+        name="Indra",
         organizations=[ops_org],
     )
 
@@ -2865,7 +2865,7 @@ async def test_prefetch_permission_denied_distinguishes_full_vs_partial_revocati
     prefetch_report_calls = 0
     fake_core.organizer_contexts["u-pref"] = OrganizerContext(
         user_id="u-pref",
-        name="Tariq",
+        name="Indra",
         eligible=True,
         is_admin=False,
         default_timezone="Asia/Shanghai",

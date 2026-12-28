@@ -239,7 +239,7 @@ Authentication: `Authorization: Bearer <AI->Core Ed25519 JWT>` (`aud: campusly-c
         {
           "student_id": 88,
           "university_id": "STU-2023-0012",
-          "name": "Rahim Ahmed",
+          "name": "Krishna Roy",
           "is_active": true,
           "is_on_shift": true,
           "total_scans": 24
@@ -267,12 +267,12 @@ Authentication: `Authorization: Bearer <AI->Core Ed25519 JWT>` (`aud: campusly-c
   Wraps Core's `VolunteerService.search_students` across all university students:
 ```json
 {
-  "query": "Rahim",
+  "query": "Krishna",
   "results": [
     {
       "student_id": 88,
       "university_id": "STU-2023-0012",
-      "name": "Rahim Ahmed",
+      "name": "Krishna Roy",
       "department": "CST",
       "year": 3
     }
@@ -303,7 +303,7 @@ Authentication: `Authorization: Bearer <AI->Core Ed25519 JWT>` (`aud: campusly-c
   "hydrated_entities": {
     "activities": [{"id": 101, "title": "Python Workshop", "status": "PUBLISHED"}],
     "sessions": [{"id": 501, "activity_id": 101, "session_number": 1, "session_date": "2026-12-23", "start_time": "2026-12-23T06:00:00Z", "end_time": "2026-12-23T09:00:00Z", "location": "Engineering Hall B201"}],
-    "students": [{"student_id": 88, "university_id": "STU-2023-0012", "name": "Rahim Ahmed", "department": "CST", "year": 3}]
+    "students": [{"student_id": 88, "university_id": "STU-2023-0012", "name": "Krishna Roy", "department": "CST", "year": 3}]
   }
 }
 ```

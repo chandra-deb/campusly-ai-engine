@@ -60,7 +60,7 @@ async def test_core_client_methods_and_narrow_scopes() -> None:
         PublicActivity(id=102, org_id="org-cess", title="Draft Activity", status="DRAFT"),
         published=False,
     )
-    fake.names["u-student"] = "Aisha"
+    fake.names["u-student"] = "Radha"
 
     grp = await client.group_context("grp-1")
     assert grp is not None and grp.org_id == "org-cess"
@@ -73,7 +73,7 @@ async def test_core_client_methods_and_narrow_scopes() -> None:
     assert [a.id for a in found] == [101]
 
     names = await client.user_names(["u-chandra", "u-student", "u-missing"])
-    assert names == {"u-chandra": "Chandra", "u-student": "Aisha"}
+    assert names == {"u-chandra": "Chandra", "u-student": "Radha"}
 
     await client.notify_leaders(
         "grp-1",

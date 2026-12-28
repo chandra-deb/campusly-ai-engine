@@ -88,14 +88,14 @@ Both `GET /api/messaging/assistant/proposals/{proposal_id}` and `POST /api/messa
       {
         "student_id": 88,
         "university_id": "STU-2023-0012",
-        "name": "Rahim Ahmed",
+        "name": "Krishna Roy",
         "department": "CST",
         "year": 3
       },
       {
         "student_id": 92,
         "university_id": "STU-2023-0041",
-        "name": "Sara Khan",
+        "name": "Sita",
         "department": "CST",
         "year": 2
       }
@@ -138,7 +138,7 @@ Both `GET /api/messaging/assistant/proposals/{proposal_id}` and `POST /api/messa
       {
         "student_id": 88,
         "university_id": "STU-2023-0012",
-        "name": "Rahim Ahmed",
+        "name": "Krishna Roy",
         "department": "CST",
         "year": 3
       }
@@ -271,7 +271,7 @@ On the backend, `hydrated_entities` is served straight from the persisted revisi
 
 Add/update unit tests in `src/modules/chat/tests/personal-assistant.test.mjs`:
 
-- [ ] **Canonical `assign_session_volunteers` + `create_attendance_window` bundle:** actions contain only canonical IDs (`activity_id`, `session_id`, `student_ids`), and top-level `hydrated_entities` renders `Code Sprint 2026 · Session 1` on the window row and `Rahim Ahmed · STU-2023-0012 · CST` on the volunteer row with no duplicate rows.
+- [ ] **Canonical `assign_session_volunteers` + `create_attendance_window` bundle:** actions contain only canonical IDs (`activity_id`, `session_id`, `student_ids`), and top-level `hydrated_entities` renders `Code Sprint 2026 · Session 1` on the window row and `Krishna Roy · STU-2023-0012 · CST` on the volunteer row with no duplicate rows.
 - [ ] **Canonical `remove_session_volunteer`:** renders `Name · University ID · Department` and `Session <N>` from `hydrated_entities` (and falls back cleanly to `Student #<id>` / `Session #<id>` when `hydrated_entities` is absent or empty).
 - [ ] **Missing/empty `hydrated_entities` resilience:** `hydrated_entities: null`, `undefined`, or `{ activities: [], sessions: [], students: [] }` renders fallback `Student #<id>` / `Activity #<id>` without throwing.
 - [ ] **Mock parity:** `buildPersonalVolunteerBundleProposal` emits strictly canonical action keys (no `volunteers`, `students`, `activity_title`, `session_number` inside `actions[]`) + populated `hydrated_entities`.

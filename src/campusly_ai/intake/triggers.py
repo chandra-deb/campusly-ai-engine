@@ -187,7 +187,7 @@ def classify(
     if mode == "mention_only":
         return Classification(triggers=frozenset())
 
-    # 9. Ignore messages directed at non-leader human peers (e.g. "@Tom are you coming?")
+    # 9. Ignore messages directed at non-leader human peers (e.g. "@Vishnu are you coming?")
     mentioned_human_subs = {m.split(":", 1)[1] for m in msg.mentions if m.startswith("human:")}
     mentions_leader = bool(mentioned_human_subs & leader_subs)
     mentions_non_leader_peer = bool(mentioned_human_subs - leader_subs)

@@ -506,12 +506,12 @@ Group assistant messages continue using `v: 1` (Section 3, unchanged). Personal 
   "v": 2,
   "kind": "reply",
   "headline": "Which student?",
-  "body": "I found 2 students named Rahim. Tap one to assign as volunteer:",
+  "body": "I found 2 students matching Krishna. Tap one to assign as volunteer:",
   "activityId": 101,
   "proposalId": null,
   "suggestions": [
-    {"label": "Rahim Ahmed · STU-2023-0012 · CST", "message": "Use Rahim Ahmed (STU-2023-0012)"},
-    {"label": "Rahim Khan · STU-2022-0104 · AI", "message": "Use Rahim Khan (STU-2022-0104)"}
+    {"label": "Krishna Roy · STU-2023-0012 · CST", "message": "Use Krishna Roy (STU-2023-0012)"},
+    {"label": "Krishna Murthi · STU-2022-0104 · AI", "message": "Use Krishna Murthi (STU-2022-0104)"}
   ]
 }
 ```
@@ -622,11 +622,11 @@ Extends §5 for [V3-M2 Command Center](core-command-center-v3-m2.md) with one ap
   "org_id": 12,
   "org_name": "CESS",
   "requested_by_user_id": "u-member-1",
-  "requested_by_name": "Rahim Ahmed",
+  "requested_by_name": "Krishna Roy",
   "request_reason": "Draft is ready for Friday's workshop.",
   "kind": "publish_activity",
   "title": "Publish Python Workshop",
-  "summary": "Rahim Ahmed requested to publish Python Workshop (1 session · Fri 14:00 · B201)",
+  "summary": "Krishna Roy requested to publish Python Workshop (1 session · Fri 14:00 · B201)",
   "actions": [
     {
       "type": "publish_activity",

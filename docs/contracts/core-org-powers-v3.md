@@ -224,7 +224,7 @@ Auth: normal Campusly user session JWT via `get_current_user` (never `require_st
     {
       "student_id": 42,
       "university_id": "STU-2023-0042",
-      "name": "Sarah Lin",
+      "name": "Gauri",
       "assigned_by_user_id": "u-pres-1",
       "assigned_at": "2026-12-20T08:00:00Z"
     }
@@ -233,7 +233,7 @@ Auth: normal Campusly user session JWT via `get_current_user` (never `require_st
     {
       "student_id": 88,
       "university_id": "STU-2023-0012",
-      "name": "Rahim Ahmed",
+      "name": "Krishna Roy",
       "department": "CST",
       "year": 3,
       "display_title": "Event Ops Lead",
@@ -350,7 +350,7 @@ Auth: normal Campusly user session JWT via `get_current_user` (never `require_st
     {
       "id": 401,
       "student_id": 88,
-      "student_name": "Rahim Ahmed",
+      "student_name": "Krishna Roy",
       "university_id": "STU-2023-0012",
       "power": "attendance.manage",
       "granted_by_user_id": "u-pres-1",

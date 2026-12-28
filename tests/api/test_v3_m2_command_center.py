@@ -597,11 +597,11 @@ async def test_member_request_concurrency_cap_inbound_card_dual_dm_decline_and_d
             "org_id": 12,
             "org_name": "CESS",
             "requested_by_user_id": "u-mem-1",
-            "requested_by_name": "Alice Drafter",
+            "requested_by_name": "Radha Drafter",
             "request_reason": "Ready to publish workshop",
             "kind": "publish_activity",
             "title": f"Publish Workshop {act_id}",
-            "summary": f"Alice requested publishing Workshop {act_id}.",
+            "summary": f"Radha requested publishing Workshop {act_id}.",
             "actions": [
                 {
                     "type": "publish_activity",
@@ -645,7 +645,7 @@ async def test_member_request_concurrency_cap_inbound_card_dual_dm_decline_and_d
         assert r_c1.status_code == 201, r_c1.text
         p2_approve_id = r_c1.json()["proposal_id"]
         assert r_c1.json()["origin"] == "member_request"
-        assert r_c1.json()["requested_by_name"] == "Alice Drafter"
+        assert r_c1.json()["requested_by_name"] == "Radha Drafter"
 
         r_c1_replay = await client.post(
             "/v1/proposals/member-request",
@@ -709,7 +709,7 @@ async def test_member_request_concurrency_cap_inbound_card_dual_dm_decline_and_d
         assert card_meta is not None
         assert card_meta["kind"] == "proposal"
         assert card_meta["origin"] == "member_request"
-        assert card_meta["requestedByName"] == "Alice Drafter"
+        assert card_meta["requestedByName"] == "Radha Drafter"
         assert card_meta["proposalId"] == p2_approve_id
 
         # 5. President APPROVES p2_approve_id with follow_up_suggestions -> Dual-DM confirmations!

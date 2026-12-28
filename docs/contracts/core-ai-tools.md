@@ -94,7 +94,7 @@ All responses MUST conform strictly to the field allowlists below. `campusly-ai-
 ### 5. `POST /ai-tools/v1/users/names`
 - **Scope:** `users:names`
 - **Body (`extra="forbid"`):** `{"subs": ["u-1", "u-2"]}` (max 100 items, each `<= 128` chars).
-- **Response `200`:** `{"names": {"u-1": "Chandra", "u-2": "Lin"}}` (active users' `users.name` only; never emails, student IDs, or roles).
+- **Response `200`:** `{"names": {"u-1": "Chandra", "u-2": "Shiva"}}` (active users' `users.name` only; never emails, student IDs, or roles).
 
 ### 6. `POST /ai-tools/v1/groups/{group_id}/notify-leaders`
 - **Scope:** `leaders:notify`

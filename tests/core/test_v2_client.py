@@ -159,7 +159,7 @@ def _seed_fake_core() -> FakeCore:
         StudentSearchItem(
             student_id=88,
             university_id="STU-2023-0012",
-            name="Rahim Ahmed",
+            name="Krishna Roy",
             department="CST",
             year=3,
         )
@@ -188,7 +188,7 @@ async def test_all_seven_v2_endpoints_scopes_and_actor_header() -> None:
     )
     assert len(org_rep.reports) == 1 and org_rep.reports[0].activity_id == 101
 
-    students = await client.search_students("Rahim", actor_id="u-pres-1")
+    students = await client.search_students("Krishna", actor_id="u-pres-1")
     assert students.total == 1 and students.results[0].university_id == "STU-2023-0012"
 
     val = await client.validate_proposal(
@@ -407,7 +407,7 @@ async def test_v3_member_role_display_title_extra_forbid_and_user_context_actor_
     fake.add_organizer(
         OrganizerContext(
             user_id="u-member-1",
-            name="Rahim Ahmed",
+            name="Krishna Roy",
             eligible=True,
             is_admin=False,
             default_timezone="Asia/Shanghai",

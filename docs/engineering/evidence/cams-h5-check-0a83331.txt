@@ -370,7 +370,7 @@ If this is a native custom element, make sure to exclude it from component resol
 ✔ cancelling a proposal records cancelled without a variant and rejects stale revisions (3.336886ms)
 ✔ fuzzy clone posts a create_activity_bundle with cloned_from and overridden fields (9.031268ms)
 ✔ attendance report returns four metric tiles and follow-up chips (5.290898ms)
-✔ ambiguous Rahim disambiguates first, then a chip tap builds a bundled volunteer window (6.112353ms)
+✔ ambiguous Raam disambiguates first, then a chip tap builds a bundled volunteer window (6.112353ms)
 ✔ edge fixtures cover superseded, cancelled, expired, failed, draft-only and 403 states (6.70957ms)
 ✔ mock scenario builders are pure and exported for fixtures (0.950567ms)
 [Vue warn]: Failed to resolve component: up-icon

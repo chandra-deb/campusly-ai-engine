@@ -124,7 +124,7 @@ async def test_question_loop_end_to_end_on_f8(
             status="PUBLISHED",
         )
     )
-    fake_core.names.update({"u1": "Aisha", "u2": "Rohan"})
+    fake_core.names.update({"u1": "Radha", "u2": "Arjun"})
 
     gw = FakeGateway(
         answers=[

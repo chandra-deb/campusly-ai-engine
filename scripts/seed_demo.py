@@ -5,8 +5,8 @@ Works identically on a local 4-repo Docker stack OR a remote/cloud deployment:
   - Resets demo/runtime state across Core Postgres, AI Engine Postgres, Messaging Postgres,
     and Core Redis when `--reset` is passed (preserving all schema migrations).
   - Registers 21 sanitized fictional accounts through Core's real `/api/auth/register` API
-    (1 CESS President + 20 students including two students named "Rahim" for deterministic
-    volunteer disambiguation and one unambiguous "Sara").
+    (1 CESS President + 20 students including two students named "Raam" for deterministic
+    volunteer disambiguation and one unambiguous "Sita").
   - Seeds one clean organization (`Computer Engineering Student Society (CESS)`), one
     historical completed activity (`Fall Code Sprint 2026`), and one ongoing 2-day event
     (`AI & Python Bootcamp`) whose Day-1 session has 16/20 (80%) attendance and whose Day-2
@@ -67,31 +67,31 @@ class DemoUser:
 
 
 # 100% fictional, sanitized 12-digit NUIST-format student IDs (inferred as BACHELOR/MASTER).
-PRESIDENT = DemoUser("202383000001", "Lin Wei", "CST", 3, "president")
-PRIMARY_STUDENT = DemoUser("202383000002", "Ayesha Rahman", "CST", 3, "student")
+PRESIDENT = DemoUser("202383000001", "Shiva", "CST", 3, "president")
+PRIMARY_STUDENT = DemoUser("202383000002", "Arjun", "CST", 3, "student")
 COHORT_STUDENTS: list[DemoUser] = [
     PRIMARY_STUDENT,
-    DemoUser("202383000003", "Daniel Mensah", "AI", 3),
-    DemoUser("202383000004", "Fatima Al-Mansoor", "CST", 2),
-    DemoUser("202383000005", "Chen Hao", "EIE", 3),
-    DemoUser("202383000006", "Nadia Kowalski", "IET", 2),
-    DemoUser("202383000007", "Omar Farooq", "AI", 4),
-    # Intentional pair sharing first name "Rahim" -> triggers deterministic disambiguation chips!
-    DemoUser("202383000008", "Rahim Uddin", "CST", 3, "volunteer_target"),
-    DemoUser("202383000009", "Mei Ling", "EIE", 2),
-    DemoUser("202383000010", "Samuel Osei", "CST", 3),
-    DemoUser("202383000011", "Hana Tanaka", "AI", 2),
+    DemoUser("202383000003", "Ganesh", "AI", 3),
+    DemoUser("202383000004", "Lakshmi", "CST", 2),
+    DemoUser("202383000005", "Vishnu", "EIE", 3),
+    DemoUser("202383000006", "Parvati", "IET", 2),
+    DemoUser("202383000007", "Hanuman", "AI", 4),
+    # Intentional pair sharing first name "Raam" -> triggers deterministic disambiguation chips!
+    DemoUser("202383000008", "Raam", "CST", 3, "volunteer_target"),
+    DemoUser("202383000009", "Saraswati", "EIE", 2),
+    DemoUser("202383000010", "Kartikeya", "CST", 3),
+    DemoUser("202383000011", "Durga", "AI", 2),
     # Unambiguous volunteer match!
-    DemoUser("202383000012", "Sara Ahmed", "IET", 3, "volunteer_target"),
-    DemoUser("202383000013", "Tariq Al-Zahrani", "CST", 4),
-    DemoUser("202383000014", "Priya Nair", "AI", 3),
-    DemoUser("202383000015", "Lucas Silva", "EIE", 3),
-    DemoUser("202383000016", "Amina Yusuf", "IET", 2),
-    DemoUser("202383000017", "Wang Ming", "CST", 2),
-    DemoUser("202383000018", "Elena Petrova", "AI", 3),
-    DemoUser("202383000019", "Rahim Hassan", "AI", 2, "volunteer_target"),
-    DemoUser("202383000020", "David Kim", "CST", 3),
-    DemoUser("202383000021", "Zainab Malik", "IET", 4),
+    DemoUser("202383000012", "Sita", "IET", 3, "volunteer_target"),
+    DemoUser("202383000013", "Indra", "CST", 4),
+    DemoUser("202383000014", "Radha", "AI", 3),
+    DemoUser("202383000015", "Surya", "EIE", 3),
+    DemoUser("202383000016", "Yamuna", "IET", 2),
+    DemoUser("202383000017", "Chandra Deb", "CST", 2),
+    DemoUser("202383000018", "Kali", "AI", 3),
+    DemoUser("202383000019", "Raam Chandra", "AI", 2, "volunteer_target"),
+    DemoUser("202383000020", "Ravan", "CST", 3),
+    DemoUser("202383000021", "Siddhartha", "IET", 4),
 ]
 ALL_USERS: list[DemoUser] = [PRESIDENT, *COHORT_STUDENTS]
 
@@ -349,8 +349,8 @@ def _register_and_login_all(
     key_ids = {
         PRESIDENT.student_id,
         PRIMARY_STUDENT.student_id,
-        "202383000008",  # Rahim Uddin
-        "202383000012",  # Sara Ahmed
+        "202383000008",  # Raam
+        "202383000012",  # Sita
     }
     for u in ALL_USERS:
         r = client.post(
@@ -432,7 +432,7 @@ async def _seed_core_domain_data(
                 pres["user_id"],
             )
 
-            # 3. Assign Lin Wei as active PRESIDENT (real, not acting)
+            # 3. Assign Shiva as active PRESIDENT (real, not acting)
             existing_role = await conn.fetchval(
                 """
                 SELECT id FROM organization_roles
@@ -674,7 +674,7 @@ def _provision_messaging_and_assistants(
         inv_resp.raise_for_status()
         invite_code = inv_resp.json()["code"]
 
-    # 2. Join primary student + Rahim Uddin + Sara Ahmed into the activity group via real invite
+    # 2. Join primary student + Raam + Sita into the activity group via real invite
     for sid in (PRIMARY_STUDENT.student_id, "202383000008", "202383000012"):
         hdr = {"Authorization": f"Bearer {tokens[sid]['access_token']}"}
         red = client.post(f"{cams_api_url}/messaging/invites/{invite_code}/redeem", headers=hdr)
@@ -683,7 +683,7 @@ def _provision_messaging_and_assistants(
                 f"Failed to redeem invite for {sid}: HTTP {red.status_code} {red.text[:300]}"
             )
 
-    # 3. Provision 1:1 DM between Student (Ayesha) and President (Lin Wei) for Act 4 Draft reply
+    # 3. Provision 1:1 DM between Student (Arjun) and President (Shiva) for Act 4 Draft reply
     dm_resp = client.post(
         f"{cams_api_url}/messaging/dms",
         headers=stu_hdr,
@@ -738,10 +738,8 @@ def _print_cheat_sheet(summary: dict[str, Any]) -> None:
         f"Session 2 (id={summary['bootcamp_session_2_id']}) "
         f"{summary['session_2_start_local']} -> {summary['session_2_end_local']}"
     )
-    print(
-        "Volunteer Pair      : Rahim Uddin (202383000008 · CST) vs Rahim Hassan (202383000019 · AI)"
-    )
-    print("Unambiguous Vol.    : Sara Ahmed (202383000012 · IET)")
+    print("Volunteer Pair      : Raam (202383000008 · CST) vs Raam Chandra (202383000019 · AI)")
+    print("Unambiguous Vol.    : Sita (202383000012 · IET)")
     print("-" * 72)
     print("GOLDEN PROMPTS (4-ACT LINEAR FLOW):")
     print(
@@ -756,15 +754,15 @@ def _print_cheat_sheet(summary: dict[str, Any]) -> None:
     print("  [Act 1 - Card Tap]    Click 'Create & Publish' -> glance at 'Open Activity'")
     print('  [Act 2 - Personal DM] "Show me today\'s attendance report."')
     print(
-        '  [Act 2 - Personal DM] "Create a 30-minute attendance window right now and make Rahim '
-        'and Sara volunteers for this session."'
+        '  [Act 2 - Personal DM] "Create a 30-minute attendance window right now and make Raam '
+        'and Sita volunteers for this session."'
     )
-    print("  [Act 2 - Disambig.]   Click 'Rahim Uddin · 202383000008 · CST' -> Click 'Approve'")
+    print("  [Act 2 - Disambig.]   Click 'Raam · 202383000008 · CST' -> Click 'Approve'")
     print('  [Act 3 - Student Grp] "Where is today\'s session held and what time does it end?"')
     print('  [Act 3 - Student Grp] "Do we need to bring our own laptops with Python installed?"')
     print('  [Act 3 - Pres. Grp]   "Yes, please bring a laptop with Python 3.12 installed."')
     print(
-        "  [Act 4 - Student DM]  \"Hey Lin Wei! Quick question — where is today's AI & Python "
+        "  [Act 4 - Student DM]  \"Hey Shiva! Quick question — where is today's AI & Python "
         'Bootcamp session and do we need to bring laptops?"'
     )
     print("  [Act 4 - Pres. DM]    Tap 'Draft reply' -> review grounded draft -> Send!")

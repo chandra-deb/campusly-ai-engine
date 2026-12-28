@@ -96,7 +96,7 @@ def _msg(
         ),
         (
             "mentions_non_leader_peer_ignored",
-            _msg("human:u1", "@Tom are you coming?", mentions=["human:tom"]),
+            _msg("human:u1", "@Vishnu are you coming?", mentions=["human:vishnu"]),
             "auto",
             True,
             frozenset(),

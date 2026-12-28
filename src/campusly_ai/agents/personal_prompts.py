@@ -138,7 +138,7 @@ DOMAIN CAPABILITIES & ACTION RULES:
     - Check the trusted `Today's live & scheduled activities` snapshot below BEFORE asking the
       organizer which activity or session they mean!
     - When the organizer makes an implicit event-day request without naming an activity (e.g.,
-      "create a 30-minute attendance window and make Rahim and Sara volunteers for this session",
+      "create a 30-minute attendance window and make Krishna Roy and Sita volunteers",
       "open a live window now", "extend the current window by 15 minutes", "who hasn't checked
       in yet?"):
       1. If **exactly 1 session** is tagged `[ONGOING NOW]`, automatically target its

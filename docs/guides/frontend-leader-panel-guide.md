@@ -195,7 +195,7 @@ All paths below are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), extending `
             "source_kind": "chat",
             "source_message_id": "550e8400-e29b-41d4-a716-446655440004",
             "source_seq": 8,
-            "author_sub": "u-alice",
+            "author_sub": "u-radha",
             "stated_at": "2026-12-22T09:00:00Z"
           },
           {
@@ -210,7 +210,7 @@ All paths below are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), extending `
             "source_kind": "chat",
             "source_message_id": null,
             "source_seq": null,
-            "author_sub": "u-bob",
+            "author_sub": "u-krishna",
             "stated_at": "2026-12-22T09:30:00Z"
           }
         ],
@@ -218,7 +218,7 @@ All paths below are relative to `API_CONFIG.BASE_URL` (e.g. `/api`), extending `
           "summary": "Room B201 vs Main Auditorium A101",
           "leader_quote": "Main Auditorium A101",
           "leader_message_id": "550e8400-e29b-41d4-a716-446655440011",
-          "leader_name": "Bob",
+          "leader_name": "Krishna Roy",
           "core_field": null,
           "core_value": null
         },

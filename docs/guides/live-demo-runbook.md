@@ -95,18 +95,18 @@ All 21 accounts are 100% fictional (`DemoPass123!` default; override via `DEMO_A
 
 | Role | Name | Student ID (Login) | Email | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **Org President** | **Lin Wei** | `202383000001` | `202383000001@nuist.edu.cn` | Active `PRESIDENT` of **CESS** (1 org → silent auto-select). Main organizer window. |
-| **Regular Student** | **Ayesha Rahman** | `202383000002` | `202383000002@nuist.edu.cn` | Registered student (no Personal Assistant access → RBAC proof). Secondary window. |
-| **Volunteer #1 ("Rahim")** | **Rahim Uddin** | `202383000008` | `202383000008@nuist.edu.cn` | First Rahim (CST) — triggers deterministic volunteer disambiguation chips. |
-| **Volunteer #2 ("Rahim")** | **Rahim Hassan** | `202383000019` | `202383000019@nuist.edu.cn` | Second Rahim (AI) — ensures AI never guesses the wrong volunteer. |
-| **Volunteer #3 ("Sara")** | **Sara Ahmed** | `202383000012` | `202383000012@nuist.edu.cn` | Unambiguous volunteer match (IET). |
+| **Org President** | **Shiva** | `202383000001` | `202383000001@nuist.edu.cn` | Active `PRESIDENT` of **CESS** (1 org → silent auto-select). Main organizer window. |
+| **Regular Student** | **Arjun** | `202383000002` | `202383000002@nuist.edu.cn` | Registered student (no Personal Assistant access → RBAC proof). Secondary window. |
+| **Volunteer #1 ("Raam")** | **Raam** | `202383000008` | `202383000008@nuist.edu.cn` | First Raam (CST) — triggers deterministic volunteer disambiguation chips. |
+| **Volunteer #2 ("Raam")** | **Raam Chandra** | `202383000019` | `202383000019@nuist.edu.cn` | Second Raam (AI) — ensures AI never guesses the wrong volunteer. |
+| **Volunteer #3 ("Sita")** | **Sita** | `202383000012` | `202383000012@nuist.edu.cn` | Unambiguous volunteer match (IET). |
 | **Cohort (16 more)** | `202383000003`–`202383000021` | — | — | 20 total registered students in `AI & Python Bootcamp`. |
 
 **Seeded Activities (CESS):**
 1. **`AI & Python Bootcamp` (`ACTIVE` — happening NOW):**
    - **Session 1 (Yesterday, `COMPLETED`):** `STATIC_QR` attendance window with **16/20 checked in (80%)**.
    - **Session 2 (Today, `ONGOING NOW`, Engineering Hall B201):** 0 attendance windows, 0 volunteers → unambiguous target for implicit *"this session"* commands.
-   - Pre-linked V1 AI-assisted Group Chat (`AI & Python Bootcamp`, mode `auto`) with `Lin Wei`, `Ayesha Rahman`, `Rahim Uddin`, and `Sara Ahmed` joined.
+   - Pre-linked V1 AI-assisted Group Chat (`AI & Python Bootcamp`, mode `auto`) with `Shiva`, `Arjun`, `Raam`, and `Sita` joined.
 2. **`Fall Code Sprint 2026` (`COMPLETED` — last month):** Historical competition supporting fuzzy cloning if asked in Q&A.
 3. **Open slot for Live Creation:** **`Cloud & Docker Workshop`** is created, refined, and published live during Act 1.
 
@@ -114,7 +114,7 @@ All 21 accounts are 100% fictional (`DemoPass123!` default; override via `DEMO_A
 
 ## 3. Locked 4-Act Linear Walkthrough (~5.5 Minutes)
 
-Keep two browser windows (or profiles): **Window A = Lin Wei (President)**, **Window B = Ayesha Rahman (Student)**.
+Keep two browser windows (or profiles): **Window A = Shiva (President)**, **Window B = Arjun (Student)**.
 
 ### Act 1 — Conversational Activity Creation, Revision Diff & Atomic Publish (V2)
 *(Window A → Chat Inbox → Pinned **Personal Assistant**)*
@@ -134,12 +134,12 @@ Keep two browser windows (or profiles): **Window A = Lin Wei (President)**, **Wi
    > `Show me today's attendance report.`
    - **Expected:** Structured **Report Card** for **`AI & Python Bootcamp`** (`20 registered`, Session 1 `16/20 · 80%`, Session 2 live).
 5. **Prompt 4 (Implicit Context — NO Activity Name Needed!):**
-   > `Create a 30-minute attendance window right now and make Rahim and Sara volunteers for this session.`
-   - **Expected:** AI automatically infers ongoing **`AI & Python Bootcamp` (Session 2)** from its trusted live-session context → detects **two Rahims** → refuses to guess and displays clickable disambiguation chips!
-6. **Action:** Tap **`Rahim Uddin · 202383000008 · CST`** chip → AI posts atomic bundled **Proposal Card** (`Live · 30 min Volunteer QR` + hydrated `Rahim Uddin` & `Sara Ahmed`) → tap **`Approve`** → **`Done`**.
+   > `Create a 30-minute attendance window right now and make Raam and Sita volunteers for this session.`
+   - **Expected:** AI automatically infers ongoing **`AI & Python Bootcamp` (Session 2)** from its trusted live-session context → detects **two Raams** → refuses to guess and displays clickable disambiguation chips!
+6. **Action:** Tap **`Raam · 202383000008 · CST`** chip → AI posts atomic bundled **Proposal Card** (`Live · 30 min Volunteer QR` + hydrated `Raam` & `Sita`) → tap **`Approve`** → **`Done`**.
 
 ### Act 3 — RBAC Proof, Group Assistant Q&A & Silent Leader Learning (V1)
-*(Switch to Window B — **Ayesha Rahman (Student)**)*
+*(Switch to Window B — **Arjun (Student)**)*
 
 7. **RBAC Proof:** Open Chat Inbox → **no Personal Assistant row** (`eligible: false`). Open Activities list → **`Cloud & Docker Workshop`** (published in Act 1) is live!
 8. **Prompt 5 (Student in `AI & Python Bootcamp` Group Chat — Live Core Grounding):**
@@ -153,10 +153,10 @@ Keep two browser windows (or profiles): **Window A = Lin Wei (President)**, **Wi
     - **Expected:** AI **silently saves** the rule as group knowledge (verifiable immediately in **Group info → Assistant** Leader Panel!).
 
 ### Act 4 — Private 1:1 DM `Draft reply` Closing Loop (V1 M4)
-*(Window B → 1:1 DM with **Lin Wei**, then Window A → same DM)*
+*(Window B → 1:1 DM with **Shiva**, then Window A → same DM)*
 
-11. **Prompt 8 *(Window B — Student private DM to Lin Wei)*:**
-    > `Hey Lin Wei! Quick question — where is today's AI & Python Bootcamp session and do we need to bring laptops?`
+11. **Prompt 8 *(Window B — Student private DM to Shiva)*:**
+    > `Hey Shiva! Quick question — where is today's AI & Python Bootcamp session and do we need to bring laptops?`
 12. **Action *(Window A — President opens Student's DM)*:**
     - Tap **`Draft reply`** → AI reads BOTH live Core (`Engineering Hall B201`, local campus time) AND the newly learned laptop rule (`Python 3.12`) with **zero DM storage**, inserting a ready-to-send reply with source citations → tap **`Send`**!
 

@@ -669,20 +669,20 @@ def main() -> int:
 
     accounts: dict[str, dict[str, str]] = {}
     definitions = [
-        ("president", "Lin Wei"),
-        ("acting", "Sarah Lin"),
-        ("drafter", "Rahim Ahmed"),
-        ("event_ops", "Fatima Noor"),
-        ("group_assistant", "Tom Chen"),
-        ("regular", "Arjun Patel"),
-        ("unprivileged", "Mei Zhang"),
-        ("external_reviewer", "Dev Kapoor"),
-        ("applicant", "Nadia Applicant"),
-        ("volunteer", "Sara Volunteer"),
-        ("revocation_ops", "Sam Revoke Ops"),
-        ("revocation_manager", "Alex Revoke Manager"),
-        ("ui_group_assistant", "Lena Assistant"),
-        ("browser_drafter", "Omar Drafter"),
+        ("president", "Shiva"),
+        ("acting", "Gauri"),
+        ("drafter", "Krishna Roy"),
+        ("event_ops", "Lakshmi"),
+        ("group_assistant", "Vishnu"),
+        ("regular", "Arjun"),
+        ("unprivileged", "Saraswati"),
+        ("external_reviewer", "Brahma"),
+        ("applicant", "Durga"),
+        ("volunteer", "Sita"),
+        ("revocation_ops", "Yamuna"),
+        ("revocation_manager", "Chandra Deb"),
+        ("ui_group_assistant", "Kali"),
+        ("browser_drafter", "Hanuman"),
     ]
     for idx, (key, name) in enumerate(definitions, start=1):
         student_id = f"9{base:06d}{idx:02d}"
@@ -963,7 +963,7 @@ def main() -> int:
         and any(
             e.get("student_id") == student_pks["event_ops"]
             and e.get("power") == "attendance.manage"
-            and e.get("granted_by_name") == "Lin Wei"
+            and e.get("granted_by_name") == "Shiva"
             and e.get("revoked_at") is None
             for e in audit_entries
         ),
@@ -1316,7 +1316,7 @@ def main() -> int:
                         )
 
     r_search = client.get(
-        f"{CAMS}/students/search", headers=auth(drafter_token), params={"q": "Rahim"}
+        f"{CAMS}/students/search", headers=auth(drafter_token), params={"q": "Krishna"}
     )
     check(
         "drafter GET /api/students/search is 403",
@@ -1330,7 +1330,7 @@ def main() -> int:
             "Authorization": f"Bearer {search_jwt}",
             "X-Campusly-Actor-Id": accounts["drafter"]["user_id"],
         },
-        params={"q": "Rahim"},
+        params={"q": "Krishna"},
     )
     check(
         "drafter GET /ai-tools/v2/students/search is 403 permission_denied",

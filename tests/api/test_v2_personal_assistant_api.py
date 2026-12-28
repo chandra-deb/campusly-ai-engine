@@ -1038,14 +1038,14 @@ async def test_proposal_detail_and_finalize_emit_revision_hydrated_entities(
     stu_rahim = StudentSearchItem(
         student_id=88,
         university_id="STU-2023-0012",
-        name="Rahim Ahmed",
+        name="Krishna Roy",
         department="CST",
         year=3,
     )
     stu_sara = StudentSearchItem(
         student_id=92,
         university_id="STU-2023-0041",
-        name="Sara Khan",
+        name="Sita",
         department="AI",
         year=2,
     )

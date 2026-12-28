@@ -1497,7 +1497,7 @@ async def test_required_power_for_action_and_dm_end_to_end_flag_and_power_gating
     fake_core.add_organizer(
         OrganizerContext(
             user_id="u-mem-1",
-            name="Alice",
+            name="Radha",
             eligible=True,
             is_admin=False,
             default_timezone="Asia/Shanghai",
@@ -1861,7 +1861,7 @@ async def test_member_request_wrapping_schedule_action_persist_approve_and_cance
         "org_id": 12,
         "org_name": "CESS",
         "requested_by_user_id": "u-mem-1",
-        "requested_by_name": "Alice",
+        "requested_by_name": "Radha",
         "request_reason": "Schedule publish for Monday 10:00",
         "kind": "schedule_action",
         "title": "Schedule: Publish Code Sprint Monday",
@@ -1971,7 +1971,7 @@ async def test_member_request_wrapping_schedule_action_persist_approve_and_cance
                 "org_id": 12,
                 "org_name": "CESS",
                 "requested_by_user_id": "u-mem-1",
-                "requested_by_name": "Alice",
+                "requested_by_name": "Radha",
                 "request_reason": "Schedule reminder",
                 "kind": "schedule_action",
                 "title": "Schedule: Reminder",
@@ -2035,15 +2035,15 @@ def test_scheduled_volunteer_disambiguation_guard() -> None:
 
     candidates = [
         StudentSearchItem(
-            student_id=11, university_id="STU-001", name="Rahim Ahmed", department="CST", year=3
+            student_id=11, university_id="STU-001", name="Krishna Roy", department="CST", year=3
         ),
         StudentSearchItem(
-            student_id=12, university_id="STU-002", name="Rahim Khan", department="AI", year=2
+            student_id=12, university_id="STU-002", name="Krishna Murthi", department="AI", year=2
         ),
     ]
     sched_vol = ScheduleActionAction(
         type="schedule_action",
-        title="Assign Rahim tomorrow",
+        title="Assign Krishna Roy tomorrow",
         trigger=AtTimeTrigger(type="at_time", run_at=MON_10AM_CST),
         action=AssignSessionVolunteersAction(
             type="assign_session_volunteers",
@@ -2056,18 +2056,18 @@ def test_scheduled_volunteer_disambiguation_guard() -> None:
         id=uuid4(),
         seq=1,
         sender="human:u-pres-1",
-        text="Schedule assigning Rahim as volunteer tomorrow at 10am",
+        text="Schedule assigning Krishna as volunteer tomorrow at 10am",
         created_at=T0,
     )
     res = check_ambiguous_volunteer_selection(
         [sched_vol],
-        search_results_by_query={"Rahim": candidates},
+        search_results_by_query={"Krishna": candidates},
         user_messages=[msg],
         recent_messages=[],
     )
     assert res is not None
     prompt, chips = res
-    assert "Rahim" in prompt
+    assert "Krishna" in prompt
     assert len(chips) == 2
 
 

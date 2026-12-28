@@ -246,7 +246,8 @@ def check_ambiguous_volunteer_selection(
             cand_name = cand.name.strip().lower()
             full_name_match = cand_name in combined_user_text
             # Ensure no other candidate shares this full name OR has this name as a token/prefix
-            # (e.g. "Rahim" vs "Rahim Ahmed" when the organizer only wrote "assign Rahim").
+            # (e.g. "Krishna Roy" vs "Krishna Murthi" when the organizer only wrote
+            # "assign Krishna").
             conflicting_name_count = sum(
                 1
                 for other in candidates

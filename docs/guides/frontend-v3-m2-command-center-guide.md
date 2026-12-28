@@ -221,7 +221,7 @@ Add deterministic mock fixtures so `V3-M2-UI` is completely testable and screens
 3. **Conversational Org Delegation:** Real President approving `update_org_member_powers` (`+ Added` / `− Removed` chips) and `assign_acting_president` (amber high-risk warning).
 4. **Member → President Approval Handoff (both sides!):**
    - Member side (`member_drafter`): `submit_president_request(publish_activity)` card with **`Send Request`** button → executed **`Sent to President for approval`** state.
-   - President side (`president`): inbound `origin: 'member_request'` card (`Request from Rahim Ahmed`, reason box, **`Approve & Publish`** + **`Decline`** buttons, plus `Declined` terminal state) coexisting in the same DM alongside the President's own `origin: 'self'` draft without superseding it!
+   - President side (`president`): inbound `origin: 'member_request'` card (`Request from Krishna Roy`, reason box, **`Approve & Publish`** + **`Decline`** buttons, plus `Declined` terminal state) coexisting in the same DM alongside the President's own `origin: 'self'` draft without superseding it!
 
 ---
 

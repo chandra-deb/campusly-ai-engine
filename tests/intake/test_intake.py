@@ -382,7 +382,7 @@ async def test_f8_redaction_closes_sibling_org_conflict_as_retracted(
             )
     for gid, conv, leader in [
         ("grp-a", conv_a, Leader(sub="chandra", name="Chandra")),
-        ("grp-b", conv_b, Leader(sub="lin", name="Lin")),
+        ("grp-b", conv_b, Leader(sub="lin", name="Shiva")),
     ]:
         fake_core.add_group(
             GroupContext(

@@ -14,7 +14,7 @@ SHOT /tmp/opencode/v2-browser-shots/04-pa-published.png
 SENT Show me today's attendance report.
 PASS attendance report card rendered live
 SHOT /tmp/opencode/v2-browser-shots/05-pa-attendance-report.png
-SENT Create a 30-minute attendance window right now and make Rahim and Sara volunteers for this session.
+SENT Create a 30-minute attendance window right now and make Raam and Sita volunteers for this session.
 SHOT /tmp/opencode/v2-browser-shots/06-pa-volunteer-disambiguation.png
 PASS bundled VOLUNTEER window card shows hydrated volunteer names
 SHOT /tmp/opencode/v2-browser-shots/07-pa-bundle-proposal.png

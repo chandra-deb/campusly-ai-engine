@@ -223,8 +223,8 @@ Register in:
 3. **Change History (Audit):**
    - Loads `GET /organizations/{org_id}/power-audit?limit=50`.
    - Renders concise timeline rows in local time (`Asia/Shanghai`):
-     - Granted: `Chandra granted Manage attendance windows to Rahim Ahmed · Dec 25, 18:00` (+ optional `Expires Jan 15`).
-     - Revoked: `Chandra revoked Publish activities from Rahim Ahmed (member removed) · Dec 26, 09:12`.
+     - Granted: `Chandra granted Manage attendance windows to Krishna Roy · Dec 25, 18:00` (+ optional `Expires Jan 15`).
+     - Revoked: `Chandra revoked Publish activities from Krishna Roy (member removed) · Dec 26, 09:12`.
 
 ### 3.2 Add Member Flow (Bottom Sheet)
 1. Reuse debounced student search (`GET /students/search`, min 2 chars, 350 ms debounce, matching `src/modules/president/components/president-volunteer-manager.vue`).

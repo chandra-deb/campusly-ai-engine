@@ -45,7 +45,7 @@ CHAPTERS: dict[str, tuple[str, str, str, list[str]]] = {
     "act1": (
         "ACT 1 · PERSONAL ASSISTANT (V2)",
         "Create, Refine & Publish",
-        "President Lin Wei · CESS",
+        "President Shiva · CESS",
         [
             "1. Create Cloud & Docker Workshop via natural language",
             "2. Multi-turn refinement (r1 -> r2 diff, r1 superseded)",
@@ -65,7 +65,7 @@ CHAPTERS: dict[str, tuple[str, str, str, list[str]]] = {
     "act3": (
         "ACT 3 · GROUP ASSISTANT & RBAC (V1)",
         "Grounded Q&A & Auto-Learning",
-        "Student Ayesha Rahman -> President Lin Wei",
+        "Student Arjun -> President Shiva",
         [
             "1. Student RBAC proof (no Personal Assistant access)",
             "2. Live Core grounded answer + honest escalation",
@@ -536,22 +536,22 @@ def run_recording(
             # Prompt 4 -> IMPLICIT ONGOING SESSION (no activity name!) -> Disambiguation chips
             _send_chat_message(
                 page,
-                "Create a 30-minute attendance window right now and make Rahim "
-                "and Sara volunteers for this session.",
+                "Create a 30-minute attendance window right now and make Raam "
+                "and Sita volunteers for this session.",
             )
-            _wait_for_any_text(page, ["Which student?", "Rahim Uddin"], timeout_s=80)
+            _wait_for_any_text(page, ["Which student?", "Raam"], timeout_s=80)
             _snap(page, screenshots_dir, "07_act2_implicit_disambiguation.png", pause_ms=3400)
             transcript.append(
-                "Act 2 Step 2: Implicit ongoing-session inference + Rahim disambiguation chips."
+                "Act 2 Step 2: Implicit ongoing-session inference + Raam disambiguation chips."
             )
 
-            # Tap Rahim Uddin chip -> Hydrated Bundled Proposal Card!
-            page.get_by_text("Rahim Uddin", exact=False).last.click()
+            # Tap Raam chip -> Hydrated Bundled Proposal Card!
+            page.get_by_text("Raam", exact=False).last.click()
             _wait_for_text(page, "Volunteer QR", timeout_s=80)
             page.wait_for_timeout(1000)
             _snap(page, screenshots_dir, "08_act2_bundled_proposal_hydrated.png", pause_ms=3800)
             card_text = page.locator("body").inner_text()
-            has_hydrated = "202383000008" in card_text and "Sara Ahmed" in card_text
+            has_hydrated = "202383000008" in card_text and "Sita" in card_text
             transcript.append(
                 f"Act 2 Step 3: Bundled proposal hydrated names visible={has_hydrated}."
             )
@@ -660,16 +660,16 @@ def run_recording(
                 f"{base_url}/#/modules/chat/pages/room?conversationId={dm_cid}",
                 wait_until="domcontentloaded",
             )
-            _wait_for_text(page, "Lin Wei", timeout_s=25)
+            _wait_for_text(page, "Shiva", timeout_s=25)
             page.wait_for_timeout(800)
 
             _send_chat_message(
                 page,
-                "Hey Lin Wei! Quick question — where is today's AI & Python Bootcamp "
+                "Hey Shiva! Quick question — where is today's AI & Python Bootcamp "
                 "session and do we need to bring laptops?",
             )
             _snap(page, screenshots_dir, "16_act4_student_dm_question.png", pause_ms=2400)
-            transcript.append("Act 4 Step 1: Student sent private 1:1 DM to Lin Wei.")
+            transcript.append("Act 4 Step 1: Student sent private 1:1 DM to Shiva.")
 
             act4a_webm = _close_and_collect_video(ctx, page, work_dir / "act4a_student_dm.webm")
 
@@ -677,11 +677,11 @@ def run_recording(
             # ACT 4b — President: 1-Tap Draft Reply combining Core + Learned!
             # ==============================================================
             ctx, page = _new_recording_context(browser, pres_state, raw_videos_dir)
-            # Load inbox first so led-groups bootstrap cleanly, then open Ayesha DM!
+            # Load inbox first so led-groups bootstrap cleanly, then open Arjun DM!
             page.goto(f"{base_url}/#/modules/chat/pages/inbox", wait_until="domcontentloaded")
-            _wait_for_text(page, "Ayesha Rahman", timeout_s=25)
+            _wait_for_text(page, "Arjun", timeout_s=25)
             page.wait_for_timeout(700)
-            page.get_by_text("Ayesha Rahman", exact=False).first.click()
+            page.get_by_text("Arjun", exact=False).first.click()
             _wait_for_text(page, "do we need to bring laptops", timeout_s=25)
             page.wait_for_timeout(1200)
             if page.get_by_text("Draft reply", exact=True).count() == 0:

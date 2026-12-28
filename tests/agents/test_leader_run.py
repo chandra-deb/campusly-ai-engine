@@ -243,7 +243,7 @@ async def test_cross_group_conflict_blocks_both_groups_and_resolves_on_supersede
             session.add_all([grp_a, grp_b])
 
     msg.add_group(conv_a, {"human:u1", "human:chandra", f"agent:{agent_sub}"})
-    msg.add_group(conv_b, {"human:u2", "human:nadia", f"agent:{agent_sub}"})
+    msg.add_group(conv_b, {"human:u2", "human:durga", f"agent:{agent_sub}"})
     core.add_group(
         GroupContext(
             group_id=grp_a.id,
@@ -258,14 +258,14 @@ async def test_cross_group_conflict_blocks_both_groups_and_resolves_on_supersede
             group_id=grp_b.id,
             org_id="org-cess",
             conversation_id=conv_b,
-            leaders=[Leader(sub="nadia", name="Nadia")],
+            leaders=[Leader(sub="durga", name="Durga")],
             activity_ids=[101],
         )
     )
     core.add_activity(
         PublicActivity(id=101, org_id="org-cess", title="Code Sprint 2026", status="PUBLISHED")
     )
-    core.names.update({"u1": "Aisha", "u2": "Rohan", "chandra": "Chandra", "nadia": "Nadia"})
+    core.names.update({"u1": "Radha", "u2": "Arjun", "chandra": "Chandra", "durga": "Durga"})
 
     # Group A already learned "Java is fine"
     m_a1 = msg.post(conv_a, "human:chandra", "Java is fine for Code Sprint")
@@ -286,7 +286,7 @@ async def test_cross_group_conflict_blocks_both_groups_and_resolves_on_supersede
     # Leader in Group B says "Python only"; model attempts both a forbidden foreign supersede
     # (must be dropped!) AND a valid cross-group conflict referencing item_a.id.
     msg.advance_time(30)
-    m_b1 = msg.post(conv_b, "human:nadia", "Python only for Code Sprint")
+    m_b1 = msg.post(conv_b, "human:durga", "Python only for Code Sprint")
     gw = FakeGateway(
         knowledge=[
             KnowledgeDecision(
@@ -305,7 +305,7 @@ async def test_cross_group_conflict_blocks_both_groups_and_resolves_on_supersede
                         topic="language",
                         item_ids=[item_a.id],
                         leader_quote="Python only for Code Sprint",
-                        description="Nadia said Python only, conflicting with Chandra's Java note",
+                        description="Durga said Python only, conflicting with Chandra's Java note",
                     )
                 ],
             )
