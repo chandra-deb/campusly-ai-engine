@@ -39,6 +39,29 @@ class ActivitySession(BaseModel):
     venue: str | None = None
 
 
+class PublicRelatedRole(BaseModel):
+    """Strict C5 allowlist summary for a published role in a multi-role activity cluster."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    role_label: str
+    status: str
+    entry_mode: str
+    registration_mode: str
+    max_participants: int | None = None
+    max_teams: int | None = None
+    current_participants: int = 0
+    confirmed_team_count: int = 0
+    has_waitlist: bool = False
+    requires_approval: bool = False
+    registration_open: datetime | None = None
+    registration_close: datetime | None = None
+    start_date: datetime | None = None
+    end_date: datetime | None = None
+    eligible_session_ids: list[int] = Field(default_factory=list)
+
+
 class PublicActivity(BaseModel):
     """Strict C5 allowlist view of a published Core activity."""
 
@@ -50,6 +73,9 @@ class PublicActivity(BaseModel):
     description: str | None = None
     category: str | None = None
     status: str
+    parent_activity_id: int | None = None
+    role_label: str | None = None
+    related_roles: list[PublicRelatedRole] = Field(default_factory=list)
     sessions: list[ActivitySession] = Field(default_factory=list)
     registration_open: datetime | None = None
     registration_close: datetime | None = None

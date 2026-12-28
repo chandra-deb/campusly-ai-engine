@@ -9,6 +9,7 @@ from campusly_ai.core.models import (
     GroupContext,
     Leader,
     PublicActivity,
+    PublicRelatedRole,
 )
 
 __all__ = [
@@ -22,5 +23,6 @@ __all__ = [
     "GroupContext",
     "Leader",
     "PublicActivity",
+    "PublicRelatedRole",
     "dev_minter_provider",
 ]

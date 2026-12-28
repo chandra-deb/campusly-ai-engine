@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from campusly_ai.agents.context import QuestionContext
 from campusly_ai.agents.prompts import render_question_prompt
-from campusly_ai.core.models import PublicActivity
+from campusly_ai.core.models import PublicActivity, PublicRelatedRole
 from campusly_ai.messaging.models import ChatMessage
 
 T0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=UTC)
@@ -104,3 +104,62 @@ def test_format_activity_renders_local_asia_shanghai_times() -> None:
     assert "open=2026-12-20 09:00 Asia/Shanghai" in rendered
     assert "close=2026-12-21 23:59 Asia/Shanghai" in rendered
     assert "+00:00" not in rendered
+
+
+def test_format_activity_renders_related_roles_summary() -> None:
+    act = PublicActivity(
+        id=401,
+        org_id="org-12",
+        title="Campus Tech Fest",
+        status="PUBLISHED",
+        role_label="Team Participant",
+        registration_mode="team",
+        team_size_min=2,
+        team_size_max=4,
+        max_participants=20,
+        remaining_spots=12,
+        related_roles=[
+            PublicRelatedRole(
+                id=401,
+                role_label="Team Participant",
+                status="PUBLISHED",
+                entry_mode="REGISTERED",
+                registration_mode="TEAM",
+                max_teams=20,
+                confirmed_team_count=8,
+                has_waitlist=True,
+                eligible_session_ids=[1, 2],
+            ),
+            PublicRelatedRole(
+                id=402,
+                role_label="Audience",
+                status="PUBLISHED",
+                entry_mode="WALK_IN",
+                registration_mode="INDIVIDUAL",
+                eligible_session_ids=[2],
+            ),
+            PublicRelatedRole(
+                id=403,
+                role_label="Volunteer",
+                status="PUBLISHED",
+                entry_mode="REGISTERED",
+                registration_mode="INDIVIDUAL",
+                max_participants=30,
+                current_participants=10,
+                requires_approval=True,
+                eligible_session_ids=[1, 2],
+            ),
+        ],
+    )
+    rendered = _prompt_for(act)
+    assert "[Role: Team Participant]" in rendered
+    assert "Participation roles (students may hold at most one active role in this event):" in (
+        rendered
+    )
+    assert "Team Participant (activity #401, status=PUBLISHED): team (8/20 teams)" in rendered
+    assert "[this activity]" in rendered
+    assert "Audience (activity #402, status=PUBLISHED): walk_in" in rendered
+    assert (
+        "Volunteer (activity #403, status=PUBLISHED): individual (10/30 spots), approval required"
+        in rendered
+    )

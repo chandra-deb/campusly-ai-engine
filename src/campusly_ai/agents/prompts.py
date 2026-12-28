@@ -168,9 +168,13 @@ def _format_local_dt(dt: datetime | None) -> str:
 
 
 def _format_activity(act: PublicActivity) -> str:
-    lines = [
-        f"- Activity #{act.id} (org_id={act.org_id}, status={act.status}): {act.title}",
-    ]
+    role_suffix = f" [Role: {act.role_label}]" if act.role_label else ""
+    header = (
+        f"- Activity #{act.id} (org_id={act.org_id}, status={act.status}): {act.title}{role_suffix}"
+    )
+    lines = [header]
+    if act.parent_activity_id is not None:
+        lines.append(f"  Host activity ID: #{act.parent_activity_id}")
     if act.description:
         lines.append(f"  Description: {act.description}")
     if act.category:
@@ -212,6 +216,38 @@ def _format_activity(act: PublicActivity) -> str:
             )
     if act.stamp_rules:
         lines.append(f"  Stamp rules: {'; '.join(act.stamp_rules)}")
+    if act.related_roles:
+        lines.append(
+            "  Participation roles (students may hold at most one active role in this event):"
+        )
+        for role in act.related_roles:
+            if role.entry_mode.upper() == "WALK_IN":
+                mode_desc = "walk_in (no advance registration required)"
+            elif role.registration_mode.upper() == "TEAM":
+                cap = (
+                    f"{role.confirmed_team_count}/{role.max_teams} teams"
+                    if role.max_teams is not None
+                    else f"{role.confirmed_team_count} teams"
+                )
+                mode_desc = f"team ({cap})"
+            else:
+                cap = (
+                    f"{role.current_participants}/{role.max_participants} spots"
+                    if role.max_participants is not None
+                    else f"{role.current_participants} registered"
+                )
+                mode_desc = f"individual ({cap})"
+            extras: list[str] = []
+            if role.requires_approval:
+                extras.append("approval required")
+            if role.has_waitlist:
+                extras.append("waitlist available")
+            extra_str = f", {', '.join(extras)}" if extras else ""
+            current_tag = " [this activity]" if role.id == act.id else ""
+            lines.append(
+                f"    - {role.role_label} (activity #{role.id}, status={role.status}): "
+                f"{mode_desc}{extra_str}{current_tag}"
+            )
     return "\n".join(lines)
 
 

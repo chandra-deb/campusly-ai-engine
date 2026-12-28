@@ -1,6 +1,6 @@
 # Core AI-Tools HTTP Contract (`AI -> Core`)
 
-**Status:** Frozen and implemented in `Campusly-Core` (`m3/core-ai-integration`, `29a80025`; zero schema churn in `campusly-ai-engine`).
+**Status:** Frozen and implemented in `Campusly-Core` (`m3/core-ai-integration`, `29a80025`; extended with optional multi-role `parent_activity_id`/`role_label`/`related_roles` fields in `feat/related-activities-public-contract`).
 **Mount path:** Mounted at root `/ai-tools/v1/*` on `CAMS` FastAPI (not under `/api`, so public `/api/*` reverse proxies never expose internal AI-tools routes and `CAMPUSLY_AI_CORE_BASE_URL=http://core:8000` works verbatim).
 **Audience:** `campusly-core-ai-tools-v1`
 **Authentication:** Ed25519 JWT (`alg: EdDSA`, `kid`, `iss: campusly-ai`, `exp - iat <= 300s`, `±5s` skew, exact space-separated `scope` claim).
@@ -60,6 +60,46 @@ All responses MUST conform strictly to the field allowlists below. `campusly-ai-
   "description": "Bring a laptop with Python 3 installed.",
   "category": "Competition",
   "status": "PUBLISHED",
+  "parent_activity_id": null,
+  "role_label": "Participant",
+  "related_roles": [
+    {
+      "id": 101,
+      "role_label": "Participant",
+      "status": "PUBLISHED",
+      "entry_mode": "REGISTERED",
+      "registration_mode": "INDIVIDUAL",
+      "max_participants": 200,
+      "max_teams": null,
+      "current_participants": 166,
+      "confirmed_team_count": 0,
+      "has_waitlist": true,
+      "requires_approval": false,
+      "registration_open": "2026-12-01T00:00:00Z",
+      "registration_close": "2026-12-24T23:59:00Z",
+      "start_date": "2026-12-26T09:00:00Z",
+      "end_date": "2026-12-26T17:00:00Z",
+      "eligible_session_ids": [501]
+    },
+    {
+      "id": 102,
+      "role_label": "Audience",
+      "status": "PUBLISHED",
+      "entry_mode": "WALK_IN",
+      "registration_mode": "INDIVIDUAL",
+      "max_participants": null,
+      "max_teams": null,
+      "current_participants": 0,
+      "confirmed_team_count": 0,
+      "has_waitlist": false,
+      "requires_approval": false,
+      "registration_open": null,
+      "registration_close": null,
+      "start_date": "2026-12-26T09:00:00Z",
+      "end_date": "2026-12-26T17:00:00Z",
+      "eligible_session_ids": [501]
+    }
+  ],
   "sessions": [
     {
       "starts_at": "2026-12-26T09:00:00Z",
@@ -84,6 +124,7 @@ All responses MUST conform strictly to the field allowlists below. `campusly-ai-
   - `TEAM` activity → `registration_mode: "team"`, `team_size_min`/`team_size_max`, `max_participants = max_teams`, `remaining_spots` from `ActivityTeam(CONFIRMED | GRACE)`, `waitlist_length` from `ActivityTeam(WAITLISTED)`.
   - `WALK_IN` activity → `registration_mode: "walk_in"`, `max_participants: null`, `remaining_spots: null`, `has_waitlist: false`, `waitlist_length: 0`.
   - Cancelled sessions (`SessionStatus.CANCELLED`) are excluded from `sessions`.
+  - Standalone activities return `parent_activity_id: null`, `role_label: null`, and `related_roles: []`. Clustered events expose only `PUBLIC_ACTIVITY_STATUSES` (`PUBLISHED`, `ACTIVE`, `COMPLETED`) in `related_roles`.
 - **Explicit C5 exclusions (MUST NEVER appear):** reviewer emails, questionnaires and student answers, any student's registration/waitlist/check-in/attendance status, unpublished drafts, internal admin settings.
 
 ### 4. `GET /ai-tools/v1/activities/search?q=<query>&limit=<1..10>`

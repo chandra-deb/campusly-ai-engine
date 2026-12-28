@@ -11,7 +11,7 @@ import pytest
 from campusly_ai.auth.ai_tokens import sign_ai_token
 from campusly_ai.core.client import CoreClient, CoreContractError, CoreUnavailable
 from campusly_ai.core.credentials import AgentTokenCache
-from campusly_ai.core.models import GroupContext, Leader, PublicActivity
+from campusly_ai.core.models import GroupContext, Leader, PublicActivity, PublicRelatedRole
 from tests.fakes.core import FakeCore
 from tests.keys import generate_keypair
 
@@ -107,6 +107,74 @@ async def test_extra_field_triggers_contract_error() -> None:
     )
     with pytest.raises(CoreContractError):
         await client.public_activity(201)
+
+
+async def test_public_activity_accepts_related_roles_and_forbids_role_extras() -> None:
+    fake, client = _setup()
+    fake.add_activity(
+        PublicActivity(
+            id=301,
+            org_id="org-cess",
+            title="Annual Hackathon",
+            status="PUBLISHED",
+            parent_activity_id=None,
+            role_label="Team Participant",
+            related_roles=[
+                PublicRelatedRole(
+                    id=301,
+                    role_label="Team Participant",
+                    status="PUBLISHED",
+                    entry_mode="REGISTERED",
+                    registration_mode="TEAM",
+                    max_teams=20,
+                    confirmed_team_count=8,
+                    has_waitlist=True,
+                    eligible_session_ids=[11, 12],
+                ),
+                PublicRelatedRole(
+                    id=302,
+                    role_label="Audience",
+                    status="PUBLISHED",
+                    entry_mode="WALK_IN",
+                    registration_mode="INDIVIDUAL",
+                    eligible_session_ids=[12],
+                ),
+            ],
+        )
+    )
+    pub = await client.public_activity(301)
+    assert pub is not None
+    assert pub.parent_activity_id is None
+    assert pub.role_label == "Team Participant"
+    assert [r.role_label for r in pub.related_roles] == ["Team Participant", "Audience"]
+    assert pub.related_roles[1].entry_mode == "WALK_IN"
+
+    # Backward compatibility: legacy payload without the three new keys still validates cleanly.
+    legacy = PublicActivity.model_validate(
+        {"id": 303, "org_id": "org-cess", "title": "Legacy Event", "status": "PUBLISHED"}
+    )
+    assert legacy.parent_activity_id is None
+    assert legacy.role_label is None
+    assert legacy.related_roles == []
+
+    # Nested extra fields inside related_roles must still fail closed (`extra="forbid"`).
+    fake.add_activity(
+        PublicActivity(id=304, org_id="org-cess", title="Bad Role", status="PUBLISHED"),
+        extra_fields={
+            "related_roles": [
+                {
+                    "id": 304,
+                    "role_label": "Participant",
+                    "status": "PUBLISHED",
+                    "entry_mode": "REGISTERED",
+                    "registration_mode": "INDIVIDUAL",
+                    "reviewer_emails": ["leak@example.edu"],
+                }
+            ]
+        },
+    )
+    with pytest.raises(CoreContractError):
+        await client.public_activity(304)
 
 
 async def test_503_is_core_unavailable() -> None:
