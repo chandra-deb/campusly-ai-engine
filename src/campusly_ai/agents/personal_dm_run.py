@@ -294,6 +294,15 @@ def _find_missing_action_powers(
                 missing.append((idx, str(action_type), "personal_assistant.use"))
         elif req_power not in granted_powers:
             missing.append((idx, str(action_type), req_power))
+
+        if action_type in ("create_activity_bundle", "publish_activity"):
+            has_launch_notice = (
+                action.get("post_publish_notice") is not None
+                if isinstance(action, Mapping)
+                else getattr(action, "post_publish_notice", None) is not None
+            )
+            if has_launch_notice and "group_notice.send" not in granted_powers:
+                missing.append((idx, str(action_type), "group_notice.send"))
     return missing
 
 

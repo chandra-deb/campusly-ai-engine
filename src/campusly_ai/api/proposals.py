@@ -17,10 +17,12 @@ from campusly_ai.auth.core_tokens import CoreClaims
 from campusly_ai.core.v2_models import (
     BeginDecisionOut,
     HydratedEntities,
+    ProposalDecisionOverrides,
     ProposalDetailOut,
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalVariant,
+    normalize_decision_overrides,
 )
 from campusly_ai.proposals.store import (
     MEMBER_REQUEST_OPEN_LIMIT,
@@ -49,6 +51,7 @@ class BeginDecisionInput(BaseModel):
     revision: int = Field(ge=1)
     decision: Literal["approve", "cancel"]
     variant: ProposalVariant | None = None
+    overrides: ProposalDecisionOverrides | None = None
 
     @model_validator(mode="after")
     def _validate_variant(self) -> BeginDecisionInput:
@@ -56,6 +59,9 @@ class BeginDecisionInput(BaseModel):
             raise ValueError("'variant' is required when decision is 'approve'")
         if self.decision == "cancel" and self.variant is not None:
             raise ValueError("'variant' must be omitted or null when decision is 'cancel'")
+        if self.decision == "cancel" and self.overrides is not None:
+            raise ValueError("'overrides' is only allowed when decision is 'approve'")
+        self.overrides = normalize_decision_overrides(self.overrides)
         return self
 
 

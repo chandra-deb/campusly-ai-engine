@@ -57,6 +57,17 @@ _FIELD_LABELS: dict[str, str] = {
     "description": "Description",
     "category": "Category",
     "entry_mode": "Entry mode",
+    "registration_mode": "Registration mode",
+    "role_label": "Host role",
+    "team_size_min": "Min team size",
+    "team_size_max": "Max team size",
+    "max_teams": "Max teams",
+    "max_waitlisted_teams": "Team waitlist max",
+    "team_grace_seconds": "Team grace period (s)",
+    "publish_children": "Publish linked roles",
+    "related_roles": "Linked roles",
+    "post_publish_notice": "Launch announcement",
+    "include_created_group": "Include new activity group",
     "max_participants": "Max participants",
     "has_waitlist": "Waitlist",
     "waitlist_max": "Waitlist max",
@@ -244,6 +255,88 @@ def _diff_questions(
     return changes
 
 
+def _diff_related_roles(
+    prev_roles: Sequence[dict[str, Any]],
+    new_roles: Sequence[dict[str, Any]],
+) -> list[str]:
+    changes: list[str] = []
+    prev_by_label = {str(r.get("role_label") or "").lower(): r for r in prev_roles}
+    new_by_label = {str(r.get("role_label") or "").lower(): r for r in new_roles}
+    for low, nr in new_by_label.items():
+        label = str(nr.get("role_label") or "Role")
+        if low not in prev_by_label:
+            changes.append(f"Added role: {label}")
+            continue
+        pr = prev_by_label[low]
+        if pr != nr:
+            role_fields = (
+                "entry_mode",
+                "registration_mode",
+                "max_participants",
+                "has_waitlist",
+                "waitlist_max",
+                "team_size_min",
+                "team_size_max",
+                "max_teams",
+                "max_waitlisted_teams",
+                "eligible_session_numbers",
+            )
+            diff_parts = [_FIELD_LABELS.get(f, f) for f in role_fields if pr.get(f) != nr.get(f)]
+            if diff_parts:
+                changes.append(f"Updated role {label}: {', '.join(diff_parts[:3])}")
+            else:
+                changes.append(f"Updated role: {label}")
+    for low, pr in prev_by_label.items():
+        if low not in new_by_label:
+            changes.append(f"Removed role: {pr.get('role_label') or 'Role'}")
+    return changes
+
+
+def _diff_launch_notice(
+    prev_notice: dict[str, Any] | None,
+    new_notice: dict[str, Any] | None,
+) -> list[str]:
+    if prev_notice == new_notice:
+        return []
+    if prev_notice is None and new_notice is not None:
+        cids = list(new_notice.get("conversation_ids") or [])
+        plural = "s" if len(cids) != 1 else ""
+        return [f"Added launch announcement ({len(cids)} group{plural})"]
+    if prev_notice is not None and new_notice is None:
+        return ["Removed launch announcement"]
+    if prev_notice is None or new_notice is None:
+        return []
+    changes: list[str] = []
+    prev_cids = list(prev_notice.get("conversation_ids") or [])
+    new_cids = list(new_notice.get("conversation_ids") or [])
+    if prev_cids != new_cids:
+        if len(prev_cids) != len(new_cids):
+            changes.append(f"Launch announcement groups: {len(prev_cids)} → {len(new_cids)}")
+        else:
+            changes.append("Updated launch announcement target groups")
+    if prev_notice.get("title") != new_notice.get("title"):
+        changes.append("Updated launch announcement title")
+    if prev_notice.get("text") != new_notice.get("text"):
+        changes.append("Updated launch announcement text")
+    if prev_notice.get("save_as_knowledge") != new_notice.get("save_as_knowledge"):
+        changes.append(
+            f"Launch announcement save as knowledge: "
+            f"{'yes' if prev_notice.get('save_as_knowledge') else 'no'} → "
+            f"{'yes' if new_notice.get('save_as_knowledge') else 'no'}"
+        )
+    if prev_notice.get("knowledge_topic") != new_notice.get("knowledge_topic"):
+        changes.append("Updated launch announcement knowledge topic")
+    if prev_notice.get("knowledge_statement") != new_notice.get("knowledge_statement"):
+        changes.append("Updated launch announcement knowledge statement")
+    if prev_notice.get("include_created_group") != new_notice.get("include_created_group"):
+        changes.append(
+            f"Include new activity group: "
+            f"{'yes' if prev_notice.get('include_created_group') else 'no'} → "
+            f"{'yes' if new_notice.get('include_created_group') else 'no'}"
+        )
+    return changes
+
+
 def compute_changes_from_previous(
     prev_actions: Sequence[dict[str, Any]],
     new_actions: Sequence[dict[str, Any]],
@@ -269,9 +362,16 @@ def compute_changes_from_previous(
                 "category",
                 "description",
                 "entry_mode",
+                "registration_mode",
+                "role_label",
                 "max_participants",
                 "has_waitlist",
                 "waitlist_max",
+                "team_size_min",
+                "team_size_max",
+                "max_teams",
+                "max_waitlisted_teams",
+                "team_grace_seconds",
                 "registration_open",
                 "registration_close",
                 "priority_departments",
@@ -280,6 +380,7 @@ def compute_changes_from_previous(
                 "requires_approval",
                 "reviewer_emails",
                 "create_group",
+                "publish_children",
             )
             for field in scalar_fields:
                 if prev_a.get(field) != new_a.get(field):
@@ -299,6 +400,34 @@ def compute_changes_from_previous(
                     prev_a.get("sessions") or [],
                     new_a.get("sessions") or [],
                     tz_name=tz_name,
+                )
+            )
+            changes.extend(
+                _diff_related_roles(
+                    prev_a.get("related_roles") or [],
+                    new_a.get("related_roles") or [],
+                )
+            )
+            changes.extend(
+                _diff_launch_notice(
+                    prev_a.get("post_publish_notice"),
+                    new_a.get("post_publish_notice"),
+                )
+            )
+            return changes[:12]
+
+        if atype == "publish_activity":
+            for field in ("create_group", "publish_children"):
+                if prev_a.get(field) != new_a.get(field):
+                    label = _FIELD_LABELS.get(field, field)
+                    changes.append(
+                        f"{label}: {_fmt_val(field, prev_a.get(field), tz_name=tz_name)} → "
+                        f"{_fmt_val(field, new_a.get(field), tz_name=tz_name)}"
+                    )
+            changes.extend(
+                _diff_launch_notice(
+                    prev_a.get("post_publish_notice"),
+                    new_a.get("post_publish_notice"),
                 )
             )
             return changes[:12]
@@ -516,11 +645,34 @@ def build_proposal_presentation(
 
         if first.get("entry_mode") == "WALK_IN":
             parts.append("Walk-in")
+        elif first.get("registration_mode") == "TEAM":
+            tmin = first.get("team_size_min")
+            tmax = first.get("team_size_max")
+            size_label = f"{tmin}" if tmin == tmax else f"{tmin}–{tmax}"
+            if first.get("max_teams"):
+                team_str = f"{first['max_teams']} teams ({size_label}/team)"
+            else:
+                team_str = f"Teams ({size_label}/team)"
+            if first.get("has_waitlist"):
+                team_str += " + waitlist"
+            parts.append(team_str)
         elif first.get("max_participants"):
             seat_str = f"{first['max_participants']} seats"
             if first.get("has_waitlist"):
                 seat_str += " + waitlist"
             parts.append(seat_str)
+
+        related_roles = list(first.get("related_roles") or [])
+        if related_roles:
+            labels = [str(r.get("role_label") or "Role") for r in related_roles[:2]]
+            more_r = f" +{len(related_roles) - 2}" if len(related_roles) > 2 else ""
+            parts.append(f"+ {', '.join(labels)}{more_r}")
+
+        launch_notice = first.get("post_publish_notice")
+        if isinstance(launch_notice, dict):
+            n_cids = list(launch_notice.get("conversation_ids") or [])
+            plural = "s" if len(n_cids) != 1 else ""
+            parts.append(f"Announce to {len(n_cids)} group{plural}")
 
         summary = " · ".join(parts)[:180]
         return kind, title[:120], summary
@@ -533,8 +685,17 @@ def build_proposal_presentation(
             keys = ", ".join(_FIELD_LABELS.get(str(k), str(k)) for k in list(patch.keys())[:4])
             return kind, f"Update {act_name}"[:120], f"Update {keys or 'settings'}"[:180]
         if first_type == "publish_activity":
-            grp = " + activity group" if first.get("create_group", True) else ""
-            return kind, f"Publish {act_name}"[:120], f"Publish draft{grp}"[:180]
+            p_parts = ["Publish draft"]
+            if first.get("publish_children"):
+                p_parts.append("linked roles")
+            if first.get("create_group", True):
+                p_parts.append("activity group")
+            launch_notice = first.get("post_publish_notice")
+            if isinstance(launch_notice, dict):
+                n_cids = list(launch_notice.get("conversation_ids") or [])
+                plural = "s" if len(n_cids) != 1 else ""
+                p_parts.append(f"announce to {len(n_cids)} group{plural}")
+            return kind, f"Publish {act_name}"[:120], " + ".join(p_parts)[:180]
         if first_type == "add_session":
             s = first.get("session") or {}
             st = _parse_iso_dt(s.get("start_time"))
