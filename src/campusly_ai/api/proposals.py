@@ -28,6 +28,7 @@ from campusly_ai.proposals.store import (
     MEMBER_REQUEST_OPEN_LIMIT,
     PersonalDmNotFoundError,
     ProposalConflictError,
+    ProposalForbiddenError,
     ProposalNotFoundError,
     ProposalValidationError,
     begin_proposal_decision,
@@ -35,6 +36,7 @@ from campusly_ai.proposals.store import (
     create_member_request_proposal,
     finalize_proposal_decision,
     get_proposal_detail,
+    patch_proposal_draft,
 )
 from campusly_ai.settings import Settings
 
@@ -155,6 +157,22 @@ class OpenMemberRequestCountOut(BaseModel):
     requested_by_user_id: str
     open_count: int
     limit: int
+
+
+class PatchProposalDraftInput(BaseModel):
+    """Strict request body for PATCH /v1/proposals/{proposal_id}/draft."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1)
+    actions: list[dict[str, Any]] = Field(min_length=1, max_length=10)
+    allowed_variants: list[ProposalVariant] = Field(min_length=1)
+    preferred_variant: ProposalVariant
+    publish_blockers: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    expected_versions: dict[str, str] = Field(default_factory=dict)
+    hydrated_entities: HydratedEntities = Field(default_factory=HydratedEntities)
+    reset_to_ai_baseline: bool = False
 
 
 def _require_actor(claims: CoreClaims) -> str:
@@ -312,6 +330,73 @@ async def get_proposal(
             headers=_NO_STORE_HEADERS,
         )
     return detail
+
+
+@router.patch("/{proposal_id}/draft", response_model=ProposalDetailOut)
+async def patch_draft(
+    proposal_id: str,
+    body: PatchProposalDraftInput,
+    request: Request,
+    response: Response,
+    claims: CoreClaims = Depends(require_scope("proposals:write")),
+) -> ProposalDetailOut | JSONResponse:
+    """Append an immutable pointerless revision (`rN+1`) for a direct user draft edit."""
+    response.headers["Cache-Control"] = "no-store"
+    actor_id = _require_actor(claims)
+
+    pid = _parse_proposal_uuid(proposal_id)
+    if pid is None:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": "proposal_not_found"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
+    clock: Callable[[], datetime] = request.app.state.clock
+    settings: Settings = request.app.state.settings
+    try:
+        return await patch_proposal_draft(
+            session_factory,
+            pid,
+            actor_id=actor_id,
+            expected_revision=body.expected_revision,
+            actions=body.actions,
+            allowed_variants=body.allowed_variants,
+            preferred_variant=body.preferred_variant,
+            publish_blockers=body.publish_blockers,
+            warnings=body.warnings,
+            expected_versions=body.expected_versions,
+            hydrated_entities=body.hydrated_entities,
+            reset_to_ai_baseline=body.reset_to_ai_baseline,
+            tz_name=settings.default_timezone,
+            scheduler_slice1_enabled=settings.scheduler_slice1_enabled,
+            now=clock(),
+        )
+    except ProposalNotFoundError:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": "proposal_not_found"},
+            headers=_NO_STORE_HEADERS,
+        )
+    except ProposalForbiddenError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": exc.code, "message": exc.message},
+            headers=_NO_STORE_HEADERS,
+        )
+    except ProposalConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"error": exc.code, "message": exc.message},
+            headers=_NO_STORE_HEADERS,
+        )
+    except ProposalValidationError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"error": exc.code, "message": exc.message},
+            headers=_NO_STORE_HEADERS,
+        )
 
 
 @router.post("/{proposal_id}/begin-decision", response_model=BeginDecisionOut)

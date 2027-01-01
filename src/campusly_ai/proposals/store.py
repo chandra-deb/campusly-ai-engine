@@ -19,6 +19,7 @@ from campusly_ai.core.v2_models import (
     ProposalClonedFromOut,
     ProposalDecisionSummaryOut,
     ProposalDetailOut,
+    ProposalEditMetaOut,
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalOrigin,
@@ -36,6 +37,7 @@ from campusly_ai.metrics import METRICS
 from campusly_ai.proposals.diff import (
     build_proposal_presentation,
     compute_changes_from_previous,
+    compute_edited_action_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,33 @@ class ProposalValidationError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class ProposalForbiddenError(Exception):
+    """Operation forbidden on this proposal returned as HTTP 403."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def parse_revision_edit_meta(rev: ProposalRevision) -> ProposalEditMetaOut:
+    """Parse `ProposalRevision.edit_meta` with AI-baseline fallback for legacy rows."""
+    if rev.edit_meta is not None:
+        try:
+            return ProposalEditMetaOut.model_validate(rev.edit_meta)
+        except ValidationError:
+            logger.warning(
+                "invalid_proposal_edit_meta proposal_id=%s revision=%s",
+                rev.proposal_id,
+                rev.revision,
+            )
+    return ProposalEditMetaOut(
+        edit_source="ai",
+        ai_baseline_revision=rev.revision,
+        user_edited_paths=[],
+    )
 
 
 def _extract_source_proposal_uuid(source_proposal_id: str | None) -> str | None:
@@ -167,6 +196,7 @@ def proposal_to_detail_out(
         decision=decision_out,
         execution_result=exec_result_out,
         error=error_out,
+        edit_meta=parse_revision_edit_meta(rev),
     )
 
 
@@ -345,6 +375,11 @@ async def create_or_revise_proposal(
             expected_versions=dict(expected_versions),
             hydrated_entities=hydrated_entities.model_dump(mode="json"),
             content_hashes=content_hashes,
+            edit_meta={
+                "edit_source": "ai",
+                "ai_baseline_revision": next_revision,
+                "user_edited_paths": [],
+            },
             source_message_id=source_message_id,
             created_at=now,
         )
@@ -421,6 +456,11 @@ async def create_or_revise_proposal(
         expected_versions=dict(expected_versions),
         hydrated_entities=hydrated_entities.model_dump(mode="json"),
         content_hashes=content_hashes,
+        edit_meta={
+            "edit_source": "ai",
+            "ai_baseline_revision": 1,
+            "user_edited_paths": [],
+        },
         source_message_id=source_message_id,
         created_at=now,
     )
@@ -668,6 +708,11 @@ async def create_member_request_proposal(
                 expected_versions=dict(expected_versions),
                 hydrated_entities=hydrated_entities.model_dump(mode="json"),
                 content_hashes=content_hashes,
+                edit_meta={
+                    "edit_source": "ai",
+                    "ai_baseline_revision": 1,
+                    "user_edited_paths": [],
+                },
                 source_message_id=None,
                 created_at=now,
             )
@@ -942,6 +987,239 @@ async def begin_proposal_decision(
     if result_out is None:
         raise ProposalNotFoundError("Proposal not found")
     return result_out
+
+
+async def patch_proposal_draft(
+    session_factory: async_sessionmaker[AsyncSession],
+    proposal_id: UUID,
+    *,
+    actor_id: str,
+    expected_revision: int,
+    actions: Sequence[dict[str, Any]],
+    allowed_variants: Sequence[ProposalVariant],
+    preferred_variant: ProposalVariant,
+    publish_blockers: Sequence[str] = (),
+    warnings: Sequence[str] = (),
+    expected_versions: dict[str, str] | None = None,
+    hydrated_entities: HydratedEntities | None = None,
+    reset_to_ai_baseline: bool = False,
+    tz_name: str = "Asia/Shanghai",
+    scheduler_slice1_enabled: bool = True,
+    now: datetime,
+) -> ProposalDetailOut:
+    """Append an immutable pointerless revision (`rN+1`) for a direct user draft edit.
+
+    Preserves `Proposal.origin='self'` and `Proposal.expires_at`; commits lazy TTL expiry
+    before raising `ProposalConflictError("proposal_expired")` on expired drafts.
+    """
+    try:
+        _typed_actions, canonical_actions = canonicalize_v2_actions(actions)
+    except (ValueError, ValidationError) as exc:
+        raise ProposalValidationError("invalid_actions", str(exc)) from exc
+
+    if not scheduler_slice1_enabled and any(
+        a.get("type") in SCHEDULER_ACTION_TYPES
+        or (
+            a.get("type") == "submit_president_request"
+            and isinstance(a.get("requested_action"), dict)
+            and a["requested_action"].get("type") == "schedule_action"
+        )
+        for a in canonical_actions
+    ):
+        raise ProposalConflictError(
+            "feature_disabled",
+            "Scheduled actions are disabled in this environment",
+        )
+
+    deduped_variants: list[ProposalVariant] = []
+    for variant in allowed_variants:
+        if variant not in deduped_variants:
+            deduped_variants.append(variant)
+    if not deduped_variants:
+        raise ProposalValidationError(
+            "invalid_variant",
+            "'allowed_variants' must contain at least one variant",
+        )
+    if preferred_variant not in deduped_variants:
+        raise ProposalValidationError(
+            "invalid_variant",
+            f"Variant {preferred_variant!r} is not in allowed_variants",
+        )
+
+    hydrated = hydrated_entities if hydrated_entities is not None else HydratedEntities()
+    expected_ver_map = dict(expected_versions or {})
+
+    not_found = False
+    forbidden_to_raise: ProposalForbiddenError | None = None
+    conflict_to_raise: ProposalConflictError | None = None
+    detail_out: ProposalDetailOut | None = None
+
+    async with session_factory() as session:
+        async with session.begin():
+            proposal = (
+                await session.execute(
+                    select(Proposal)
+                    .where(
+                        Proposal.id == proposal_id,
+                        Proposal.owner_user_id == actor_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if proposal is None:
+                not_found = True
+            elif proposal.origin != "self":
+                forbidden_to_raise = ProposalForbiddenError(
+                    "member_request_read_only",
+                    "Member approval requests cannot be directly edited",
+                )
+            else:
+                await _expire_if_needed(session, proposal, now=now)
+
+                if proposal.status == "expired":
+                    conflict_to_raise = ProposalConflictError(
+                        "proposal_expired",
+                        "This proposal has expired",
+                    )
+                elif proposal.status == "executing":
+                    conflict_to_raise = ProposalConflictError(
+                        "proposal_executing",
+                        "This proposal is currently being applied",
+                    )
+                elif proposal.status == "superseded":
+                    conflict_to_raise = ProposalConflictError(
+                        "proposal_superseded",
+                        "This proposal has been superseded",
+                    )
+                elif proposal.status != "pending_approval":
+                    conflict_to_raise = ProposalConflictError(
+                        "proposal_already_decided",
+                        "This proposal has already been decided",
+                    )
+                elif proposal.current_revision != expected_revision:
+                    conflict_to_raise = ProposalConflictError(
+                        "proposal_superseded",
+                        "A newer revision of this proposal exists",
+                    )
+                else:
+                    current_rev = (
+                        await session.execute(
+                            select(ProposalRevision)
+                            .where(
+                                ProposalRevision.proposal_id == proposal.id,
+                                ProposalRevision.revision == proposal.current_revision,
+                            )
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if current_rev is None:
+                        not_found = True
+                    else:
+                        prev_meta = parse_revision_edit_meta(current_rev)
+                        baseline_rev_num = prev_meta.ai_baseline_revision
+                        if baseline_rev_num == current_rev.revision:
+                            baseline_rev = current_rev
+                        else:
+                            fetched_baseline = (
+                                await session.execute(
+                                    select(ProposalRevision).where(
+                                        ProposalRevision.proposal_id == proposal.id,
+                                        ProposalRevision.revision == baseline_rev_num,
+                                    )
+                                )
+                            ).scalar_one_or_none()
+                            baseline_rev = (
+                                fetched_baseline if fetched_baseline is not None else current_rev
+                            )
+                            baseline_rev_num = baseline_rev.revision
+
+                        user_edited_paths = (
+                            []
+                            if reset_to_ai_baseline
+                            else compute_edited_action_paths(
+                                baseline_rev.actions, canonical_actions
+                            )
+                        )
+                        edit_meta_payload = {
+                            "edit_source": "user_patch",
+                            "ai_baseline_revision": baseline_rev_num,
+                            "user_edited_paths": user_edited_paths,
+                        }
+
+                        next_revision = proposal.current_revision + 1
+                        current_rev.status = "superseded"
+
+                        content_hashes = {
+                            variant: compute_proposal_content_hash(
+                                proposal_id=proposal.id,
+                                revision=next_revision,
+                                org_id=proposal.org_id,
+                                variant=variant,
+                                actions=canonical_actions,
+                            )
+                            for variant in deduped_variants
+                        }
+                        resolved_kind, resolved_title, resolved_summary = (
+                            build_proposal_presentation(
+                                canonical_actions,
+                                hydrated=hydrated,
+                                tz_name=tz_name,
+                            )
+                        )
+                        changes = compute_changes_from_previous(
+                            current_rev.actions,
+                            canonical_actions,
+                            tz_name=tz_name,
+                        )
+                        if not changes:
+                            if reset_to_ai_baseline:
+                                changes = ["Reset draft to AI baseline"]
+                            elif preferred_variant != current_rev.preferred_variant:
+                                changes = ["Updated approval mode"]
+                            else:
+                                changes = ["Updated draft details"]
+
+                        new_rev = ProposalRevision(
+                            proposal_id=proposal.id,
+                            revision=next_revision,
+                            status="pending_approval",
+                            title=resolved_title,
+                            summary=resolved_summary,
+                            actions=canonical_actions,
+                            allowed_variants=deduped_variants,
+                            preferred_variant=preferred_variant,
+                            publish_blockers=list(publish_blockers),
+                            warnings=list(warnings),
+                            changes_from_previous=changes,
+                            expected_versions=expected_ver_map,
+                            hydrated_entities=hydrated.model_dump(mode="json"),
+                            content_hashes=content_hashes,
+                            edit_meta=edit_meta_payload,
+                            source_message_id=None,
+                            posted_message_id=None,
+                            created_at=now,
+                        )
+                        session.add(new_rev)
+
+                        proposal.current_revision = next_revision
+                        proposal.kind = resolved_kind
+                        proposal.title = resolved_title
+                        proposal.summary = resolved_summary
+                        proposal.preferred_variant = preferred_variant
+                        proposal.updated_at = now
+                        await session.flush()
+                        METRICS.inc("campusly_ai_proposals_patched_total")
+                        detail_out = proposal_to_detail_out(proposal, new_rev)
+
+    if not_found:
+        raise ProposalNotFoundError("Proposal not found")
+    if forbidden_to_raise is not None:
+        raise forbidden_to_raise
+    if conflict_to_raise is not None:
+        raise conflict_to_raise
+    if detail_out is None:
+        raise ProposalNotFoundError("Proposal not found")
+    return detail_out
 
 
 async def finalize_proposal_decision(
