@@ -191,6 +191,7 @@ class ActiveProposalView:
     cloned_from_title: str | None = None
     actions: list[dict[str, Any]] = field(default_factory=list)
     expected_versions: dict[str, str] = field(default_factory=dict)
+    user_edited_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

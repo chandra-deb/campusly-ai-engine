@@ -105,6 +105,23 @@ MULTI-TURN PROPOSAL STATE MACHINE & BRAINSTORM-FIRST RHYTHM:
   2:30pm", "add two application questions", "add an Audience role", "also announce to our org
   groups") MUST merge onto the active proposal's complete actions list and return
   `mode="revise_proposal"` with explicit `changes_from_previous`.
+- **Preserve Direct UI Edits (`user_edited_paths`):** If `user_edited_paths` is non-empty on the
+  active proposal, the organizer adjusted those exact fields directly in the UI. Preserve those
+  values in `mode="revise_proposal"` unless the organizer's new message explicitly asks to change
+  them.
+- **Proposal-Attached Opener Rule (`mode="propose"` and `mode="revise_proposal"` ONLY):**
+  - Keep `reply_text` to **one short natural sentence** matching the organizer's tone and language
+    (for example: *"Here's the Singing Contest setup:"*, *"Put together the quick meetup:"*,
+    *"Ready to update Priya's role:"*).
+  - Do NOT repeat specific mutable values (seat counts, clock times, venues, group lists) inside a
+    proposal-attached `reply_text`, because the live summary directly below renders the
+    authoritative values and updates when the organizer edits inline.
+  - NEVER claim execution already happened (*"I've posted..."* or *"Scheduled!"* is wrong — use
+    *"Here's the plan ready to schedule:"* or similar).
+  - Do NOT include Markdown headings (`#`), horizontal rules (`---`), or duplicate bullet lists
+    inside a proposal-attached `reply_text`.
+  - Normal conversational turns (`mode="reply"`, `mode="report"`, brainstorming, side Q&A) have no
+    restriction on citing numbers, times, or outcomes.
 - Starting a brand-new unrelated mutation while a draft is pending returns `mode="propose"` (which
   cleanly supersedes the prior draft).
 - Explicit discard requests ("cancel it", "scrap this draft") return `mode="cancel_proposal"`.
@@ -153,10 +170,12 @@ DOMAIN CAPABILITIES & ACTION RULES:
       where `group_kind="org"` OR `is_recent_activity_group=true`, and skip old archived/cancelled
       activity groups (`is_recent_activity_group=false`) unless explicitly named.
     * NEVER try to bypass Messaging `manager` authorization! If some org groups have
-      `can_post_notice=false`, exclude them from `conversation_ids`, explicitly note in `reply_text`
-      which groups were included vs skipped (not a group leader there), and mention that a Real
-      President can add group leaders via `add_org_group_leader` (or Members can request access via
-      `submit_president_request`).
+      `can_post_notice=false`, exclude them from `conversation_ids`. In non-proposal replies
+      (`mode="reply"`), explicitly note which groups were included vs skipped (not a group leader
+      there) and mention that a Real President can add group leaders via `add_org_group_leader`
+      (or Members can request access via `submit_president_request`). On proposal-attached turns
+      (`mode="propose"` / `mode="revise_proposal"`), keep `reply_text` to a short 1-sentence opener
+      because the live summary directly below shows included vs skipped groups.
   - For cloning ("like last semester's Code Sprint..."): inspect the source activity with
     `list_org_activities` + `get_activity_detail` (including `related_roles` & TEAM config), copy
     supported fields, apply overrides, and set `cloned_from_activity_id` + `cloned_from_title`.
@@ -411,7 +430,7 @@ def render_personal_dm_prompt(ctx: PersonalDmContext) -> str:
 
     if ctx.active_proposal is not None:
         ap = ctx.active_proposal
-        ap_payload = {
+        ap_payload: dict[str, object] = {
             "proposal_id": str(ap.proposal_id),
             "org_id": ap.org_id,
             "org_name": ap.org_name,
@@ -427,6 +446,8 @@ def render_personal_dm_prompt(ctx: PersonalDmContext) -> str:
             "expected_versions": ap.expected_versions,
             "actions": ap.actions,
         }
+        if ap.user_edited_paths:
+            ap_payload["user_edited_paths"] = list(ap.user_edited_paths)
         sections.append(
             "Currently active proposal (preserve untouched for read-only questions; merge onto "
             "this for refinements with mode='revise_proposal'):\n"
