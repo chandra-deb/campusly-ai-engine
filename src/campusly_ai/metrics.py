@@ -23,6 +23,7 @@ class MetricsRegistry:
             "campusly_ai_personal_dm_runs_failed_total": 0,
             "campusly_ai_proposals_created_total": 0,
             "campusly_ai_proposals_revised_total": 0,
+            "campusly_ai_proposals_patched_total": 0,
             "campusly_ai_proposals_executed_total": 0,
             "campusly_ai_proposals_cancelled_total": 0,
             "campusly_ai_proposals_failed_total": 0,
