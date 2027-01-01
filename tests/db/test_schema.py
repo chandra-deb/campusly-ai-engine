@@ -821,3 +821,117 @@ async def test_migration_0005_to_0006_upgrade_constraints_and_non_destructive_do
             )
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
         await admin_engine.dispose()
+
+
+async def test_migration_0006_to_0007_proposal_edit_meta(db_url: str) -> None:
+    """Verify real PostgreSQL 0006 -> 0007 upgrade adds nullable `edit_meta` JSONB cleanly."""
+    parsed = make_url(db_url)
+    temp_db = f"campusly_ai_mig7_{uuid4().hex[:10]}"
+    admin_url = parsed.set(database="postgres")
+    temp_url = parsed.set(database=temp_db)
+    temp_url_str = temp_url.render_as_string(hide_password=False)
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.set_main_option("sqlalchemy.url", temp_url_str)
+
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
+
+        await asyncio.to_thread(command.upgrade, cfg, "0006_v3_scheduler_notifications")
+        temp_engine = create_async_engine(temp_url)
+        try:
+            prop_id = uuid4()
+            conv_id = uuid4()
+            now = datetime(2027, 1, 1, 8, 0, 0, tzinfo=UTC)
+            exp = datetime(2027, 1, 2, 8, 0, 0, tzinfo=UTC)
+            async with temp_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO proposals (id, owner_user_id, conversation_id, org_id, "
+                        "org_name, current_revision, status, kind, title, summary, "
+                        "preferred_variant, expires_at, created_at, updated_at) "
+                        "VALUES (:id, 'u-mig-7', :conv, 1, 'CESS', 1, 'pending_approval', "
+                        "'create_activity_bundle', 'Legacy Draft', 'Summary', 'draft', "
+                        ":exp, :now, :now)"
+                    ),
+                    {"id": prop_id, "conv": conv_id, "exp": exp, "now": now},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO proposal_revisions (proposal_id, revision, status, title, "
+                        "summary, actions, allowed_variants, preferred_variant, content_hashes, "
+                        "created_at) VALUES (:pid, 1, 'pending_approval', 'Legacy Draft', "
+                        "'Summary', '[]'::jsonb, '[\"draft\"]'::jsonb, 'draft', '{}'::jsonb, :now)"
+                    ),
+                    {"pid": prop_id, "now": now},
+                )
+
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+
+            async with temp_engine.begin() as conn:
+                legacy_meta = (
+                    await conn.execute(
+                        text(
+                            "SELECT edit_meta FROM proposal_revisions "
+                            "WHERE proposal_id = :pid AND revision = 1"
+                        ),
+                        {"pid": prop_id},
+                    )
+                ).scalar_one()
+                assert legacy_meta is None
+
+                await conn.execute(
+                    text(
+                        "INSERT INTO proposal_revisions (proposal_id, revision, status, title, "
+                        "summary, actions, allowed_variants, preferred_variant, content_hashes, "
+                        "edit_meta, created_at) VALUES (:pid, 2, 'pending_approval', 'Patched', "
+                        "'Summary', '[]'::jsonb, '[\"draft\"]'::jsonb, 'draft', '{}'::jsonb, "
+                        "CAST(:meta AS jsonb), :now)"
+                    ),
+                    {
+                        "pid": prop_id,
+                        "meta": (
+                            '{"edit_source":"user_patch","ai_baseline_revision":1,'
+                            '"user_edited_paths":["actions[0].max_participants"]}'
+                        ),
+                        "now": now,
+                    },
+                )
+                stored_meta = (
+                    await conn.execute(
+                        text(
+                            "SELECT edit_meta FROM proposal_revisions "
+                            "WHERE proposal_id = :pid AND revision = 2"
+                        ),
+                        {"pid": prop_id},
+                    )
+                ).scalar_one()
+                assert stored_meta["edit_source"] == "user_patch"
+                assert stored_meta["ai_baseline_revision"] == 1
+
+            await asyncio.to_thread(command.downgrade, cfg, "0006_v3_scheduler_notifications")
+            async with temp_engine.begin() as conn:
+                cols = await conn.run_sync(
+                    lambda sync_conn: {
+                        c["name"] for c in inspect(sync_conn).get_columns("proposal_revisions")
+                    }
+                )
+                assert "edit_meta" not in cols
+
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+        finally:
+            await temp_engine.dispose()
+    finally:
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": temp_db},
+            )
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
+        await admin_engine.dispose()

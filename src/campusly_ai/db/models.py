@@ -447,6 +447,7 @@ class ProposalRevision(Base):
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     content_hashes: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False)
+    edit_meta: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     source_message_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     posted_message_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

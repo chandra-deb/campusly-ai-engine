@@ -1078,3 +1078,134 @@ def build_proposal_presentation(
         else:
             summary_parts.append(str(at).replace("_", " "))
     return kind, title, " + ".join(summary_parts)[:180]
+
+
+_TECHNICAL_EDIT_DIFF_KEYS: frozenset[str] = frozenset(
+    {
+        "expected_version",
+        "expected_facts_version",
+        "expected_edit_rev",
+        "expected_resolved_run_at",
+    }
+)
+
+
+def _is_scalar_list(values: list[Any]) -> bool:
+    return all(not isinstance(item, (dict, list)) for item in values)
+
+
+def _extract_stable_item_keys(items: list[Any]) -> list[str] | None:
+    """Return unique stable keys for an object list when all items share one."""
+    if not items or not all(isinstance(item, dict) for item in items):
+        return None
+    for field_name, lower in (
+        ("step_ref", False),
+        ("scheduled_action_id", False),
+        ("role_label", True),
+        ("session_date", False),
+    ):
+        keys: list[str] = []
+        valid = True
+        for item in items:
+            raw = item.get(field_name)
+            if not isinstance(raw, str) or not raw.strip():
+                valid = False
+                break
+            k = raw.strip().lower() if lower else raw.strip()
+            keys.append(k)
+        if valid and len(set(keys)) == len(keys):
+            return keys
+    return None
+
+
+def _collect_object_list_diffs(
+    base: list[Any],
+    curr: list[Any],
+    prefix: str,
+    out: list[str],
+) -> None:
+    base_keys = _extract_stable_item_keys(base)
+    curr_keys = _extract_stable_item_keys(curr)
+
+    if base_keys is not None and curr_keys is not None:
+        if base_keys == curr_keys:
+            for idx in range(len(curr)):
+                _collect_edited_paths(base[idx], curr[idx], f"{prefix}[{idx}]", out)
+            return
+
+        base_by_key = dict(zip(base_keys, base, strict=True))
+        curr_key_set = set(curr_keys)
+        base_key_set = set(base_keys)
+
+        # Record removal or reorder at list level without falsely diffing mismatched indices.
+        removed_any = any(k not in curr_key_set for k in base_keys)
+        shared_in_base = [k for k in base_keys if k in curr_key_set]
+        shared_in_curr = [k for k in curr_keys if k in base_key_set]
+        reordered = shared_in_base != shared_in_curr
+        if removed_any or reordered:
+            out.append(prefix)
+
+        for idx, (k, item) in enumerate(zip(curr_keys, curr, strict=True)):
+            if k not in base_by_key:
+                out.append(f"{prefix}[{idx}]")
+            else:
+                _collect_edited_paths(base_by_key[k], item, f"{prefix}[{idx}]", out)
+        return
+
+    if len(base) != len(curr):
+        out.append(prefix)
+        return
+
+    for idx in range(len(curr)):
+        _collect_edited_paths(base[idx], curr[idx], f"{prefix}[{idx}]", out)
+
+
+def _collect_edited_paths(base: Any, curr: Any, prefix: str, out: list[str]) -> None:
+    if base == curr:
+        return
+    if isinstance(base, dict) and isinstance(curr, dict):
+        all_keys = sorted(set(base.keys()) | set(curr.keys()))
+        for key in all_keys:
+            if key in _TECHNICAL_EDIT_DIFF_KEYS:
+                continue
+            key_path = f"{prefix}.{key}"
+            in_base = key in base
+            in_curr = key in curr
+            if in_base and in_curr:
+                b_val = base[key]
+                c_val = curr[key]
+                if b_val == c_val:
+                    continue
+                if isinstance(b_val, (dict, list)) and isinstance(c_val, (dict, list)):
+                    _collect_edited_paths(b_val, c_val, key_path, out)
+                else:
+                    out.append(key_path)
+            else:
+                # Preserve explicit-null edits (e.g. `update_activity.patch` clearing a field).
+                out.append(key_path)
+        return
+
+    if isinstance(base, list) and isinstance(curr, list):
+        if _is_scalar_list(base) and _is_scalar_list(curr):
+            out.append(prefix)
+            return
+        _collect_object_list_diffs(base, curr, prefix, out)
+        return
+
+    out.append(prefix)
+
+
+def compute_edited_action_paths(
+    baseline_actions: Sequence[dict[str, Any]],
+    current_actions: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Compute canonical dot/bracket paths edited relative to `ai_baseline_revision.actions`."""
+    paths: list[str] = []
+    _collect_object_list_diffs(list(baseline_actions), list(current_actions), "actions", paths)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return deduped

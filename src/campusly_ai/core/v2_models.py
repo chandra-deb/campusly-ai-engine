@@ -29,6 +29,7 @@ PlatformTypeLiteral = Literal["HACKERRANK", "LEETCODE", "CODEFORCES", "CODECHEF"
 
 ProposalVariant = Literal["publish", "draft", "execute"]
 ProposalOrigin = Literal["self", "member_request"]
+ProposalEditSource = Literal["ai", "user_patch"]
 ProposalStatus = Literal[
     "pending_approval",
     "superseded",
@@ -3176,6 +3177,14 @@ class ProposalErrorOut(BaseModel):
     message: str
 
 
+class ProposalEditMetaOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    edit_source: ProposalEditSource = "ai"
+    ai_baseline_revision: int = Field(ge=1)
+    user_edited_paths: list[str] = Field(default_factory=list)
+
+
 class ProposalDetailOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -3206,6 +3215,7 @@ class ProposalDetailOut(BaseModel):
     decision: ProposalDecisionSummaryOut | None = None
     execution_result: ProposalExecutionResultOut | None = None
     error: ProposalErrorOut | None = None
+    edit_meta: ProposalEditMetaOut | None = None
 
 
 class BeginDecisionOut(BaseModel):

@@ -83,6 +83,7 @@ from campusly_ai.proposals.store import (
     create_or_revise_proposal,
     get_active_proposal,
     get_revision_by_source_message,
+    parse_revision_edit_meta,
     set_revision_posted_message,
 )
 from campusly_ai.proposals.time_parse import resolve_local_time_phrase
@@ -1648,6 +1649,7 @@ async def run_personal_dm_turn(lease: Lease, deps: Deps, *, now: datetime) -> No
                     cloned_from_title=prop.cloned_from_title,
                     actions=list(rev.actions),
                     expected_versions=dict(rev.expected_versions),
+                    user_edited_paths=list(parse_revision_edit_meta(rev).user_edited_paths),
                 )
 
     # 3b. Best-effort prefetch of today's live/scheduled activities (ZERO DB TX open!)
